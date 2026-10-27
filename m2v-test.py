@@ -19,20 +19,22 @@ every result has the same keys (see RESULT_KEYS) and a typed status:
   device_lost  VK_ERROR_DEVICE_LOST
   incomplete   no verdict: the runner could not be reaped, or an earlier timeout/device loss stopped device work
   error        anything else that is not a numerical result: a refused artifact (hash, stale source, reflection,
-               recipe, missing identity), a validation-layer error, a runner failure
+               recipe, missing identity), an out-of-domain input, a validation-layer error, a runner failure
 After a timeout, device loss or unreaped runner, no further device work runs in this invocation.
 
 Environment: M2V_VALIDATION=0 turns off the validation layer for correctness runs (default on; the layer must be
 findable through VK_LAYER_PATH). M2V_RUN_INJECT=timeout|device_lost|hang is passed to the runner to exercise the
 failure paths without hanging the GPU. M2V_STDERR_FILE appends each entry's first runner stderr there.
-CPU references are numpy float64 (stock cases), exact comparisons (cases/*.metal), or frozen native bits (precise_rsqrt_*)."""
+CPU references are numpy float64 (stock cases), exact integer/rational arithmetic (cases/*.metal), or frozen native
+bits (precise_rsqrt_*)."""
 import hashlib, json, os, signal, struct, subprocess, sys, time
 import numpy as np
+import m2v_ref
 
 RSQRT_CASES = ("precise_rsqrt_fp32_boundaries", "precise_rsqrt_fp32_old_fail_new_pass", "precise_rsqrt_fp32_special_values",
                "precise_rsqrt_fp32_rounding_boundaries", "precise_rsqrt_scoped_math_unchanged")
 ALL = ["activation", "softmax", "gemm", "tilematmul_rt", "tilematmul_h", "tilematmul", "packed_uint3", "aggregate_select",
-       "controls", *RSQRT_CASES]
+       "fma_domain", "fma_general", "controls", *RSQRT_CASES]
 if len(sys.argv) < 4:
     print(__doc__.split("\n\n")[0], file=sys.stderr)
     sys.exit(2)
@@ -591,7 +593,9 @@ def rsqrt_result(rec):
 
 # ---- m2v-compile artifacts (cases/*.metal) -------------------------------------------------------------------------
 
-COMPILE = {"packed_uint3_stride12": "--msl cases/packed_uint3_stride12.metal"}
+COMPILE = {"fma_native": "--msl cases/fma_boundaries.metal --name fma_native --native-builtins fma",
+           "fma_software": "--msl cases/fma_boundaries.metal --name fma_software",
+           "packed_uint3_stride12": "--msl cases/packed_uint3_stride12.metal"}
 
 
 def artifact(name, recipe="none", directory=None):
@@ -663,6 +667,44 @@ def same(got, ref):
     return False, f"index {i}: expected {ref.ravel()[i]} got {got.ravel()[i]} ({differ.size} of {got.size} differ)"
 
 
+# ---- FMA: both recipes against m2v_ref.fma_ref -----------------------------------------------------------------------
+
+def fma_case(case, triples):
+    """Run fma_software (default recipe) and fma_native (--native-builtins fma) on the triples; every result must
+    equal the exact CPU oracle bit for bit. fma_domain refuses any triple outside in_half_domain first."""
+    if case == "fma_domain":
+        bad = [i for i, t in enumerate(triples) if not m2v_ref.in_half_domain(*t)]
+        if bad:
+            raise CaseFail("error", f"triple {bad[0]} {triples[bad[0]]} is outside the finite-half domain", "fix the input list")
+    data = np.array(triples, np.float32).ravel()
+    if not np.array_equal(data.astype(np.float64), np.array(triples, np.float64).ravel()):
+        raise CaseFail("error", "an input is not exactly representable in binary32")
+    n = len(triples)
+    cpu = np.array([m2v_ref.fma_ref(*map(float, data[3 * i:3 * i + 3])) for i in range(n)], np.float32)
+    got = {}
+    for entry, recipe in (("fma_software", "none"), ("fma_native", "fma")):
+        spv, doc = artifact(entry, recipe)
+        resf = os.path.join(out, f"{case}_{entry}.bin")
+        bufs, push, slot = bind(doc, {"in": w(f"{case}_in.bin", data), "out": w(f"{case}_{entry}_init.bin", np.zeros(n, np.float32))},
+                                {"count": struct.pack("<I", n)})
+        run(spv, entry, ((n + 63) // 64, 1, 1), bufs, push, dump=f"{slot['out']}:{resf}", local="64 1 1", fence_ms=FENCE_MS, deadline=FENCE_MS / 1e3 + MARGIN_S)
+        got[entry] = np.fromfile(resf, np.float32)
+    bits = {k: v.view(np.uint32) for k, v in (("cpu", cpu), ("software", got["fma_software"]), ("native", got["fma_native"]))}
+    rows = [{"i": i, "a": float(data[3 * i]), "b": float(data[3 * i + 1]), "c": float(data[3 * i + 2]),
+             **{k: f"0x{int(v[i]):08x}" for k, v in bits.items()}} for i in range(n)]
+    counts = {"native_vs_cpu": int(np.sum(bits["native"] != bits["cpu"])), "software_vs_cpu": int(np.sum(bits["software"] != bits["cpu"])),
+              "native_vs_software": int(np.sum(bits["native"] != bits["software"]))}
+    fc = RUN["float_controls"] or {}
+    detail = (f"native!=cpu {counts['native_vs_cpu']}/{n}, software!=cpu {counts['software_vs_cpu']}/{n}, "
+              f"native!=software {counts['native_vs_software']}/{n}; device FP32 denormals: preserve "
+              f"{'yes' if fc.get('denorm_preserve_f32') else 'no'}, flush-to-zero {'yes' if fc.get('denorm_flush_f32') else 'no'}, "
+              f"RTE {'yes' if fc.get('rte_f32') else 'no'}")
+    ok = not any(counts.values())
+    return {"status": "ok" if ok else "mismatch", "metric": "bit_diffs", "value": sum(counts.values()),
+            "detail": "" if ok else detail, "next": "" if ok else f"per-triple bits: {case}.data.rows in results.json",
+            "data": {"triples": n, **counts, "float_controls": fc, "rows": rows}}
+
+
 # ---- refusal controls ----------------------------------------------------------------------------------------------
 
 def controls():
@@ -720,6 +762,8 @@ def controls():
     expect("wrong_reflection", "error", wrong_args, "reflection args")
     expect("missing_identity", "error", no_identity, "lacks required identity")
     expect("wrong_recipe", "error", wrong_recipe, "native_builtins=none")
+    for i, t in enumerate(m2v_ref.OUT_OF_DOMAIN):  # through fma_domain's own refusal, before any device work
+        expect(f"out_of_domain_{i}", "error", lambda t=t: fma_case("fma_domain", m2v_ref.FMA_HALF + [t]), "outside the finite-half domain")
     expect("runner_binding_check", "error", runner_bindings, "uses set-0 bindings")
 
 
@@ -893,6 +937,8 @@ def _run_cases():
                     except CaseFail as e:
                         res[entry] = {"status": e.status, "detail": e.detail, "next": e.next}
                     res[entry].update({k: CUR.get(k) for k in ("artifacts", "validation_errors", "runs")})
+            elif case in ("fma_domain", "fma_general"):
+                res[case] = fma_case(case, m2v_ref.FMA_HALF if case == "fma_domain" else m2v_ref.FMA_GENERAL)
             elif case == "controls":
                 controls()
             elif case == "tilematmul":

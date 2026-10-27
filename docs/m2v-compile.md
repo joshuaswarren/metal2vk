@@ -39,10 +39,25 @@ A bare PATH name passes tool validation but fails fingerprinting when no matchin
 | `none` (default) | clspv wraps one fused instruction in a software fallback for special operands (subnormals, overflow) |
 | `fma` | `fma` uses native GLSL Fma lowering: about 6x smaller disassembly for the measured one-`fma` kernel (95 against 615 lines), with no software special-case fallback |
 
-Vulkan does not guarantee fused rounding for GLSL Fma. `fma` changes results wherever the device instruction and the software path disagree. FP32 subnormal operands are a
-known place to look (a disagreement was seen on an M1 with the Asahi Honeykrisp driver; no public reproducer here yet).
-Enable it per kernel, after checking that kernel's operand range on each chip and driver you ship to; a kernel that
-passed says nothing about another kernel, input range or chip.
+Vulkan does not guarantee fused rounding for GLSL Fma. `fma` changes results wherever the device instruction and the software path disagree. Enable it per kernel, after
+checking that kernel's operand range on each chip and driver you ship to; a kernel that passed says nothing about
+another kernel, input range or chip. `m2v-test.py fma_domain` and `fma_general` (Tests, below) compare both recipes bit
+for bit with an exact CPU fma on public boundary inputs:
+
+- `fma_domain`: FP16 operands `a`, `b` and an FP32 addend on the 2^-48 lattice (`|c| <= 2^64`, nonzero exact result),
+  the shape of an FP16 GEMV with an FP32 accumulator. There `a*b` is exact in FP32, so every correct implementation,
+  fused or not, returns one correctly rounded add, and no subnormal or overflow can occur. The case refuses an input
+  outside that domain.
+- `fma_general`: FP32 boundaries (subnormal operands and results, signed zeros, overflow, rounding ties). It is a
+  negative control and is expected to fail on hardware that flushes FP32 subnormals; it is never a tolerance pass.
+
+Measured on an M1 (Mac mini, G13G B1) under Asahi Linux 7.2.12 with Honeykrisp Mesa 26.2.5 and with Mesa 26.3.0-devel
+(git-e7631595df), identical bits on both: `fma_domain` 16 of 16 exact for both recipes; `fma_general` 9 of 16. All
+7 failures have an FP32 subnormal operand or result, both recipes flush it to zero, and they differ from each other on
+one triple (`2^-149 * 0.5 + 2^-149`: software `0x00000001`, native `0`). The driver reports
+`shaderDenormPreserveFloat32 = false`, `shaderDenormFlushToZeroFloat32 = true`, and the modules request no
+float-control execution mode, so the software fallback does not make subnormals exact on this device either. Other
+chips and drivers are unmeasured.
 
 Do not enable `fma` for kernels using the scalar `precise::rsqrt` refinement: its compensated residual depends on
 default software-FMA semantics. See the [precise-rsqrt compatibility change](https://github.com/joshuaswarren/metal2vk/pull/103)
@@ -291,7 +306,9 @@ directory that stops at the first failure, then send what the GPU host needs in 
 (set -e; o=out/cases; rm -rf $o
 python3 tools/m2v-compile --msl cases/packed_uint3_stride12.metal --out $o
 for e in select_control select_scalar select_aggregate; do python3 tools/m2v-compile --msl cases/aggregate_select.metal --name $e --out $o; done
-rsync -a m2v-run.c m2v-test.py cases out GPUHOST:metal2vk/)
+python3 tools/m2v-compile --msl cases/fma_boundaries.metal --name fma_software --out $o
+python3 tools/m2v-compile --msl cases/fma_boundaries.metal --name fma_native --native-builtins fma --out $o
+rsync -a m2v-run.c m2v-test.py m2v_ref.py cases out GPUHOST:metal2vk/)
 ```
 
 Then on the GPU host, once: build the runner, and make the Khronos validation layer findable (or set `M2V_VALIDATION=0`
@@ -307,6 +324,8 @@ and one command per case, each into a new directory:
 ```
 python3 m2v-test.py r-packed   ./m2v-run out/cases packed_uint3        # 12-byte triples read from byte offset 4
 python3 m2v-test.py r-select   ./m2v-run out/cases aggregate_select    # select_aggregate fails on a clspv without the v2 guard
+python3 m2v-test.py r-domain   ./m2v-run out/cases fma_domain          # both fma recipes exact on the finite-half domain
+python3 m2v-test.py r-general  ./m2v-run out/cases fma_general         # negative control: FP32 subnormals (see Math options)
 python3 m2v-test.py r-controls ./m2v-run out/cases controls            # refusals: corrupt module, wrong reflection, ...
 ```
 

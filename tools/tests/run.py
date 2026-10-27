@@ -167,6 +167,23 @@ def fma_ops(spv):
     return r.stdout.count(" Fma "), len(r.stdout.splitlines())
 
 
+def check_refs():
+    """m2v_ref.py, the exact CPU references behind m2v-test.py's fma and dispatch cases, on fixed vectors."""
+    sys.path.insert(0, str(REPO))
+    import m2v_ref as r
+    from fractions import Fraction as Fr
+    check(r.f32_round(1 + Fr(1, 2 ** 24)) == 1.0 and r.f32_round(1 + Fr(3, 2 ** 24)) == 1 + 2 ** -22
+          and r.f32_round(Fr(3, 2 ** 150)) == 2.0 ** -148 and r.f32_round(Fr(2) ** 128) == float("inf"),
+          "f32_round: ties to even, subnormal ties, overflow")
+    check(r.fma_ref(1 + 2 ** -23, 1 - 2 ** -23, -1.0) == -(2.0 ** -46) and r.fma_ref(r.TINY, 0.5, r.TINY) == 2.0 ** -148
+          and r.fma_ref(r.BIG, 2.0, -r.BIG) == r.BIG and r.fma_ref(r.BIG, 2.0, 0.0) == float("inf"),
+          "fma_ref: fused cancellation, subnormal rounding, no intermediate overflow, overflow")
+    check(str(r.fma_ref(-0.0, 1.0, -0.0)) == "-0.0" and str(r.fma_ref(0.0, -1.0, 0.0)) == "0.0"
+          and str(r.fma_ref(2.0 ** -20, 2.0 ** -20, -(2.0 ** -40))) == "0.0", "fma_ref: signs of exact zeros")
+    check(all(r.in_half_domain(*t) for t in r.FMA_HALF) and not any(r.in_half_domain(*t) for t in r.OUT_OF_DOMAIN)
+          and all(r.is_f32(v) for t in r.FMA_HALF + r.FMA_GENERAL for v in t),
+          "in_half_domain accepts the domain list and rejects each out-of-domain triple")
+
 def check_native_builtins(root):
     """--native-builtins: separate cache entries, recorded choice, hits, rejection, and precedence over the environment."""
     # own source directory: the cache key hashes the MSL's directory and its parent, so sibling outputs must stay out of both
@@ -296,6 +313,7 @@ def check_hw_driver(root, out):
 
 
 def main():
+    check_refs()
     corpus = runpy.run_path(str(REPO / "sweep" / "mlx-core" / "mlx_core_run.py"))
     diagnostic = ("/private/cache/kernels/attention.h:12:7: error: invalid vector element type 'bool'"
                   " | /private/cache/context.h:4:1: note: instantiated here")
@@ -463,6 +481,15 @@ def main():
         for entry in ("select_control", "select_aggregate", "select_scalar"):
             rc, so, se, line = run(src / "aggregate_select.metal", out, cache, name=entry)
             check(rc == 0 and line.get("name") == entry, f"aggregate_select case compiles: {entry}")
+
+        # cases/fma_boundaries.metal: compile only (m2v-test.py fma_* needs a GPU). fma_native must carry the fma
+        # recipe in its reflection, fma_software the default.
+        for case, entry, extra, recipe in (("fma_boundaries", "fma_software", (), "none"),
+                                           ("fma_boundaries", "fma_native", ("--native-builtins", "fma"), "fma")):
+            (src / f"{case}.metal").write_text((REPO / "cases" / f"{case}.metal").read_text())
+            rc, so, se, line = run(src / f"{case}.metal", out, cache, name=entry, extra=extra)
+            got = json.loads((out / f"{entry}.json").read_text())["toolchain"]["native_builtins"] if rc == 0 else None
+            check(rc == 0 and got == recipe, f"{case} case compiles: {entry} ({recipe})")
 
         check_hw_driver(root, out)
 
