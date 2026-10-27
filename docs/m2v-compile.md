@@ -298,9 +298,20 @@ the 32 sibling kernels, it also runs the sibling parity block: 30 must compile, 
 the invalid `wide_partial` module must exit 5, and every module must be byte-identical to the sweep's; it also
 prints cold and warm medians for the 30.
 
-The hardware regression kernels in `cases/*.metal` need a GPU, so CI only compiles them (and drives `m2v-test.py`
-against a stand-in runner, `check_hw_driver`). Compile on any host with the toolchain, from the repo root, into a clean
-directory that stops at the first failure, then send what the GPU host needs in one step (`GPUHOST` is yours):
+### Run the hardware cases
+
+The kernels in `cases/*.metal` need a GPU to run. CI only compiles them and drives `m2v-test.py` against a stand-in
+runner (`check_hw_driver`). You need the toolchain from the README's Quick start, steps 0 to 2: clspv built with
+`tools/apply-clspv-patches.sh` from this tree, `CLSPV`, `CLANG` and `OPT` exported, and `spirv-val` and `spirv-dis` on
+`PATH`. Running also needs `python3` with `numpy` and a Vulkan 1.3 GPU. The `select_aggregate` case is only meaningful on
+a clspv that carries the v2 lossless-merge guard; check yours first (no output means rebuild clspv from this tree):
+
+```
+strings "$CLSPV" | grep -o 'metal2vk:apply-implicit-casts-lossless-merge:v2' | head -1
+```
+
+**1. Compile** (any host with the toolchain, no GPU). From the repo root, into a clean directory; it stops at the first
+failure:
 
 ```
 (set -e; o=out/cases; rm -rf $o
@@ -308,10 +319,17 @@ python3 tools/m2v-compile --msl cases/packed_uint3_stride12.metal --out $o
 for e in select_control select_scalar select_aggregate; do python3 tools/m2v-compile --msl cases/aggregate_select.metal --name $e --out $o; done
 python3 tools/m2v-compile --msl cases/fma_boundaries.metal --name fma_software --out $o
 python3 tools/m2v-compile --msl cases/fma_boundaries.metal --name fma_native --native-builtins fma --out $o
-rsync -a m2v-run.c m2v-test.py m2v_ref.py cases out GPUHOST:metal2vk/)
+for e in waw_affine raw_lcg; do python3 tools/m2v-compile --msl cases/dispatch_attribution.metal --name $e --out $o; done)
 ```
 
-Then on the GPU host, once: build the runner, and make the Khronos validation layer findable (or set `M2V_VALIDATION=0`
+**2. Send** to the GPU host in one step, only if it is a different machine (`GPUHOST` is yours). On a single machine, run
+step 3 from the same directory:
+
+```
+rsync -a m2v-run.c m2v-test.py m2v_ref.py cases out GPUHOST:metal2vk/
+```
+
+**3. Build the runner, once** on the GPU host, and make the Khronos validation layer findable (or set `M2V_VALIDATION=0`
 to run without it):
 
 ```
@@ -319,15 +337,24 @@ cd ~/metal2vk && cc -O2 m2v-run.c -lvulkan -o m2v-run    # add -I<Vulkan-Headers
 export VK_LAYER_PATH=<layer>/share/vulkan/explicit_layer.d LD_LIBRARY_PATH=<layer>/lib   # only for a layer outside the system paths
 ```
 
-and one command per case, each into a new directory:
+**4. Run**, one command per case, each into a new directory. Every case but `fma_general` should print only `PASS`
+and exit 0. `fma_general` is a negative control: it exits 1 with `FAIL` by design, and the per-triple bits it records are
+the result.
 
 ```
 python3 m2v-test.py r-packed   ./m2v-run out/cases packed_uint3        # 12-byte triples read from byte offset 4
 python3 m2v-test.py r-select   ./m2v-run out/cases aggregate_select    # select_aggregate fails on a clspv without the v2 guard
 python3 m2v-test.py r-domain   ./m2v-run out/cases fma_domain          # both fma recipes exact on the finite-half domain
-python3 m2v-test.py r-general  ./m2v-run out/cases fma_general         # negative control: FP32 subnormals (see Math options)
+python3 m2v-test.py r-general  ./m2v-run out/cases fma_general         # expected FAIL: FP32 subnormals (see Math options)
+python3 m2v-test.py r-empty    ./m2v-run out/cases empty_submit        # submit with no dispatch
+python3 m2v-test.py r-warm     ./m2v-run out/cases warm_dispatch       # one dispatch after a warm-up submit
+python3 m2v-test.py r-waw      ./m2v-run out/cases waw_repeat          # 32 dispatches writing the same output (WAW)
+python3 m2v-test.py r-raw      ./m2v-run out/cases raw_chain           # 32 dispatches, each reading the last result (RAW)
 python3 m2v-test.py r-controls ./m2v-run out/cases controls            # refusals: corrupt module, wrong reflection, ...
 ```
+
+On a shared GPU host, prefix each command with that host's GPU lock (for example `flock /tmp/gpu.lock timeout 60`).
+To choose a driver, set `VK_DRIVER_FILES` to its ICD file; `results.json` records which one loaded.
 
 Each prints one line per result (`PASS`, `FAIL`, `ERROR`, `SKIP`, `TIMEOUT`, `LOST`, `INCOMPLETE`), with what differed
 and the next step under a failure, then a summary naming the device and driver; exit 0 means every result passed.
@@ -337,6 +364,14 @@ markers), the validation error count and one receipt per runner call (its argume
 features and times). A module whose sha256 differs from its reflection's `module_sha256`, a module compiled from a
 `cases/` file that has since changed, a reflection without that identity, the wrong recipe, a reflection whose arguments differ from the case's, a software
 Vulkan device and an `OUTDIR` that already holds files are all refused before any number is compared.
+
+The four dispatch cases first run once with the validation layer and check the final buffer, then three times without
+it and without timestamp queries, checking the buffer each time and reporting the median host wall time from
+`vkQueueSubmit` to the fence wait returning; per-dispatch figures are that time amortized over the submit. The byte
+figure counts what the kernel requests (4 bytes read and 4 written per element per dispatch, 1 Mi elements: 8 MiB),
+not DRAM traffic: a working set this size can stay in the system cache. `empty_submit` submits a command buffer with
+nothing recorded in it.
+These are dispatch diagnostics, not model performance.
 
 The failure paths run without hanging the GPU: `M2V_RUN_INJECT=device_lost` (or `timeout`) makes the runner report that
 result after its real, completed fence wait; `M2V_RUN_INJECT=hang` makes it sleep on the CPU until `m2v-test.py`'s

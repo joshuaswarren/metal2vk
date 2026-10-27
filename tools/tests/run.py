@@ -183,6 +183,12 @@ def check_refs():
     check(all(r.in_half_domain(*t) for t in r.FMA_HALF) and not any(r.in_half_domain(*t) for t in r.OUT_OF_DOMAIN)
           and all(r.is_f32(v) for t in r.FMA_HALF + r.FMA_GENERAL for v in t),
           "in_half_domain accepts the domain list and rejects each out-of-domain triple")
+    x, y = 12345, 12345
+    for _ in range(64):
+        y = (y * r.LCG_A + r.LCG_C) % 2 ** 32
+    a, c = r.lcg_coeffs(64)
+    check(r.lcg_coeffs(1) == (r.LCG_A, r.LCG_C) and r.lcg_coeffs(0) == (1, 0) and (a * x + c) % 2 ** 32 == y,
+          "lcg_coeffs: 0, 1 and 64 steps of the dispatch_attribution.metal LCG")
 
 def check_native_builtins(root):
     """--native-builtins: separate cache entries, recorded choice, hits, rejection, and precedence over the environment."""
@@ -482,10 +488,12 @@ def main():
             rc, so, se, line = run(src / "aggregate_select.metal", out, cache, name=entry)
             check(rc == 0 and line.get("name") == entry, f"aggregate_select case compiles: {entry}")
 
-        # cases/fma_boundaries.metal: compile only (m2v-test.py fma_* needs a GPU). fma_native must carry the fma
-        # recipe in its reflection, fma_software the default.
+        # cases/fma_boundaries.metal and cases/dispatch_attribution.metal: compile only (m2v-test.py fma_* and the
+        # attribution cases need a GPU). fma_native must carry the fma recipe in its reflection, fma_software the default.
         for case, entry, extra, recipe in (("fma_boundaries", "fma_software", (), "none"),
-                                           ("fma_boundaries", "fma_native", ("--native-builtins", "fma"), "fma")):
+                                           ("fma_boundaries", "fma_native", ("--native-builtins", "fma"), "fma"),
+                                           ("dispatch_attribution", "waw_affine", (), "none"),
+                                           ("dispatch_attribution", "raw_lcg", (), "none")):
             (src / f"{case}.metal").write_text((REPO / "cases" / f"{case}.metal").read_text())
             rc, so, se, line = run(src / f"{case}.metal", out, cache, name=entry, extra=extra)
             got = json.loads((out / f"{entry}.json").read_text())["toolchain"]["native_builtins"] if rc == 0 else None

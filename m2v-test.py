@@ -34,7 +34,7 @@ import m2v_ref
 RSQRT_CASES = ("precise_rsqrt_fp32_boundaries", "precise_rsqrt_fp32_old_fail_new_pass", "precise_rsqrt_fp32_special_values",
                "precise_rsqrt_fp32_rounding_boundaries", "precise_rsqrt_scoped_math_unchanged")
 ALL = ["activation", "softmax", "gemm", "tilematmul_rt", "tilematmul_h", "tilematmul", "packed_uint3", "aggregate_select",
-       "fma_domain", "fma_general", "controls", *RSQRT_CASES]
+       "fma_domain", "fma_general", "empty_submit", "warm_dispatch", "waw_repeat", "raw_chain", "controls", *RSQRT_CASES]
 if len(sys.argv) < 4:
     print(__doc__.split("\n\n")[0], file=sys.stderr)
     sys.exit(2)
@@ -595,6 +595,8 @@ def rsqrt_result(rec):
 
 COMPILE = {"fma_native": "--msl cases/fma_boundaries.metal --name fma_native --native-builtins fma",
            "fma_software": "--msl cases/fma_boundaries.metal --name fma_software",
+           "waw_affine": "--msl cases/dispatch_attribution.metal --name waw_affine",
+           "raw_lcg": "--msl cases/dispatch_attribution.metal --name raw_lcg",
            "packed_uint3_stride12": "--msl cases/packed_uint3_stride12.metal"}
 
 
@@ -703,6 +705,58 @@ def fma_case(case, triples):
     return {"status": "ok" if ok else "mismatch", "metric": "bit_diffs", "value": sum(counts.values()),
             "detail": "" if ok else detail, "next": "" if ok else f"per-triple bits: {case}.data.rows in results.json",
             "data": {"triples": n, **counts, "float_controls": fc, "rows": rows}}
+
+
+# ---- dispatch attribution ------------------------------------------------------------------------------------------
+
+N_ATTR, ITERS, WARMUP, REPS = 1 << 20, 32, 1, 3
+
+
+def lcg(x, steps):
+    a, c = m2v_ref.lcg_coeffs(steps)
+    return ((x.astype(np.uint64) * a + c) % 2 ** 32).astype(np.uint32)
+
+
+ATTR = {  # case: (entry, dispatches per submit, label, what the final buffer must equal)
+    "empty_submit": ("waw_affine", 0, "no dispatch", lambda x, k: np.zeros_like(x)),
+    "warm_dispatch": ("waw_affine", 1, "one independent dispatch", lambda x, k: lcg(x, 1)),
+    "waw_repeat": ("waw_affine", ITERS, "WAW: same output written each dispatch", lambda x, k: lcg(x, 1)),
+    "raw_chain": ("raw_lcg", ITERS, "RAW chain: each dispatch reads the previous result", lambda x, k: lcg(x, k)),
+}
+
+
+def attribution(case):
+    """One validated correctness run, then REPS timing runs (no validation layer, no timestamp queries) on the same
+    input files; every run's final buffer is checked. Host wall time covers vkQueueSubmit to the fence wait returning
+    for one submit of N dispatches, each followed by a compute-to-compute barrier, after WARMUP untimed submits."""
+    entry, iters, label, expect = ATTR[case]
+    spv, doc = artifact(entry)
+    x0 = rng.integers(0, 1 << 32, N_ATTR, dtype=np.uint32)
+    if entry == "waw_affine":
+        bufs, push, slot = bind(doc, {"in": w(f"{case}_in.bin", x0), "out": w(f"{case}_out.bin", np.zeros(N_ATTR, np.uint32))},
+                                {"count": struct.pack("<I", N_ATTR)})
+    else:
+        bufs, push, slot = bind(doc, {"x": w(f"{case}_x.bin", x0)}, {"count": struct.pack("<I", N_ATTR)})
+    want = expect(x0, iters * (1 + WARMUP))  # warm-up submits run the same dispatches on the same buffers first
+    walls = []
+    for rep in range(1 + REPS):
+        resf = os.path.join(out, f"{case}_res{rep}.bin")
+        r = run(spv, entry, (N_ATTR // 64, 1, 1), bufs, push, iters, dump=f"{slot['out' if 'out' in slot else 'x']}:{resf}", local="64 1 1",
+                warmup=WARMUP, timing=rep > 0, timestamps=False, fence_ms=FENCE_MS, deadline=FENCE_MS / 1e3 + MARGIN_S)
+        ok, where = same(np.fromfile(resf, np.uint32), want)
+        if not ok:
+            raise CaseFail("mismatch", f"{'timing' if rep else 'correctness'} run {rep}: {where}")
+        if rep:
+            walls.append(r["timing"]["wall_us"])
+    med = float(np.median(walls))
+    per_byte = 8 * N_ATTR if iters else 0  # each dispatch reads and writes count uint32 words
+    timing = {"mode": "host_wall", "timestamps": False, "validation": False, "reps": REPS, "wall_us": walls, "median_us": med,
+              "dispatches": iters, "warmup_submits": WARMUP, "bytes_per_dispatch": per_byte,
+              "per_dispatch_us": med / iters if iters else None,
+              "GBps": per_byte * iters / (med * 1e3) if iters else None,
+              "boundary": "vkQueueSubmit to fence wait return, one submit"}
+    return {"status": "ok", "metric": "median_us", "value": med, "detail": "", "next": "", "timing": timing,
+            "data": {"label": label, "count": N_ATTR, "final_value_checked": True}}
 
 
 # ---- refusal controls ----------------------------------------------------------------------------------------------
@@ -939,6 +993,8 @@ def _run_cases():
                     res[entry].update({k: CUR.get(k) for k in ("artifacts", "validation_errors", "runs")})
             elif case in ("fma_domain", "fma_general"):
                 res[case] = fma_case(case, m2v_ref.FMA_HALF if case == "fma_domain" else m2v_ref.FMA_GENERAL)
+            elif case in ATTR:
+                res[case] = attribution(case)
             elif case == "controls":
                 controls()
             elif case == "tilematmul":
@@ -990,7 +1046,12 @@ def _run_cases():
     for k, v in res.items():
         num = ("" if v["value"] is None else f"{v['metric']}: {v['value']}" if isinstance(v["value"], str)
                else f"{v['metric']}={v['value']:.4g}" if isinstance(v["value"], float) else f"{v['metric']}={v['value']}")
-        print(f"{WORD[v['status']]:<10} {k:<30} {num}".rstrip())
+        t = v["timing"]
+        if t:
+            num = (f"median {t['median_us']:.1f} us/submit over {t['reps']} runs, {t['dispatches']} dispatch{'es' if t['dispatches'] != 1 else ''}"
+                   + (f"; amortized per dispatch {t['per_dispatch_us']:.2f} us, {t['GBps']:.1f} GB/s of requested bytes" if t["dispatches"] else ""))
+        label = (v["data"] or {}).get("label") if isinstance(v["data"], dict) else None
+        print(f"{WORD[v['status']]:<10} {k:<30} {num}{f'  [{label}]' if label else ''}".rstrip())
         if not v["ok"]:
             print(f"           {v['detail']}")
             print(f"           next: {v['next'] or 'see ' + os.path.join(out, 'results.json')}")

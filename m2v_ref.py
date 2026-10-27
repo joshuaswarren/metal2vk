@@ -1,7 +1,7 @@
 """Exact CPU references for m2v-test.py's cases/*.metal checks, in plain Python (no numpy) so CI tests them directly.
 
 fma_ref is IEEE binary32 fma from exact rational arithmetic rounded once; in_half_domain is the input domain on which
-any correct fma, fused or not, must equal it."""
+any correct fma, fused or not, must equal it; lcg_coeffs gives the k-step map of dispatch_attribution.metal's LCG."""
 import fractions
 import math
 import struct
@@ -64,3 +64,15 @@ FMA_HALF = [(63.0, 65504.0, 1.0), (2.0 ** -24, -(2.0 ** -24), 2.0 ** -24), (2.0 
             (-2047 / 1024, 2047 / 1024, 3.0)]
 # each outside the domain for one reason: FP32 subnormal operand, operand not FP16, addend off the lattice, zero result
 OUT_OF_DOMAIN = [(TINY, 1.0, 0.0), (2.0 ** -25, 1.0, 0.0), (1.0, 1.0, 2.0 ** -50), (65504.0, 65504.0, -4290774016.0)]
+
+LCG_A, LCG_C = 1664525, 1013904223  # dispatch_attribution.metal's step(x) = x * A + C (mod 2^32)
+
+
+def lcg_coeffs(steps):
+    """(A_k, C_k) with step^k(x) = A_k * x + C_k (mod 2^32), by repeated squaring of the affine map."""
+    a, c, sa, sc = 1, 0, LCG_A, LCG_C
+    while steps:
+        if steps & 1:
+            a, c = (a * sa) % 2 ** 32, (c * sa + sc) % 2 ** 32
+        sa, sc, steps = (sa * sa) % 2 ** 32, (sc * sa + sc) % 2 ** 32, steps >> 1
+    return a, c
