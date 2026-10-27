@@ -13,6 +13,7 @@ Set M2V_SIBLING_ROOT to a TensorFold-layout checkout root (its zig/kernels/metal
 run the 32-kernel sibling parity block: 30 entries must exit 0, the dextents entry 3, the invalid wide_partial
 entry 5, and every module must be byte-identical to the sweep's.
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -349,7 +350,28 @@ def main():
         check(rc == 0 and bool(line) and line.get("name") == "packed_uint3_stride12",
               "packed_uint3 stride-12 kernel compiles to valid SPIR-V" + (f" ({se.strip()[:200]})" if rc else ""))
         if rc == 0:
-            args = json.loads((out / f"{line['name']}.json").read_text())["kernel"]["args"]
+            doc = json.loads((out / "packed_uint3_stride12.json").read_text())
+            check(doc.get("module_sha256") == hashlib.sha256((out / "packed_uint3_stride12.spv").read_bytes()).hexdigest()
+                  and isinstance(doc["toolchain"].get("clspv_markers"), list)
+                  and doc.get("source", {}).get("sha256") == hashlib.sha256(packed.encode()).hexdigest()
+                  and doc["source"]["file"] == "packed.metal",
+                  "reflection carries the module and source sha256 and the clspv marker list")
+            # a hit carries the same identity; an entry without it (an older m2v-compile) is recompiled, not served
+            rc, so, se, line = run(src / "packed.metal", out, cache)  # same --out: other dirs under root change the key
+            hit = json.loads((out / "packed_uint3_stride12.json").read_text())
+            check(line["cache"] == "hit" and hit.get("module_sha256") == doc["module_sha256"] and hit.get("source") == doc["source"],
+                  "a cache hit returns the reflection with its identity")
+            kj = cache / "keys" / [k for k in os.listdir(cache / "keys") if k.startswith(line["key"])][0] / "kernel.json"
+            old = json.loads(kj.read_text())
+            for k in ("module_sha256", "source"):
+                old.pop(k)
+            kj.write_text(json.dumps(old))
+            key = line["key"]
+            rc, so, se, line = run(src / "packed.metal", out, cache)
+            again = json.loads((out / "packed_uint3_stride12.json").read_text())
+            check(rc == 0 and line["cache"] == "miss" and line["key"] == key and again.get("module_sha256") == doc["module_sha256"],
+                  "a cache entry without module identity is recompiled, not served")
+            args = doc["kernel"]["args"]
             check([(a["kind"], a["binding"], a["metal_type"]) for a in args]
                   == [("storage_buffer", 0, "device const uint*"), ("storage_buffer", 1, "device uint*")],
                   "packed_uint3 kernel reflects two storage buffers")
