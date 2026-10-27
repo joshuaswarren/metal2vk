@@ -282,3 +282,48 @@ the sweep job. With `M2V_SIBLING_ROOT` pointing at a TensorFold-layout checkout 
 the 32 sibling kernels, it also runs the sibling parity block: 30 must compile, the `dextents` kernel must exit 3,
 the invalid `wide_partial` module must exit 5, and every module must be byte-identical to the sweep's; it also
 prints cold and warm medians for the 30.
+
+The hardware regression kernels in `cases/*.metal` need a GPU, so CI only compiles them (and drives `m2v-test.py`
+against a stand-in runner, `check_hw_driver`). Compile on any host with the toolchain, from the repo root, into a clean
+directory that stops at the first failure, then send what the GPU host needs in one step (`GPUHOST` is yours):
+
+```
+(set -e; o=out/cases; rm -rf $o
+python3 tools/m2v-compile --msl cases/packed_uint3_stride12.metal --out $o
+for e in select_control select_scalar select_aggregate; do python3 tools/m2v-compile --msl cases/aggregate_select.metal --name $e --out $o; done
+rsync -a m2v-run.c m2v-test.py cases out GPUHOST:metal2vk/)
+```
+
+Then on the GPU host, once: build the runner, and make the Khronos validation layer findable (or set `M2V_VALIDATION=0`
+to run without it):
+
+```
+cd ~/metal2vk && cc -O2 m2v-run.c -lvulkan -o m2v-run    # add -I<Vulkan-Headers>/include if the headers are not installed
+export VK_LAYER_PATH=<layer>/share/vulkan/explicit_layer.d LD_LIBRARY_PATH=<layer>/lib   # only for a layer outside the system paths
+```
+
+and one command per case, each into a new directory:
+
+```
+python3 m2v-test.py r-packed   ./m2v-run out/cases packed_uint3        # 12-byte triples read from byte offset 4
+python3 m2v-test.py r-select   ./m2v-run out/cases aggregate_select    # select_aggregate fails on a clspv without the v2 guard
+python3 m2v-test.py r-controls ./m2v-run out/cases controls            # refusals: corrupt module, wrong reflection, ...
+```
+
+Each prints one line per result (`PASS`, `FAIL`, `ERROR`, `SKIP`, `TIMEOUT`, `LOST`, `INCOMPLETE`), with what differed
+and the next step under a failure, then a summary naming the device and driver; exit 0 means every result passed.
+`r-*/results.json` records the device, driver, float controls, loaded Vulkan libraries with their sha256, and per
+result the typed status, the artifacts (module and reflection sha256, native-builtins recipe, clspv sha256 and patch
+markers), the validation error count and one receipt per runner call (its arguments, deadline, status, required
+features and times). A module whose sha256 differs from its reflection's `module_sha256`, a module compiled from a
+`cases/` file that has since changed, a reflection without that identity, the wrong recipe, a reflection whose arguments differ from the case's, a software
+Vulkan device and an `OUTDIR` that already holds files are all refused before any number is compared.
+
+The failure paths run without hanging the GPU: `M2V_RUN_INJECT=device_lost` (or `timeout`) makes the runner report that
+result after its real, completed fence wait; `M2V_RUN_INJECT=hang` makes it sleep on the CPU until `m2v-test.py`'s
+deadline (fence limit plus 10 s) kills it. In each case the next device run in the same invocation is `INCOMPLETE`:
+
+```
+M2V_RUN_INJECT=device_lost python3 m2v-test.py r-lost ./m2v-run out/cases packed_uint3 aggregate_select   # LOST, then INCOMPLETE
+M2V_RUN_INJECT=hang        python3 m2v-test.py r-hang ./m2v-run out/cases packed_uint3 aggregate_select   # TIMEOUT after 12 s, then INCOMPLETE
+```

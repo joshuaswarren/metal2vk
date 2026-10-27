@@ -18,6 +18,7 @@ import json
 import os
 import pathlib
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -216,6 +217,84 @@ def check_native_builtins(root):
     check(rc == 0, "an explicit argument ignores an invalid inherited variable")
 
 
+# A stand-in for m2v-run: emulates packed_uint3_stride12 (out = source[1:7] + [12, 4]) and prints the runner's JSON
+# result line. FAKE selects the outcome: ok, wrong (zeros), timeout, device_lost, cpu (a software device), noicd.
+FAKE_RUNNER = """\
+import json, os, struct, sys
+mode, a = os.environ.get("FAKE", "ok"), sys.argv
+bufs = [a[i + 1] for i in range(len(a)) if a[i] == "--buf"]
+dumps = [a[i + 1] for i in range(len(a)) if a[i] == "--dump"]
+res = {"m2v_run": 1, "status": "ok", "exit": 0, "detail": "", "entry": a[2], "required_features": [],
+       "device": {"name": "Fake GPU", "type": "cpu" if mode == "cpu" else "integrated_gpu", "driver_name": "fake",
+                  "driver_info": "fake 1"}, "float_controls": {},
+       "validation": {"requested": "--validation" in a, "layer_loaded": "--validation" in a, "errors": 0, "warnings": 0},
+       "timing": {"timestamps": False, "iters": 1, "warmup": 0, "wall_us": 10.0, "gpu_us": None}, "inject": None,
+       "libraries": ["/usr/lib/libvulkan.so.1"] + ([] if mode == "noicd" else ["/usr/lib/libvulkan_fake.so"])}
+if len(bufs) != 2:
+    res.update(status="error", exit=8, detail=f"{len(bufs)} --buf given, but entry {a[2]} uses set-0 bindings 0..1")
+elif mode in ("timeout", "device_lost"):
+    res.update(status=mode, exit=6 if mode == "timeout" else 7, detail="fake " + mode)
+else:
+    words = struct.unpack("<8I", open(bufs[0], "rb").read())
+    for d in dumps:
+        i, f = d.split(":", 1)
+        open(f, "wb").write(bytes(32) if mode == "wrong" else struct.pack("<8I", *words[1:7], 12, 4))
+print(json.dumps(res))
+sys.exit(res["exit"])
+"""
+
+
+def check_hw_driver(root, out):
+    """m2v-test.py against FAKE_RUNNER on real m2v-compile artifacts: typed statuses, the stop after a timeout or lost
+    device, and the refusals that need no GPU. Needs numpy (as m2v-test.py does)."""
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        print("skip m2v-test.py driver checks (no numpy)")
+        return
+    runner = root / "fake-m2v-run"
+    runner.write_text(f"#!{sys.executable}\n" + FAKE_RUNNER)
+    runner.chmod(0o755)
+
+    def drive(name, mode, spvdir, *cases):
+        d = root / "hw" / name
+        r = subprocess.run([sys.executable, str(REPO / "m2v-test.py"), str(d), str(runner), str(spvdir), *cases],
+                           capture_output=True, text=True, env=dict(os.environ, FAKE=mode), timeout=120)
+        res = json.loads((d / "results.json").read_text())["results"] if (d / "results.json").is_file() else {}
+        return r.returncode, {k: v["status"] for k, v in res.items()}, res, r.stdout
+
+    rc, st, res, so = drive("ok", "ok", out, "packed_uint3", "controls")
+    bad = {k: v["detail"] for k, v in res.items() if v["status"] != "ok"}
+    want = {"packed_uint3", "controls_corrupted_artifact", "controls_wrong_reflection", "controls_missing_identity",
+            "controls_wrong_recipe", "controls_runner_binding_check"}
+    check(rc == 0 and not bad and want <= set(st), f"driver: every result ok on a correct runner ({rc} {bad} {sorted(want - set(st))})")
+    check(all(set(v) == set(res["packed_uint3"]) for v in res.values()) and res["packed_uint3"]["runs"][0]["argv"][1] ==
+          "packed_uint3_stride12", "driver: every result has the same keys, and a receipt of the runner arguments")
+    rc, st, res, so = drive("wrong", "wrong", out, "packed_uint3")
+    check(rc == 1 and st == {"packed_uint3": "mismatch"} and "FAIL" in so, f"driver: a wrong result is a mismatch ({rc} {st})")
+    for mode in ("timeout", "device_lost"):
+        rc, st, res, so = drive(mode, mode, out, "packed_uint3", "aggregate_select")
+        check(rc == 1 and st.pop("packed_uint3") == mode and set(st.values()) == {"incomplete"},
+              f"driver: {mode}, then no further device work ({rc} {st})")
+    rc, st, res, so = drive("cpu", "cpu", out, "packed_uint3")
+    check(rc == 3 and st == {"packed_uint3": "unsupported"}, f"driver: a software Vulkan device is refused ({rc} {st})")
+    rc, st, res, so = drive("noicd", "noicd", out, "packed_uint3")
+    check(rc == 1 and st == {"packed_uint3": "error"} and "ICD" in res["packed_uint3"]["detail"],
+          f"driver: an unidentified ICD is refused ({rc} {st})")
+    stale = root / "hw-stale"
+    stale.mkdir()
+    for e in ("select_control", "select_scalar", "select_aggregate"):
+        shutil.copy(out / f"{e}.spv", stale)
+        doc = json.loads((out / f"{e}.json").read_text())
+        doc["source"]["sha256"] = "0" * 64  # as if cases/aggregate_select.metal changed after this compile
+        (stale / f"{e}.json").write_text(json.dumps(doc))
+    rc, st, res, so = drive("stale", "ok", stale, "aggregate_select")
+    check(rc == 1 and set(st.values()) == {"error"} and "stale" in res["select_control"]["detail"],
+          f"driver: a module older than its case source is refused ({rc} {st})")
+    rc, _, _, _ = drive("ok", "ok", out, "packed_uint3")
+    check(rc == 2, "driver: an OUTDIR that already holds a run is refused")
+
+
 def main():
     corpus = runpy.run_path(str(REPO / "sweep" / "mlx-core" / "mlx_core_run.py"))
     diagnostic = ("/private/cache/kernels/attention.h:12:7: error: invalid vector element type 'bool'"
@@ -378,6 +457,14 @@ def main():
         (src / "packed_wrong.metal").write_text(packed.replace("sizeof(packed_uint3) == 12", "sizeof(packed_uint3) == 16"))
         rc, so, se, line = run(src / "packed_wrong.metal", root / "packed_wrong_out", cache)
         check(rc == 4 and "packed_uint3 layout" in se, f"a wrong packed_uint3 size assertion fails the compile ({rc})")
+
+        # cases/aggregate_select.metal: all three entries compile; the numerical check needs a GPU (m2v-test.py aggregate_select)
+        (src / "aggregate_select.metal").write_text((REPO / "cases" / "aggregate_select.metal").read_text())
+        for entry in ("select_control", "select_aggregate", "select_scalar"):
+            rc, so, se, line = run(src / "aggregate_select.metal", out, cache, name=entry)
+            check(rc == 0 and line.get("name") == entry, f"aggregate_select case compiles: {entry}")
+
+        check_hw_driver(root, out)
 
         # two concurrent invocations of one cold key: both succeed, one cache entry
         (src / "plain.metal").write_text(PLAIN)

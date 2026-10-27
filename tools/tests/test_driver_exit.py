@@ -25,14 +25,15 @@ class DriverExitTests(unittest.TestCase):
     def test_runner_failure_is_not_a_successful_suite(self):
         result, receipt = self.run_case("activation")
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertTrue(receipt)
-        self.assertTrue(all(not entry["ok"] for entry in receipt.values()))
-        self.assertIn("FAIL", result.stdout)
+        self.assertTrue(receipt["results"])
+        self.assertTrue(all(not entry["ok"] for entry in receipt["results"].values()))
+        self.assertEqual(receipt["results"]["activation"]["status"], "error")
+        self.assertIn("ERROR", result.stdout)
 
     def test_missing_precise_module_fails_suite(self):
         result, receipt = self.run_case("precise_rsqrt_fp32_boundaries")
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertFalse(receipt["precise_rsqrt_fp32_boundaries"]["ok"])
+        self.assertFalse(receipt["results"]["precise_rsqrt_fp32_boundaries"]["ok"])
 
     def test_precise_status_controls_common_exit(self):
         # Stand in only for device execution; use the real case selection, result writer and exit gate.
@@ -49,7 +50,7 @@ state['_run_cases']()
                 result = subprocess.run([sys.executable, "-c", script, str(DRIVER), td, status],
                                         capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 0 if status == "pass" else 1, result.stderr)
-                entry = json.loads((Path(td) / "results.json").read_text())["precise_rsqrt_fp32_boundaries"]
+                entry = json.loads((Path(td) / "results.json").read_text())["results"]["precise_rsqrt_fp32_boundaries"]
                 self.assertEqual(entry["ok"], status == "pass")
 
     def test_failed_special_predicate_is_retained(self):
