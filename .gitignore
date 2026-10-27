@@ -1,3 +1,4 @@
+out/
 __pycache__/
 *.pyc
 bench/env-local.sh

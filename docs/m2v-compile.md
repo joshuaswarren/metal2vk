@@ -381,3 +381,50 @@ deadline (fence limit plus 10 s) kills it. In each case the next device run in t
 M2V_RUN_INJECT=device_lost python3 m2v-test.py r-lost ./m2v-run out/cases packed_uint3 aggregate_select   # LOST, then INCOMPLETE
 M2V_RUN_INJECT=hang        python3 m2v-test.py r-hang ./m2v-run out/cases packed_uint3 aggregate_select   # TIMEOUT after 12 s, then INCOMPLETE
 ```
+
+### Edit loop
+
+The full block above is for first setup. The cache key hashes the whole `cases/` directory, so after any edit it
+recompiles every module (about 4 s). While you iterate on one case, paste this once into a `bash` or `zsh` shell in the
+repo root. It recompiles only that case's modules, sends them, and runs the case into a new directory under `out/` (git ignores it) named for the case, the time and the shell:
+
+```
+m2v_loop() {  # usage: m2v_loop CASE      (one of the case names in step 4, except controls)
+  [ -n "$ZSH_VERSION" ] && setopt local_options sh_word_split   # zsh (the macOS default) does not split $n otherwise
+  local c=$1 f= n= e o=out/cases r=${M2V_REMOTE:-metal2vk}
+  case $c in
+    packed_uint3|controls) f=packed_uint3_stride12 ;;
+    aggregate_select) f=aggregate_select; n="select_control select_scalar select_aggregate" ;;
+    fma_domain|fma_general) f=fma_boundaries; n="fma_software fma_native" ;;
+    empty_submit|warm_dispatch|waw_repeat|raw_chain) f=dispatch_attribution; n="waw_affine raw_lcg" ;;
+    *) echo "m2v_loop: unknown case '$c'" >&2; return 2 ;;
+  esac
+  mkdir -p $o || return
+  if [ -z "$n" ]; then python3 tools/m2v-compile --msl cases/$f.metal --out $o || return; fi
+  for e in $n; do
+    if [ $e = fma_native ]; then python3 tools/m2v-compile --msl cases/$f.metal --name $e --native-builtins fma --out $o || return
+    else python3 tools/m2v-compile --msl cases/$f.metal --name $e --out $o || return; fi
+  done
+  local d=out/r-$c-$(date +%Y%m%d-%H%M%S)-$$-$RANDOM run="${M2V_RUN_PREFIX:+$M2V_RUN_PREFIX }python3 m2v-test.py"
+  if [ -z "$GPUHOST" ]; then $run $d ./m2v-run $o $c; return; fi
+  rsync -aq -e "ssh $SSHOPT" m2v-run.c m2v-test.py m2v_ref.py cases out "$GPUHOST:$r/" || return
+  ssh $SSHOPT "$GPUHOST" "cd $r && $run $d ./m2v-run $o $c"
+}
+```
+
+Set what applies, once per shell: `GPUHOST` (leave unset to run on this machine), `M2V_REMOTE` (the directory on the GPU
+host, relative to its home, default `metal2vk`), `SSHOPT` (extra `ssh` options, or empty), and `M2V_RUN_PREFIX` (for
+example `flock /tmp/gpu.lock timeout 60`). The remote command runs in a fresh non-interactive shell that does not see
+step 3's `export`, so put what the GPU host needs in the prefix with absolute paths, for example
+`env VK_LAYER_PATH=<layer>/share/vulkan/explicit_layer.d LD_LIBRARY_PATH=<layer>/lib flock /tmp/gpu.lock timeout 60`;
+without it the case reports `SKIP` (validation layer not found) and exits 3. The prefix may be left out only when the layer is in
+a system path, or when you run without it (`env M2V_VALIDATION=0 ...`). A local run (no `GPUHOST`) needs `./m2v-run`
+built first (step 3); without it the case ends `ERROR` with a bare `FileNotFoundError`. Do the first-setup steps once,
+including building `m2v-run` on the GPU host. Then an edit
+is the edit plus one command:
+
+```
+export GPUHOST=gpu-host SSHOPT=""
+export M2V_RUN_PREFIX="env VK_LAYER_PATH=<layer>/share/vulkan/explicit_layer.d LD_LIBRARY_PATH=<layer>/lib flock /tmp/gpu.lock timeout 60"
+$EDITOR cases/packed_uint3_stride12.metal && m2v_loop packed_uint3
+```
