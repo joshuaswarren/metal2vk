@@ -1,5 +1,6 @@
 import json
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -130,6 +131,85 @@ class GenShimExtras(unittest.TestCase):
                 self.assertIn(f"#define {t}{w}(...)", gen)
         self.assertTrue((d / "include" / "MetalPerformancePrimitives"
                          / "MetalPerformancePrimitives.h").exists())
+
+
+class MakeM2vlib(unittest.TestCase):
+    S = TOOLS / "make-m2vlib.py"
+    SPV = b"\x03\x02\x23\x07" + b"\x00" * 60
+
+    def fixture(self, refl=None, gates=None, constants=None):
+        d = Path(tempfile.mkdtemp())
+        spv = d / "m.spv"
+        spv.write_bytes(self.SPV)
+        rp = d / "m.json"
+        rp.write_text(json.dumps(refl if refl is not None else {
+            "kernels": [{
+                "name": "k1",
+                "workgroup_size": [64, 1, 1],
+                "args": [
+                    {"ordinal": 0, "kind": "storage_buffer", "binding": 1, "set": 0},
+                    {"ordinal": 1, "kind": "pod_push_constant", "offset": 16, "size": 8},
+                    {"ordinal": 2, "kind": "workgroup_memory", "spec_id": 3},
+                ]}],
+            "push_constant_regions": {"block": {"offset": 0, "size": 16}},
+        }))
+        out = d / "out.m2vlib"
+        extra = []
+        if gates is not None:
+            gp = d / "gates.json"
+            gp.write_text(json.dumps(gates))
+            extra += ["--gates", gp]
+        if constants is not None:
+            cp = d / "const.json"
+            cp.write_text(json.dumps(constants))
+            extra += ["--constants", cp]
+        return d, spv, rp, out, extra
+
+    def unpack(self, out):
+        blob = out.read_bytes()
+        self.assertEqual(blob[:4], b"M2VL")
+        ver, jlen = struct.unpack("<II", blob[4:12])
+        self.assertEqual(ver, 1)
+        desc = json.loads(blob[12:12 + jlen])
+        spv_at = blob[12 + jlen:]
+        pad = (len(spv_at) - len(self.SPV))
+        self.assertEqual(spv_at[pad:], self.SPV)
+        self.assertEqual((12 + jlen + pad) % 4, 0)  # spv offset is 4-aligned
+        return desc
+
+    def test_layout_and_descriptor(self):
+        d, spv, rp, out, extra = self.fixture()
+        r = run(self.S, spv, rp, out, *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fn = self.unpack(out)["functions"][0]
+        self.assertEqual(fn["name"], "k1")
+        self.assertEqual(fn["workgroup_size"], [64, 1, 1])
+        self.assertEqual(fn["buffers"], [{"arg": 0, "binding": 1, "set": 0}])
+        self.assertEqual(fn["push"]["size"], 24)  # pod end 24 > region end 16
+        self.assertEqual(fn["push"]["words"], [{"arg": 1, "offset": 16, "size": 8}])
+        self.assertEqual(fn["threadgroup"], [{"arg": 2, "spec_id": 3}])
+        self.assertEqual(fn["gate"]["state"], "unverified")
+
+    def test_gate_rules(self):
+        d, spv, rp, out, extra = self.fixture(
+            gates={"k1": {"state": "verified", "evidence": "t1"}})
+        r = run(self.S, spv, rp, out, *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.unpack(out)["functions"][0]["gate"]["state"], "verified")
+        for bad in ({"k1": {"state": "running"}},
+                    {"k1": {"state": "verified"}}):
+            d, spv, rp, out, extra = self.fixture(gates=bad)
+            r = run(self.S, spv, rp, out, *extra)
+            self.assertNotEqual(r.returncode, 0)
+
+    def test_constants_and_coopmat(self):
+        d, spv, rp, out, extra = self.fixture(
+            constants={"k1": [{"index": 0, "spec_id": 7, "type": "uint"}]})
+        r = run(self.S, spv, rp, out, "--uses-coopmat", *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fn = self.unpack(out)["functions"][0]
+        self.assertEqual(fn["constants"], [{"index": 0, "spec_id": 7, "type": "uint"}])
+        self.assertTrue(fn["uses_coopmat"])
 
 
 class Census(unittest.TestCase):
