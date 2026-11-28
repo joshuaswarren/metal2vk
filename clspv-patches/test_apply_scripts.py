@@ -32,13 +32,9 @@ def tree(files):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
     g = ["git", "-C", str(d)]
-    email = subprocess.run(["git", "config", "user.email"],
-                           capture_output=True, text=True).stdout.strip()
-    name = subprocess.run(["git", "config", "user.name"],
-                          capture_output=True, text=True).stdout.strip()
     subprocess.run(g + ["init", "-q"], check=True)
-    subprocess.run(g + ["config", "user.email", email], check=True)
-    subprocess.run(g + ["config", "user.name", name], check=True)
+    subprocess.run(g + ["config", "user.email", "ci@m2v.test"], check=True)
+    subprocess.run(g + ["config", "user.name", "ci"], check=True)
     subprocess.run(g + ["add", "-A"], check=True)
     subprocess.run(g + ["commit", "-qm", "c0"], check=True)
     return d
