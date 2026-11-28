@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent.parent
 CENSUS = ROOT / "census.py"
 
 
@@ -17,9 +17,18 @@ def run_census(kdir):
 
 
 class Census(unittest.TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         if shutil.which("clang") is None:
-            self.skipTest("clang not installed")
+            raise unittest.SkipTest("clang not installed")
+        r = subprocess.run(
+            ["clang", "--target=spir64", "-x", "cl", "-cl-std=clc++2021",
+             "-cl-ext=-__opencl_c_generic_address_space", "-fsyntax-only", "-"],
+            input="", capture_output=True, text=True)
+        if r.returncode != 0:
+            raise unittest.SkipTest("clang too old for the clc++2021/spir64 flags")
+
+    def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.k = Path(self.tmp.name)
 
