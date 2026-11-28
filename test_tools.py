@@ -1,0 +1,104 @@
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+
+def run(script, *args, cwd=None):
+    return subprocess.run([sys.executable, str(ROOT / script), *map(str, args)],
+                          capture_output=True, text=True, cwd=cwd, timeout=60)
+
+
+class ParseUzuMetrics(unittest.TestCase):
+    def page(self, entries):
+        """The payload sits escaped in the page; the parser unescapes \\" to " first."""
+        return "".join(json.dumps(e, separators=(",", ":")).replace('"', '\\"') for e in entries)
+
+    def entry(self, model="qwen3", part="macos-m1-pool", dev="macos-m1-pool",
+              out_toks=55.55, in_toks=1234.56, mem=4.5 * 2**30, src="checkpoint-x"):
+        return {"key": "k", "participant_key": part, "role": "r", "engine": "uzu",
+                "version": "1", "model": {"name": model},
+                "benchmarks": {dev: {"summary": {"output": {"autoregressive": out_toks},
+                                               "input": in_toks, "memory": mem},
+                                     "source": src}}}
+
+    def test_rows_for_the_named_device_sorted_and_formatted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp) / "page.html"
+            entries = [self.entry("b-model"), self.entry("a-model"),
+                       self.entry("c-model", dev="other-device")]  # different device key: skipped
+            page.write_text(self.page(entries))
+            r = run("parse-uzu-metrics.py", page, "macos-m1-pool")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines = r.stdout.strip().splitlines()
+            self.assertTrue(lines[0].startswith("macos-m1-pool: output tok/s"))
+            self.assertEqual(len(lines), 3)  # header + two matching rows
+            self.assertIn("a-model", lines[1])
+            self.assertIn("b-model", lines[2])
+            self.assertIn("out=   55.5", lines[1])
+            self.assertIn("in=  1234.6", lines[1])
+            self.assertIn("mem=   4.5", lines[1])
+            self.assertIn("checkpoint-x", lines[1])
+
+    def test_missing_device_and_unparseable_rows_are_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp) / "page.html"
+            e = self.entry("m")
+            e["benchmarks"] = {}          # no summary for the device
+            broken = '{"key":"k","participant_key":"p","role":"r","engine":"uzu","version":"1",{unclosed'
+            page.write_text(self.page([e]) + broken)
+            r = run("parse-uzu-metrics.py", page, "macos-m1-pool")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip().splitlines(), ["macos-m1-pool: output tok/s (autoregressive), input tok/s, resident GiB, checkpoint"])
+
+
+class HostApiSurvey(unittest.TestCase):
+    def test_counts_metal_types_methods_and_objc_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            metal = Path(tmp) / "crates/uzu-engine/src/backends/metal"
+            metal.mkdir(parents=True)
+            (metal / "a.rs").write_text(
+                "let d: MTLDevice = x.new_compute_pipeline_state_with_function(f);\n"
+                "enc.dispatch_threadgroups(a, b);\n"
+                "let s = metal::MTLSize::default();\n"
+                "objc2::runtime::Bool x; msg_send![o, retain];\n")
+            (metal / "b.rs").write_text("enc.end_encoding();\nbuf.contents();\n")
+            r = run("host-api-survey.py", tmp)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("files=2", r.stdout)
+            self.assertIn("('MTLDevice', 1)", r.stdout)
+            self.assertIn("('new_compute_pipeline_state_with_function', 1)", r.stdout)
+            self.assertIn("('end_encoding', 1)", r.stdout)
+            self.assertIn("('contents', 1)", r.stdout)
+            self.assertIn("objc2::runtime::Bool", r.stdout)
+
+
+class GenShimExtras(unittest.TestCase):
+    def test_the_committed_headers_match_what_the_generator_emits_today(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "gen-shim-extras.py"
+            shutil.copy(ROOT / "gen-shim-extras.py", script)
+            (Path(tmp) / "include").mkdir()  # the generator writes under include/ beside itself
+
+            r = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                               cwd=tmp, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((Path(tmp) / "include/m2v_vec_ctors.h").read_bytes(),
+                             (ROOT / "include/m2v_vec_ctors.h").read_bytes())
+            # the committed MPP header is a full Vulkan emulation that intentionally
+            # outgrew the generator's stub; only vec_ctors stays drift-checked.
+
+    def test_every_type_and_width_macro_is_emitted(self):
+        header = (ROOT / "include/m2v_vec_ctors.h").read_text()
+        for t in ("char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "float", "half"):
+            for w in (2, 3, 4, 8, 16):
+                self.assertIn(f"#define {t}{w}(...) m2v::mk<{t}{w}>(__VA_ARGS__)", header)
+
+
+if __name__ == "__main__":
+    unittest.main()
