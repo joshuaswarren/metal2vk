@@ -143,9 +143,9 @@ class MakeSpecs(unittest.TestCase):
         # every generated spec must match its committed twin byte for byte
         for n in gen_names:
             self.assertEqual((gen / n).read_text(), (committed / n).read_text(), n)
-        # known drift: wkv7_kernel.json is committed but the generator does
+        # known drift: ssm_kernel.json is committed but the generator does
         # not emit it (added by hand, or the generator lost the call site).
-        self.assertEqual(committed_names - gen_names, {"wkv7_kernel.json"})
+        self.assertEqual(committed_names - gen_names, {"ssm_kernel.json"})
         self.assertFalse(gen_names - committed_names)
 
 
