@@ -128,6 +128,27 @@ class DiffResults(unittest.TestCase):
         self.assertIn("k1", r.stdout)
 
 
+class MakeSpecs(unittest.TestCase):
+    def test_regenerates_committed_specs(self):
+        d = Path(tempfile.mkdtemp()) / "vlmb"
+        d.mkdir()
+        shutil.copy(REPO / "sweep" / "mlx-batch" / "vlmb" / "make_specs.py",
+                    d / "make_specs.py")
+        r = run(d / "make_specs.py")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        committed = REPO / "sweep" / "mlx-batch" / "vlmb" / "specs"
+        gen = d / "specs"
+        committed_names = {p.name for p in committed.iterdir()}
+        gen_names = {p.name for p in gen.iterdir()}
+        # every generated spec must match its committed twin byte for byte
+        for n in gen_names:
+            self.assertEqual((gen / n).read_text(), (committed / n).read_text(), n)
+        # known drift: wkv7_kernel.json is committed but the generator does
+        # not emit it (added by hand, or the generator lost the call site).
+        self.assertEqual(committed_names - gen_names, {"wkv7_kernel.json"})
+        self.assertFalse(gen_names - committed_names)
+
+
 class ScopedStatusGate(unittest.TestCase):
     def test_self_check_ok(self):
         r = run(REPO / "m2v_rsqrt_scoped_status_check.py")
