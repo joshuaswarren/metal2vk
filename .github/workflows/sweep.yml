@@ -29,6 +29,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Coverage gate CPU-only tests
         run: python3 -m unittest discover -s sweep/tests -p test_coverage.py -v
+      - name: clspv apply-script tests
+        run: python3 -m unittest discover -s clspv-patches -p test_apply_scripts.py -v
+      - name: Host tools CPU-only tests
+        run: |
+          python3 -m unittest discover -s host/tools -p test_corpus_metrics.py -v
+          python3 -m unittest discover -s host/tools -p test_host_tools.py -v
 
   clspv:
     runs-on: ubuntu-24.04
