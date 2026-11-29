@@ -29,7 +29,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Coverage gate CPU-only tests
         run: python3 -m unittest discover -s sweep/tests -p test_coverage.py -v
-      - name: Host tools CPU-only tests
+      - name: Census front-end tests (skips without a capable clang)
+        run: python3 -m unittest discover -s tools/tests -p test_census.py -v
+      - name: clspv apply-script contract tests
+        run: python3 -m unittest discover -s clspv-patches -p test_apply_patches.py -v
+- name: Host tools CPU-only tests
         run: python3 -m unittest discover -s tools/tests -p test_tools.py -v
 
   clspv:
