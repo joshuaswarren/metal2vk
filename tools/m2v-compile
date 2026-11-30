@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -43,7 +44,7 @@ REPO = HERE.parent
 sys.path.insert(0, str(REPO / "sweep"))
 import m2v_sweep  # noqa: E402
 
-SCHEMA = 2
+SCHEMA = 3  # 3: reflection carries module_sha256, source and toolchain.clspv_markers
 LOG = []  # every pipeline command with its rc and full output (failure logs)
 TIMEOUT = 120.0  # per-stage cap, set from --timeout
 
@@ -230,7 +231,14 @@ def main(argv=None):
                               "spv": str(out / (stem + ".spv")), "json": str(out / (stem + ".json")),
                               "seconds": round(time.time() - args.t0, 3)}))
 
-    if entry.is_dir() and (entry / "kernel.spv").is_file():  # hit: no compiler run
+    def complete():  # an entry from an older m2v-compile (no module identity) is recompiled, not served
+        try:
+            doc = json.loads((entry / "kernel.json").read_text())
+            return (entry / "kernel.spv").is_file() and "module_sha256" in doc and "source" in doc
+        except (OSError, ValueError):
+            return False
+
+    if complete():  # hit: no compiler run
         args.cache_state = "hit"
         copy_out(json.loads((entry / "meta.json").read_text())["name"])
         return
@@ -250,7 +258,7 @@ def main(argv=None):
                 fail(args, 4, "error", f"error: another m2v-compile holds key {key[:16]} past {args.timeout:.0f} s")
             time.sleep(0.05)
     try:
-        if entry.is_dir() and (entry / "kernel.spv").is_file():  # the other compiler finished while we waited
+        if complete():  # the other compiler finished while we waited
             args.cache_state = "hit"
             copy_out(json.loads((entry / "meta.json").read_text())["name"])
             return
@@ -318,13 +326,22 @@ def main(argv=None):
         doc["module"] = name + ".spv"
         doc["name"] = name
         doc["kernel"] = kern
-        doc["toolchain"] = fp
+        # identity a GPU host can check without the cache: the module's own hash, and the clspv-patches markers
+        # (metal2vk:<patch>:vN strings baked into clspv) that the binary hash in the fingerprint already implies
+        markers = sorted({m.decode() for m in re.findall(rb"metal2vk:[a-z0-9-]+:v[0-9]+",
+                                                         pathlib.Path(m2v_sweep.CLSPV).read_bytes())})
+        doc["module_sha256"] = hashlib.sha256(spv.read_bytes()).hexdigest()
+        # what was compiled, so a host can refuse a stale pair when the source file has changed since
+        doc["source"] = {"file": msl.name, "sha256": hashlib.sha256(msl.read_bytes()).hexdigest(), "name": args.name or "",
+                         "native_builtins": native, "defs": m2v_sweep.M2V_DEFS}
+        doc["toolchain"] = dict(fp, clspv_markers=markers)
         (staging / "kernel.spv").write_bytes(spv.read_bytes())
         (staging / "kernel.json").write_text(json.dumps(doc, indent=1) + "\n")
         (staging / "meta.json").write_text(json.dumps({"schema": SCHEMA, "key": key, "name": name,
                                                        "compile_seconds": round(time.time() - args.t0, 3),
                                                        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n")
         entry.parent.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(entry, ignore_errors=True)  # an incomplete older entry (see complete()); we hold the key's lock
         os.replace(staging, entry)  # atomic: the key is complete or absent
         staging = None
         copy_out(name)

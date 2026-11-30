@@ -165,13 +165,16 @@ template [[host_name("block_sum_f32")]] [[kernel]] decltype(block_sum<float>) bl
   ],
   "workgroup_size": null
  },
+ "module_sha256": "5b1e...0d",
+ "source": {"file": "block_sum.metal", "sha256": "9c41...7a", "name": "", "native_builtins": "none", "defs": []},
  "toolchain": {"clang": "clang version 23.1.1 (...)", "opt": "LLVM (http://llvm.org/):",
   "clspv": "LLVM (http://llvm.org/):", "clspv_sha256": "00bc...65", "include_sha256": "465c...50",
-  "clspv_patches_sha256": "9557...5e", "sources_sha256": "36e3...38"}
+  "clspv_patches_sha256": "9557...5e", "native_builtins": "none", "sources_sha256": "36e3...38",
+  "clspv_markers": ["metal2vk:apply-implicit-casts-lossless-merge:v2", "..."]}
 }
 ```
 
-(the only elisions are the repeated `kernels` entry and the 64-hex hashes), and how an omarchy-mlx style
+(the only elisions are the repeated `kernels` entry, the 64-hex hashes and the marker list), and how an omarchy-mlx style
 dispatcher maps it:
 
 - `values`, `partials`: descriptor set 0, bindings 0 and 1, `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER`.
@@ -185,6 +188,13 @@ dispatcher maps it:
   MSL kernels never produce one. `workgroup_memory` (set spec constant `spec_id` to the element count) comes only
   from the uzu DSL route today.
 - grid and threadgroup counts: from the caller, as in Metal dispatch (ceil over the threadgroup dims).
+
+`module_sha256` is the sha256 of the `.spv` written beside the JSON, `source` names the MSL file with its sha256 and
+the `--name`, native-builtins recipe and `M2V_DEFS` it was compiled with, and `toolchain.clspv_markers` lists the
+`metal2vk:<patch>:vN` markers found in the clspv binary (which patch versions it was built with). A host that receives
+the pair without the cache can check that the module is the one this reflection describes, that it is not older than
+the source file it names, and which clspv fixes produced it. These fields are written on a cache miss; a cached entry
+written by an earlier m2v-compile, without them, is recompiled on first use rather than served.
 
 ## Status and exit codes
 
