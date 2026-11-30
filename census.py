@@ -93,7 +93,10 @@ for f in coop_files:
     coop_rows.append((rel, f"FAIL({len(errs)})", msg[:110]))
 comp_files = sorted((root / "probes").rglob("*.comp")) if (root / "probes").is_dir() else []
 comp_ok = 0
-for f in comp_files:
+glslc_found = shutil.which("glslc") is not None
+if not glslc_found:
+    coop_rows.append(("glslc", "SKIP(glslc)", "glslc not installed; probes not compiled"))
+for f in comp_files if glslc_found else []:
     r = subprocess.run(["glslc", "--target-env=vulkan1.3", "-o", "/dev/null", str(f)], capture_output=True, text=True, check=False)
     errs = [ln for ln in r.stderr.splitlines() if "error:" in ln]
     rel = str(f.relative_to(root))
