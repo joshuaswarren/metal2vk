@@ -39,10 +39,25 @@ A bare PATH name passes tool validation but fails fingerprinting when no matchin
 | `none` (default) | clspv wraps one fused instruction in a software fallback for special operands (subnormals, overflow) |
 | `fma` | `fma` uses native GLSL Fma lowering: about 6x smaller disassembly for the measured one-`fma` kernel (95 against 615 lines), with no software special-case fallback |
 
-Vulkan does not guarantee fused rounding for GLSL Fma. `fma` changes results wherever the device instruction and the software path disagree. FP32 subnormal operands are a
-known place to look (a disagreement was seen on an M1 with the Asahi Honeykrisp driver; no public reproducer here yet).
-Enable it per kernel, after checking that kernel's operand range on each chip and driver you ship to; a kernel that
-passed says nothing about another kernel, input range or chip.
+Vulkan does not guarantee fused rounding for GLSL Fma. `fma` changes results wherever the device instruction and the software path disagree. Enable it per kernel, after
+checking that kernel's operand range on each chip and driver you ship to; a kernel that passed says nothing about
+another kernel, input range or chip. `m2v-test.py fma_domain` and `fma_general` (Tests, below) compare both recipes bit
+for bit with an exact CPU fma on public boundary inputs:
+
+- `fma_domain`: FP16 operands `a`, `b` and an FP32 addend on the 2^-48 lattice (`|c| <= 2^64`, nonzero exact result),
+  the shape of an FP16 GEMV with an FP32 accumulator. There `a*b` is exact in FP32, so every correct implementation,
+  fused or not, returns one correctly rounded add, and no subnormal or overflow can occur. The case refuses an input
+  outside that domain.
+- `fma_general`: FP32 boundaries (subnormal operands and results, signed zeros, overflow, rounding ties). It is a
+  negative control and is expected to fail on hardware that flushes FP32 subnormals; it is never a tolerance pass.
+
+Measured on an M1 (Mac mini, G13G B1) under Asahi Linux 7.2.12 with Honeykrisp Mesa 26.2.5 and with Mesa 26.3.0-devel
+(git-e7631595df), identical bits on both: `fma_domain` 16 of 16 exact for both recipes; `fma_general` 9 of 16. All
+7 failures have an FP32 subnormal operand or result, both recipes flush it to zero, and they differ from each other on
+one triple (`2^-149 * 0.5 + 2^-149`: software `0x00000001`, native `0`). The driver reports
+`shaderDenormPreserveFloat32 = false`, `shaderDenormFlushToZeroFloat32 = true`, and the modules request no
+float-control execution mode, so the software fallback does not make subnormals exact on this device either. Other
+chips and drivers are unmeasured.
 
 Do not enable `fma` for kernels using the scalar `precise::rsqrt` refinement: its compensated residual depends on
 default software-FMA semantics. See the [precise-rsqrt compatibility change](https://github.com/joshuaswarren/metal2vk/pull/103)
@@ -282,3 +297,134 @@ the sweep job. With `M2V_SIBLING_ROOT` pointing at a TensorFold-layout checkout 
 the 32 sibling kernels, it also runs the sibling parity block: 30 must compile, the `dextents` kernel must exit 3,
 the invalid `wide_partial` module must exit 5, and every module must be byte-identical to the sweep's; it also
 prints cold and warm medians for the 30.
+
+### Run the hardware cases
+
+The kernels in `cases/*.metal` need a GPU to run. CI only compiles them and drives `m2v-test.py` against a stand-in
+runner (`check_hw_driver`). You need the toolchain from the README's Quick start, steps 0 to 2: clspv built with
+`tools/apply-clspv-patches.sh` from this tree, `CLSPV`, `CLANG` and `OPT` exported, and `spirv-val` and `spirv-dis` on
+`PATH`. Running also needs `python3` with `numpy` and a Vulkan 1.3 GPU. The `select_aggregate` case is only meaningful on
+a clspv that carries the v2 lossless-merge guard; check yours first (no output means rebuild clspv from this tree):
+
+```
+strings "$CLSPV" | grep -o 'metal2vk:apply-implicit-casts-lossless-merge:v2' | head -1
+```
+
+**1. Compile** (any host with the toolchain, no GPU). From the repo root, into a clean directory; it stops at the first
+failure:
+
+```
+(set -e; o=out/cases; rm -rf $o
+python3 tools/m2v-compile --msl cases/packed_uint3_stride12.metal --out $o
+for e in select_control select_scalar select_aggregate; do python3 tools/m2v-compile --msl cases/aggregate_select.metal --name $e --out $o; done
+python3 tools/m2v-compile --msl cases/fma_boundaries.metal --name fma_software --out $o
+python3 tools/m2v-compile --msl cases/fma_boundaries.metal --name fma_native --native-builtins fma --out $o
+for e in waw_affine raw_lcg; do python3 tools/m2v-compile --msl cases/dispatch_attribution.metal --name $e --out $o; done)
+```
+
+**2. Send** to the GPU host in one step, only if it is a different machine (`GPUHOST` is yours). On a single machine, run
+step 3 from the same directory:
+
+```
+rsync -a m2v-run.c m2v-test.py m2v_ref.py cases out GPUHOST:metal2vk/
+```
+
+**3. Build the runner, once** on the GPU host, and make the Khronos validation layer findable (or set `M2V_VALIDATION=0`
+to run without it):
+
+```
+cd ~/metal2vk && cc -O2 m2v-run.c -lvulkan -o m2v-run    # add -I<Vulkan-Headers>/include if the headers are not installed
+export VK_LAYER_PATH=<layer>/share/vulkan/explicit_layer.d LD_LIBRARY_PATH=<layer>/lib   # only for a layer outside the system paths
+```
+
+**4. Run**, one command per case, each into a new directory. Every case but `fma_general` should print only `PASS`
+and exit 0. `fma_general` is a negative control: it exits 1 with `FAIL` by design, and the per-triple bits it records are
+the result.
+
+```
+python3 m2v-test.py r-packed   ./m2v-run out/cases packed_uint3        # 12-byte triples read from byte offset 4
+python3 m2v-test.py r-select   ./m2v-run out/cases aggregate_select    # select_aggregate fails on a clspv without the v2 guard
+python3 m2v-test.py r-domain   ./m2v-run out/cases fma_domain          # both fma recipes exact on the finite-half domain
+python3 m2v-test.py r-general  ./m2v-run out/cases fma_general         # expected FAIL: FP32 subnormals (see Math options)
+python3 m2v-test.py r-empty    ./m2v-run out/cases empty_submit        # submit with no dispatch
+python3 m2v-test.py r-warm     ./m2v-run out/cases warm_dispatch       # one dispatch after a warm-up submit
+python3 m2v-test.py r-waw      ./m2v-run out/cases waw_repeat          # 32 dispatches writing the same output (WAW)
+python3 m2v-test.py r-raw      ./m2v-run out/cases raw_chain           # 32 dispatches, each reading the last result (RAW)
+python3 m2v-test.py r-controls ./m2v-run out/cases controls            # refusals: corrupt module, wrong reflection, ...
+```
+
+On a shared GPU host, prefix each command with that host's GPU lock (for example `flock /tmp/gpu.lock timeout 60`).
+To choose a driver, set `VK_DRIVER_FILES` to its ICD file; `results.json` records which one loaded.
+
+Each prints one line per result (`PASS`, `FAIL`, `ERROR`, `SKIP`, `TIMEOUT`, `LOST`, `INCOMPLETE`), with what differed
+and the next step under a failure, then a summary naming the device and driver; exit 0 means every result passed.
+`r-*/results.json` records the device, driver, float controls, loaded Vulkan libraries with their sha256, and per
+result the typed status, the artifacts (module and reflection sha256, native-builtins recipe, clspv sha256 and patch
+markers), the validation error count and one receipt per runner call (its arguments, deadline, status, required
+features and times). A module whose sha256 differs from its reflection's `module_sha256`, a module compiled from a
+`cases/` file that has since changed, a reflection without that identity, the wrong recipe, a reflection whose arguments differ from the case's, a software
+Vulkan device and an `OUTDIR` that already holds files are all refused before any number is compared.
+
+The four dispatch cases first run once with the validation layer and check the final buffer, then three times without
+it and without timestamp queries, checking the buffer each time and reporting the median host wall time from
+`vkQueueSubmit` to the fence wait returning; per-dispatch figures are that time amortized over the submit. The byte
+figure counts what the kernel requests (4 bytes read and 4 written per element per dispatch, 1 Mi elements: 8 MiB),
+not DRAM traffic: a working set this size can stay in the system cache. `empty_submit` submits a command buffer with
+nothing recorded in it.
+These are dispatch diagnostics, not model performance.
+
+The failure paths run without hanging the GPU: `M2V_RUN_INJECT=device_lost` (or `timeout`) makes the runner report that
+result after its real, completed fence wait; `M2V_RUN_INJECT=hang` makes it sleep on the CPU until `m2v-test.py`'s
+deadline (fence limit plus 10 s) kills it. In each case the next device run in the same invocation is `INCOMPLETE`:
+
+```
+M2V_RUN_INJECT=device_lost python3 m2v-test.py r-lost ./m2v-run out/cases packed_uint3 aggregate_select   # LOST, then INCOMPLETE
+M2V_RUN_INJECT=hang        python3 m2v-test.py r-hang ./m2v-run out/cases packed_uint3 aggregate_select   # TIMEOUT after 12 s, then INCOMPLETE
+```
+
+### Edit loop
+
+The full block above is for first setup. The cache key hashes the whole `cases/` directory, so after any edit it
+recompiles every module (about 4 s). While you iterate on one case, paste this once into a `bash` or `zsh` shell in the
+repo root. It recompiles only that case's modules, sends them, and runs the case into a new directory under `out/` (git ignores it) named for the case, the time and the shell:
+
+```
+m2v_loop() {  # usage: m2v_loop CASE      (one of the case names in step 4, except controls)
+  [ -n "$ZSH_VERSION" ] && setopt local_options sh_word_split   # zsh (the macOS default) does not split $n otherwise
+  local c=$1 f= n= e o=out/cases r=${M2V_REMOTE:-metal2vk}
+  case $c in
+    packed_uint3|controls) f=packed_uint3_stride12 ;;
+    aggregate_select) f=aggregate_select; n="select_control select_scalar select_aggregate" ;;
+    fma_domain|fma_general) f=fma_boundaries; n="fma_software fma_native" ;;
+    empty_submit|warm_dispatch|waw_repeat|raw_chain) f=dispatch_attribution; n="waw_affine raw_lcg" ;;
+    *) echo "m2v_loop: unknown case '$c'" >&2; return 2 ;;
+  esac
+  mkdir -p $o || return
+  if [ -z "$n" ]; then python3 tools/m2v-compile --msl cases/$f.metal --out $o || return; fi
+  for e in $n; do
+    if [ $e = fma_native ]; then python3 tools/m2v-compile --msl cases/$f.metal --name $e --native-builtins fma --out $o || return
+    else python3 tools/m2v-compile --msl cases/$f.metal --name $e --out $o || return; fi
+  done
+  local d=out/r-$c-$(date +%Y%m%d-%H%M%S)-$$-$RANDOM run="${M2V_RUN_PREFIX:+$M2V_RUN_PREFIX }python3 m2v-test.py"
+  if [ -z "$GPUHOST" ]; then $run $d ./m2v-run $o $c; return; fi
+  rsync -aq -e "ssh $SSHOPT" m2v-run.c m2v-test.py m2v_ref.py cases out "$GPUHOST:$r/" || return
+  ssh $SSHOPT "$GPUHOST" "cd $r && $run $d ./m2v-run $o $c"
+}
+```
+
+Set what applies, once per shell: `GPUHOST` (leave unset to run on this machine), `M2V_REMOTE` (the directory on the GPU
+host, relative to its home, default `metal2vk`), `SSHOPT` (extra `ssh` options, or empty), and `M2V_RUN_PREFIX` (for
+example `flock /tmp/gpu.lock timeout 60`). The remote command runs in a fresh non-interactive shell that does not see
+step 3's `export`, so put what the GPU host needs in the prefix with absolute paths, for example
+`env VK_LAYER_PATH=<layer>/share/vulkan/explicit_layer.d LD_LIBRARY_PATH=<layer>/lib flock /tmp/gpu.lock timeout 60`;
+without it the case reports `SKIP` (validation layer not found) and exits 3. The prefix may be left out only when the layer is in
+a system path, or when you run without it (`env M2V_VALIDATION=0 ...`). A local run (no `GPUHOST`) needs `./m2v-run`
+built first (step 3); without it the case ends `ERROR` with a bare `FileNotFoundError`. Do the first-setup steps once,
+including building `m2v-run` on the GPU host. Then an edit
+is the edit plus one command:
+
+```
+export GPUHOST=gpu-host SSHOPT=""
+export M2V_RUN_PREFIX="env VK_LAYER_PATH=<layer>/share/vulkan/explicit_layer.d LD_LIBRARY_PATH=<layer>/lib flock /tmp/gpu.lock timeout 60"
+$EDITOR cases/packed_uint3_stride12.metal && m2v_loop packed_uint3
+```
