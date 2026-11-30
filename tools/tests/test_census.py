@@ -21,6 +21,8 @@ class Census(unittest.TestCase):
     def setUpClass(cls):
         if shutil.which("clang") is None:
             raise unittest.SkipTest("clang not installed")
+        if shutil.which("glslc") is None:
+            raise unittest.SkipTest("glslc not installed")
         r = subprocess.run(
             ["clang", "--target=spir64", "-x", "cl", "-cl-std=clc++2021",
              "-cl-ext=-__opencl_c_generic_address_space", "-fsyntax-only", "-"],
