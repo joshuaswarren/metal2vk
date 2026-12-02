@@ -21,6 +21,8 @@
 // the result of the final, already completed fence wait (hang: sleep on the CPU) so a supervisor's handling can be
 // tested without hanging the GPU.
 // Build: cc -O2 m2v-run.c -lvulkan -o m2v-run
+#include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -114,9 +116,9 @@ __attribute__((format(printf, 3, 4))) static void failf(const char* status, int 
   fprintf(stderr, "m2v-run: %s\n", d); finish(status, code, d);
 }
 
-static long num(const char* what, const char* s) {  // a whole decimal integer, or a usage error
-  char* end; long v = strtol(s, &end, 10);
-  if (!*s || *end) failf("error", 1, "%s wants an integer, got '%s'", what, s);
+static long long num(const char* what, const char* s, long long lo, long long hi) {  // a whole decimal in lo..hi, or a usage error
+  char* end; errno = 0; long long v = strtoll(s, &end, 10);
+  if (!*s || *end || errno || v < lo || v > hi) failf("error", 1, "%s wants an integer in %lld..%lld, got '%s'", what, lo, hi, s);
   return v;
 }
 
@@ -126,10 +128,12 @@ static void vkfail(VkResult r, const char* what, int line) {
 }
 #define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) vkfail(r_, #x, __LINE__); } while (0)
 
-static void* readf(const char* p, size_t* n) {
+static void* readf(const char* p, size_t* n) {  // the whole file; pipes too, where ftell has no answer
   FILE* f = fopen(p, "rb"); if (!f) { perror(p); failf("error", 3, "cannot read %s", p); }
-  fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
-  void* b = malloc(*n ? *n : 1); if (fread(b, 1, *n, f) != *n) failf("error", 3, "short read %s", p);
+  size_t cap = 1 << 16; char* b = malloc(cap); *n = 0;
+  for (size_t r; b && (r = fread(b + *n, 1, cap - *n, f)) > 0;)
+    if ((*n += r) == cap) b = realloc(b, cap *= 2);
+  if (!b || ferror(f)) failf("error", 3, "cannot read %s", p);
   fclose(f); return b;
 }
 
@@ -163,20 +167,21 @@ static const VkSubgroupFeatureFlags SUBGROUP_OPS[8] = { VK_SUBGROUP_FEATURE_BASI
 // whether spec constants 0, 1, 2 exist (clspv's workgroup size). SPIR-V 1.4+ lists every global an entry uses
 // in its OpEntryPoint interface; for older modules the bindings are those of the whole module.
 typedef struct { uint32_t caps[64]; int ncaps; int nbind, bind_ok, spec_ok, found; } Module;
+typedef struct { uint32_t id, val; } Dec;
 static Module scan(const uint32_t* w, size_t nw, const char* entry) {
   Module m = { .bind_ok = 1 }; uint32_t spec = 0;
   static uint32_t iface[4096]; size_t ni = 0;
   if (nw < 5 || w[0] != 0x07230203u) failf("error", 8, "not a SPIR-V module");
-  uint32_t bound = w[3]; uint32_t* binding = malloc(bound * sizeof *binding); uint32_t* set = calloc(bound, sizeof *set);
-  memset(binding, 0xff, bound * sizeof *binding);
+  // An OpDecorate takes at least 4 words, so nw / 4 bounds both lists; the header's id bound is untrusted.
+  Dec* binding = malloc((nw / 4 + 1) * sizeof *binding); Dec* set = malloc((nw / 4 + 1) * sizeof *set); size_t nbd = 0, nsd = 0;
   for (size_t i = 5; i < nw;) {
     uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
     if (n == 0 || i + n > nw) failf("error", 8, "malformed SPIR-V instruction at word %zu", i);
     if (op == 17 && m.ncaps < 64) m.caps[m.ncaps++] = w[i + 1];
-    if (op == 71 && n >= 4 && w[i + 1] < bound) {
+    if (op == 71 && n >= 4) {
       if (w[i + 2] == 1 && w[i + 3] < 3) spec |= 1u << w[i + 3];          // SpecId
-      if (w[i + 2] == 33) binding[w[i + 1]] = w[i + 3];                  // Binding
-      if (w[i + 2] == 34) set[w[i + 1]] = w[i + 3];                      // DescriptorSet
+      if (w[i + 2] == 33) binding[nbd++] = (Dec){ w[i + 1], w[i + 3] };   // Binding
+      if (w[i + 2] == 34) set[nsd++] = (Dec){ w[i + 1], w[i + 3] };       // DescriptorSet
     }
     if (op == 15 && n > 3 && !strncmp((const char*)&w[i + 3], entry, (n - 3) * 4) && strlen(entry) < (n - 3) * 4) {
       size_t k = 3 + strlen(entry) / 4 + 1;                              // words of the name, NUL included
@@ -187,11 +192,13 @@ static Module scan(const uint32_t* w, size_t nw, const char* entry) {
   }
   m.spec_ok = spec == 7u;
   uint64_t used = 0; int all = (w[1] < 0x00010400u);
-  for (uint32_t id = 0; id < bound; id++) {
-    if (binding[id] == 0xffffffffu || set[id] != 0) continue;
+  for (size_t b = 0; b < nbd; b++) {
+    uint32_t id = binding[b].id, s = 0;
+    for (size_t k = 0; k < nsd; k++) if (set[k].id == id) s = set[k].val;
+    if (s != 0) continue;
     int in = all;
     for (size_t k = 0; !in && k < ni; k++) in = iface[k] == id;
-    if (in) { if (binding[id] >= 64) m.bind_ok = 0; else used |= 1ull << binding[id]; }
+    if (in) { if (binding[b].val >= 64) m.bind_ok = 0; else used |= 1ull << binding[b].val; }
   }
   while (m.nbind < 64 && (used >> m.nbind) & 1) m.nbind++;
   if (used != (m.nbind == 64 ? ~0ull : (1ull << m.nbind) - 1)) m.bind_ok = 0;  // a gap: not 0..n-1
@@ -225,32 +232,30 @@ int main(int argc, char** argv) {
                       "[--dump I:F]... [--no-timestamps] [--timeout-ms N] [--validation]";
   if (argc < 6) { fprintf(stderr, "%s\n", usage); return 1; }
   const char* spv = argv[1]; const char* entry = argv[2]; R.entry = entry; R.timestamps = 1; R.iters = 1;
-  uint32_t g[3] = { num("GX", argv[3]), num("GY", argv[4]), num("GZ", argv[5]) };
+  uint32_t g[3] = { num("GX", argv[3], 0, UINT32_MAX), num("GY", argv[4], 0, UINT32_MAX), num("GZ", argv[5], 0, UINT32_MAX) };
   uint32_t local[3] = {0, 0, 0}; uint64_t timeout_ms = M2V_MAX_TIMEOUT_MS;
-  const char* pushf = NULL; const char* bufs[M2V_MAX_BUFS]; int nb = 0; const char* dumps[M2V_MAX_BUFS]; int nd = 0;
+  const char* pushf = NULL; const char* bufs[M2V_MAX_BUFS]; int nb = 0; const char* dumps[M2V_MAX_BUFS]; int didx[M2V_MAX_BUFS], nd = 0;
   for (int i = 6; i < argc; i++) {
     const char* a = argv[i]; const char* one = " --iters --warmup --push --buf --dump --timeout-ms ";
     char key[64]; snprintf(key, sizeof key, " %s ", a);
     int need = !strcmp(a, "--local") ? 3 : (!strcmp(a, "--no-timestamps") || !strcmp(a, "--validation")) ? 0 : strstr(one, key) ? 1 : -1;
     if (need < 0) failf("error", 1, "unknown option %s; %s", a, usage);
     if (i + need >= argc) failf("error", 1, "%s needs %d value(s)", a, need);
-    if (!strcmp(a, "--iters")) R.iters = num(a, argv[++i]);
-    else if (!strcmp(a, "--warmup")) R.warmup = num(a, argv[++i]);
-    else if (!strcmp(a, "--local")) for (int k = 0; k < 3; k++) local[k] = num(a, argv[++i]);
+    if (!strcmp(a, "--iters")) R.iters = num(a, argv[++i], 0, INT_MAX);
+    else if (!strcmp(a, "--warmup")) R.warmup = num(a, argv[++i], 0, INT_MAX);
+    else if (!strcmp(a, "--local")) for (int k = 0; k < 3; k++) local[k] = num(a, argv[++i], 1, UINT32_MAX);
     else if (!strcmp(a, "--push")) pushf = argv[++i];
     else if (!strcmp(a, "--buf")) { if (nb >= M2V_MAX_BUFS) failf("error", 1, "more than %d --buf", M2V_MAX_BUFS); bufs[nb++] = argv[++i]; }
     else if (!strcmp(a, "--dump")) { if (nd >= M2V_MAX_BUFS) failf("error", 1, "more than %d --dump", M2V_MAX_BUFS); dumps[nd++] = argv[++i]; }
     else if (!strcmp(a, "--no-timestamps")) R.timestamps = 0;
     else if (!strcmp(a, "--validation")) R.validation = 1;
-    else if (!strcmp(a, "--timeout-ms")) timeout_ms = num(a, argv[++i]);
+    else if (!strcmp(a, "--timeout-ms")) timeout_ms = num(a, argv[++i], 1, M2V_MAX_TIMEOUT_MS);
   }
-  if (R.iters < 0 || R.warmup < 0) failf("error", 1, "--iters and --warmup must be >= 0");
   if (!R.iters) R.timestamps = 0;  // an empty submit records nothing, timestamps included
-  if (timeout_ms < 1 || timeout_ms > M2V_MAX_TIMEOUT_MS) failf("error", 1, "--timeout-ms must be 1..%u", M2V_MAX_TIMEOUT_MS);
   for (int i = 0; i < nd; i++) {
-    const char* c = strchr(dumps[i], ':');
-    char idx[16]; snprintf(idx, sizeof idx, "%.*s", c ? (int)(c - dumps[i]) : 0, dumps[i]);
-    if (!c || num("--dump index", idx) < 0 || num("--dump index", idx) >= nb) failf("error", 1, "--dump %s: want IDX:FILE with IDX below %d", dumps[i], nb);
+    char* end; errno = 0; long long v = strtoll(dumps[i], &end, 10);
+    if (end == dumps[i] || *end != ':' || errno || v < 0 || v >= nb) failf("error", 1, "--dump %s: want IDX:FILE with IDX below %d", dumps[i], nb);
+    didx[i] = (int)v;
   }
   R.inject = getenv("M2V_RUN_INJECT");
   if (R.inject && strcmp(R.inject, "timeout") && strcmp(R.inject, "device_lost") && strcmp(R.inject, "hang"))
@@ -288,8 +293,8 @@ int main(int argc, char** argv) {
   }
   uint32_t nph = 0; vkEnumeratePhysicalDevices(inst, &nph, 0);
   VkPhysicalDevice phs[8]; if (nph > 8) nph = 8; vkEnumeratePhysicalDevices(inst, &nph, phs);
-  int want = getenv("M2V_DEV") ? num("M2V_DEV", getenv("M2V_DEV")) : 0;
-  if (want < 0 || (uint32_t)want >= nph) failf("unsupported", 5, "M2V_DEV=%d, but the loader reports %u device(s)", want, nph);
+  int want = getenv("M2V_DEV") ? num("M2V_DEV", getenv("M2V_DEV"), 0, INT_MAX) : 0;
+  if ((uint32_t)want >= nph) failf("unsupported", 5, "M2V_DEV=%d, but the loader reports %u device(s)", want, nph);
   VkPhysicalDevice ph = phs[want];
   static VkPhysicalDeviceVulkan12Properties p12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
   static VkPhysicalDeviceVulkan11Properties p11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &p12 };
@@ -322,8 +327,8 @@ int main(int argc, char** argv) {
       known = 1;
       VkBool32 have = CAPS[k].which == 3 ? hcm.cooperativeMatrix : *(VkBool32*)(have_f[CAPS[k].which] + CAPS[k].off);
       if (!have) failf("unsupported", 5, "module needs device feature %s (SPIR-V capability %u)", CAPS[k].name, cap);
-      if (!strstr(R.features, CAPS[k].name) && fl + strlen(CAPS[k].name) + 4 < sizeof R.features)
-        fl += sprintf(R.features + fl, "%s\"%s\"", fl ? "," : "", CAPS[k].name);
+      char q[64]; snprintf(q, sizeof q, "\"%s\"", CAPS[k].name);  // quoted: variablePointers is inside variablePointersStorageBuffer
+      if (!strstr(R.features, q) && fl + strlen(q) + 2 < sizeof R.features) fl += sprintf(R.features + fl, "%s%s", fl ? "," : "", q);
     }
     if (!known) failf("unsupported", 5, "module declares SPIR-V capability %u, which m2v-run does not map to a device feature", cap);
   }
@@ -418,7 +423,7 @@ int main(int argc, char** argv) {
     printf("iters=%d total_us=%.1f per_dispatch_us=%.3f wall_us=%.1f\n", R.iters, ns / 1e3, ns / 1e3 / R.iters, R.wall_us);
   }
   for (int i = 0; i < nd; i++) {
-    int idx = (int)strtol(dumps[i], 0, 10); const char* fn = strchr(dumps[i], ':') + 1;
+    int idx = didx[i]; const char* fn = strchr(dumps[i], ':') + 1;
     FILE* f = fopen(fn, "wb"); if (!f || fwrite(map[idx], 1, sz[idx], f) != sz[idx]) failf("error", 3, "cannot write %s", fn);
     fclose(f);
   }
