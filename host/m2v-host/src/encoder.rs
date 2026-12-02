@@ -281,20 +281,8 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         Ok(())
     }
 
-    /// Close the encoder; the command buffer stays open until [`CommandBuffer::end`].
+    /// Close the encoder (its `Drop` does the work); the command buffer stays open until [`CommandBuffer::end`].
     pub fn end(self) -> Result<()> {
-        unsafe {
-            self.cb.device.device.cmd_write_timestamp(
-                self.cb.raw,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                self.cb.query_pool,
-                1,
-            );
-        }
-        {
-            let mut st = self.cb.state.lock();
-            st.encoder_open = false;
-        }
         Ok(())
     }
 

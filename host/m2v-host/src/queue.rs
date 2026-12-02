@@ -83,7 +83,17 @@ impl CommandBuffer {
         if st.ended {
             return Err(Error::Invalid("end(): already ended".into()));
         }
-        unsafe { device.device.end_command_buffer(self.inner.raw)? };
+        // The end timestamp is written here, not by the encoder: an encoder dropped without end() would leave
+        // query 1 unwritten, and the waiter reads it with WAIT.
+        unsafe {
+            device.device.cmd_write_timestamp(
+                self.inner.raw,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                self.inner.query_pool,
+                1,
+            );
+            device.device.end_command_buffer(self.inner.raw)?
+        };
         st.ended = true;
         st.recording = false;
         Ok(())
