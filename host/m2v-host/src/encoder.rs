@@ -261,7 +261,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
     }
 
     /// Records a GPU timestamp into a user pool when the GPU reaches this point.
-    /// The pool is single-shot: it starts reset and `results` reads it once.
+    /// The query is reset just before the write: Vulkan creates queries uninitialized, and a reset write can repeat.
     pub fn write_timestamp(&mut self, pool: &TimestampPool, index: u32) -> Result<()> {
         if index >= pool.count {
             return Err(Error::Invalid(format!(
@@ -270,6 +270,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             )));
         }
         unsafe {
+            self.cb.device.device.cmd_reset_query_pool(self.cb.raw, **pool, index, 1);
             self.cb.device.device.cmd_write_timestamp(
                 self.cb.raw,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
