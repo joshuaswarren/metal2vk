@@ -470,17 +470,31 @@ fn available_instance_exts(entry: &ash::Entry) -> Result<Vec<std::ffi::CString>>
     })
 }
 
+impl Drop for TimestampPool {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_query_pool(self.pool, None) };
+    }
+}
+
 impl TimestampPool {
-    /// `None` for slots never written. Values in ns (timestampPeriod applied).
+    /// `None` for slots never written. Values in ns (timestampPeriod applied). Read after the
+    /// command buffer that wrote the pool has completed; this does not wait.
     pub fn results(&self) -> Result<Vec<Option<u64>>> {
-        let mut raw = vec![0u64; self.count as usize];
+        let mut raw = vec![[0u64; 2]; self.count as usize]; // [value, availability] per query
         unsafe {
-            self.device
-                .get_query_pool_results(self.pool, 0, &mut raw, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)?;
+            match self.device.get_query_pool_results(
+                self.pool,
+                0,
+                &mut raw,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+            ) {
+                Ok(()) | Err(vk::Result::NOT_READY) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(raw
             .into_iter()
-            .map(|v| if v == 0 { None } else { Some((v as f64 * self.period_ns as f64) as u64) })
+            .map(|[v, avail]| (avail != 0).then(|| (v as f64 * self.period_ns as f64) as u64))
             .collect())
     }
 }
