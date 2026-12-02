@@ -145,20 +145,9 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                 "dispatch_indirect: address {gpu_address:#x} does not cover 3 x u32"
             )));
         }
-        self.bind_descriptors(&pipeline)?;
         unsafe {
-            self.cb.device.device.cmd_push_constants(
-                self.cb.raw,
-                pipeline.layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                &self.push_data,
-            );
-            self.cb.device.device.cmd_dispatch_indirect(
-                self.cb.raw,
-                buffer.buffer,
-                offset,
-            );
+            self.bind_for_dispatch(&pipeline)?;
+            self.cb.device.device.cmd_dispatch_indirect(self.cb.raw, buffer.buffer, offset);
         }
         Ok(())
     }
@@ -217,14 +206,15 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             self.cb.device.device.cmd_pipeline_barrier(
                 self.cb.raw,
                 vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::DRAW_INDIRECT,
                 vk::DependencyFlags::empty(),
                 &[vk::MemoryBarrier {
                     src_access_mask: vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
                     dst_access_mask: vk::AccessFlags::SHADER_READ
                         | vk::AccessFlags::SHADER_WRITE
                         | vk::AccessFlags::TRANSFER_READ
-                        | vk::AccessFlags::TRANSFER_WRITE,
+                        | vk::AccessFlags::TRANSFER_WRITE
+                        | vk::AccessFlags::INDIRECT_COMMAND_READ,
                     ..Default::default()
                 }],
                 &[],
@@ -443,6 +433,13 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
     }
 
     unsafe fn record_dispatch(&mut self, pipeline: &Arc<Pipeline>, grid: [u32; 3]) -> Result<()> {
+        self.bind_for_dispatch(pipeline)?;
+        self.cb.device.device.cmd_dispatch(self.cb.raw, grid[0], grid[1], grid[2]);
+        Ok(())
+    }
+
+    /// Pipeline, descriptors and push constants for the next dispatch, direct or indirect.
+    unsafe fn bind_for_dispatch(&mut self, pipeline: &Arc<Pipeline>) -> Result<()> {
         // Bind at every dispatch so mid-encoder pipeline switches just work.
         self.cb.device.device.cmd_bind_pipeline(
             self.cb.raw,
@@ -462,7 +459,6 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                 &self.push_data,
             );
         }
-        self.cb.device.device.cmd_dispatch(self.cb.raw, grid[0], grid[1], grid[2]);
         Ok(())
     }
 

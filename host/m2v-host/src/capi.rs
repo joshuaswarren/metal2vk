@@ -14,6 +14,11 @@ use crate::{
     CommandBuffer, ConstantValue, Device, Encoder, Event, Library, Pipeline, Queue, TimestampPool,
 };
 
+/// A C array; NULL is empty. `slice::from_raw_parts` needs a non-null pointer even for length 0.
+unsafe fn c_slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+    if ptr.is_null() { &[] } else { std::slice::from_raw_parts(ptr, len) }
+}
+
 /// Status codes: OK, generic error (incl. Vulkan failures), unsupported
 /// capability, invalid input.
 #[repr(i32)]
@@ -377,7 +382,7 @@ pub unsafe extern "C" fn m2v_library_from_bytes(
     len: usize,
     out: *mut *mut m2v_library,
 ) -> m2v_status {
-    let bytes = std::slice::from_raw_parts(data, len);
+    let bytes = c_slice(data, len);
     match Library::from_bytes(device_ref(d), bytes) {
         Ok(l) => {
             *out = library_into(l);
@@ -425,8 +430,7 @@ pub unsafe extern "C" fn m2v_device_create_pipeline(
             return m2v_status::INVALID;
         }
     };
-    let constants: Vec<(u32, ConstantValue)> =
-        std::slice::from_raw_parts(constants, n_constants).iter().map(|c| (*c).into()).collect();
+    let constants: Vec<(u32, ConstantValue)> = c_slice(constants, n_constants).iter().map(|c| (*c).into()).collect();
     match device_ref(d).create_pipeline(library_ref(l), name, &constants) {
         Ok(p) => {
             *out = pipeline_into(p);
@@ -596,7 +600,7 @@ pub unsafe extern "C" fn m2v_encoder_set_bytes(
     bytes: *const u8,
     len: usize,
 ) -> m2v_status {
-    let slice = if bytes.is_null() { &[][..] } else { std::slice::from_raw_parts(bytes, len) };
+    let slice = c_slice(bytes, len);
     status_of(encoder_mut(e).set_bytes(index, slice))
 }
 
@@ -752,8 +756,7 @@ pub unsafe extern "C" fn m2v_queue_submit(
     >,
     user: *mut std::ffi::c_void,
 ) -> m2v_status {
-    let cbs: Vec<CommandBuffer> =
-        std::slice::from_raw_parts(cbs, n).iter().map(|c| cmdbuf_ref(*c).clone()).collect();
+    let cbs: Vec<CommandBuffer> = c_slice(cbs, n).iter().map(|c| cmdbuf_ref(*c).clone()).collect();
     let refs: Vec<&CommandBuffer> = cbs.iter().collect();
     // The C callback pointer + its user data are not Send by construction;
     // the queue contract is that the callback runs exactly once on the waiter
