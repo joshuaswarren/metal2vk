@@ -168,6 +168,7 @@ static const VkSubgroupFeatureFlags SUBGROUP_OPS[8] = { VK_SUBGROUP_FEATURE_BASI
 // in its OpEntryPoint interface; for older modules the bindings are those of the whole module.
 typedef struct { uint32_t caps[64]; int ncaps; int nbind, bind_ok, spec_ok, found; } Module;
 typedef struct { uint32_t id, val; } Dec;
+static int dec_cmp(const void* a, const void* b) { uint32_t x = ((const Dec*)a)->id, y = ((const Dec*)b)->id; return (x > y) - (x < y); }
 static Module scan(const uint32_t* w, size_t nw, const char* entry) {
   Module m = { .bind_ok = 1 }; uint32_t spec = 0;
   static uint32_t iface[4096]; size_t ni = 0;
@@ -192,10 +193,11 @@ static Module scan(const uint32_t* w, size_t nw, const char* entry) {
   }
   m.spec_ok = spec == 7u;
   uint64_t used = 0; int all = (w[1] < 0x00010400u);
+  qsort(set, nsd, sizeof *set, dec_cmp);
   for (size_t b = 0; b < nbd; b++) {
-    uint32_t id = binding[b].id, s = 0;
-    for (size_t k = 0; k < nsd; k++) if (set[k].id == id) s = set[k].val;
-    if (s != 0) continue;
+    uint32_t id = binding[b].id; Dec key = { id, 0 };
+    const Dec* s = bsearch(&key, set, nsd, sizeof *set, dec_cmp);
+    if (s && s->val != 0) continue;
     int in = all;
     for (size_t k = 0; !in && k < ni; k++) in = iface[k] == id;
     if (in) { if (binding[b].val >= 64) m.bind_ok = 0; else used |= 1ull << binding[b].val; }
