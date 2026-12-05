@@ -35,6 +35,9 @@ pub struct Encoder {
     /// Driver barriers actually recorded. Test-only observability.
     #[cfg(feature = "test-hooks")]
     barriers_recorded: u32,
+    /// bind_descriptors calls actually made. Test-only observability.
+    #[cfg(feature = "test-hooks")]
+    desc_binds: u32,
 }
 
 struct BoundSig {
@@ -52,6 +55,19 @@ struct BoundSig {
 /// push descriptors exactly when it returns true.
 pub(crate) fn use_push_descriptors(device: &DeviceInner) -> bool {
     device.use_push_descriptor
+}
+
+/// Vulkan's "compatible for set 0" rule: identically-defined set layouts and
+/// identical push-constant ranges. Set layouts are identical exactly when the
+/// buffer binding tables match; push ranges round sizes to 4-byte multiples
+/// (pipeline.rs), so push sizes 5 and 7 share the same 8-byte range.
+fn layout_compatible(
+    a_bindings: &[(u32, u32, u32)],
+    a_push_size: u32,
+    b_bindings: &[(u32, u32, u32)],
+    b_push_size: u32,
+) -> bool {
+    a_bindings == b_bindings && a_push_size.div_ceil(4) == b_push_size.div_ceil(4)
 }
 
 /// Cached pipelines specialised for one base pipeline's dynamic threadgroup
@@ -87,6 +103,8 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             addr_memo: Vec::new(),
             #[cfg(feature = "test-hooks")]
             barriers_recorded: 0,
+            #[cfg(feature = "test-hooks")]
+            desc_binds: 0,
         }
     }
 
@@ -283,6 +301,14 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         self.barriers_recorded
     }
 
+    /// Descriptor binds actually performed (layout-compatible rebinds skipped
+    /// by the bound-state signature don't count).
+    /// Compiled only with --features test-hooks.
+    #[cfg(feature = "test-hooks")]
+    pub fn descriptor_binds(&self) -> u32 {
+        self.desc_binds
+    }
+
     /// VK_EXT_debug_utils named group when the instance has it; documented no-op otherwise.
     pub fn push_debug_group(&mut self, name: &str) {
         if !self.cb.device.has_debug_utils {
@@ -422,6 +448,10 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
     }
 
     fn bind_descriptors(&mut self, pipeline: &Arc<Pipeline>) -> Result<()> {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.desc_binds += 1;
+        }
         // Honeykrisp on M2 Max (G14C) segfaults in vkCmdPushDescriptorSetKHR at
         // record time (2026-10-09); M2V_NO_PUSH_DESCRIPTOR=1 forces the plain
         // descriptor-set path on such drivers.
@@ -531,7 +561,18 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                 let same = Arc::ptr_eq(&s.resolved, pipeline);
                 (
                     same,
-                    same && s.addresses == self.addresses,
+                    // Descriptors persist in the command buffer across
+                    // pipelines that are compatible for set 0 — Vulkan
+                    // requires both identically-defined set layouts and
+                    // identical push-constant ranges — so a variant switch
+                    // with unchanged addresses needs no re-resolve or
+                    // re-push.
+                    layout_compatible(
+                        &s.resolved.buffer_bindings,
+                        s.resolved.push_size,
+                        &pipeline.buffer_bindings,
+                        pipeline.push_size,
+                    ) && s.addresses == self.addresses,
                     same && s.push_data == self.push_data,
                 )
             }
@@ -602,8 +643,27 @@ impl Drop for Encoder {
 
 #[cfg(test)]
 mod tests {
-    use super::constant_bits;
+    use super::{constant_bits, layout_compatible};
     use crate::ConstantValue;
+
+    /// Set-0 compatibility needs identical binding tables AND identical
+    /// push-constant ranges — a binding-table match alone lets a variant
+    /// switch skip a descriptor rebind under an incompatible layout (UB).
+    #[test]
+    fn layout_compat_requires_matching_push_ranges() {
+        let table = [(0u32, 0u32, 0u32), (1, 0, 0)];
+        assert!(layout_compatible(&table, 16, &table, 16));
+        // Push sizes rounding to the same 4-byte range stay compatible.
+        assert!(layout_compatible(&table, 5, &table, 7));
+        // Differing ranges make the layouts incompatible even when the
+        // binding tables match — this forces the descriptor rebind.
+        assert!(!layout_compatible(&table, 4, &table, 8));
+        assert!(!layout_compatible(&table, 16, &table, 20));
+        assert!(!layout_compatible(&table, 0, &table, 4));
+        // A differing binding table is incompatible regardless of push size.
+        let other = [(0u32, 0u32, 0u32)];
+        assert!(!layout_compatible(&table, 16, &other, 16));
+    }
 
     /// Pins the 32-bit spec-constant packing: f32 keeps its IEEE bit pattern
     /// (0.5/-0.0 must not collapse onto small or zero integers), bool packs
