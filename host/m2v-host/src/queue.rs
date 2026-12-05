@@ -114,7 +114,11 @@ pub struct QueueInner {
     pub(crate) variants: Mutex<HashMap<crate::encoder::VariantKey, Arc<crate::Pipeline>>>,
     /// Closed (taken) by Drop before the waiter is joined.
     tx: Option<Sender<SubmitJob>>,
-    waiter: Option<std::thread::JoinHandle<()>>,
+    /// Set right after spawn (the join handle cannot exist before the Arc).
+    waiter: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Thread id of the finisher the waiter spawned; Drop must not join the
+    /// waiter from it either (the waiter joins the finisher — circular join).
+    finisher_tid: Mutex<Option<std::thread::ThreadId>>,
 }
 
 pub(crate) struct FreeCb {
@@ -162,12 +166,17 @@ impl Drop for QueueInner {
         // Close the channel so the waiter drains the queued jobs and exits; join
         // before releasing anything so it never touches a half-dropped queue.
         drop(self.tx.take());
-        if let Some(h) = self.waiter.take() {
-            // The last strong reference can be the waiter's own while a job is
-            // still in flight, so this can run on the waiter thread; joining
-            // it there is EDEADLK and kills the waiter. The channel close
-            // above ends the loop right after, so the thread still exits.
-            if h.thread().id() != std::thread::current().id() {
+        let current = std::thread::current().id();
+        let on_waiter =
+            self.waiter.lock().as_ref().is_some_and(|h| h.thread().id() == current);
+        let on_finisher = *self.finisher_tid.lock() == Some(current);
+        if let Some(h) = self.waiter.lock().take() {
+            // The last strong reference can be the waiter's (or its finisher's)
+            // own while a job is still in flight, so this can run on a worker
+            // thread; joining it there is EDEADLK or a circular join. The
+            // channel close above ends the loop right after, so the thread
+            // still exits.
+            if !on_waiter && !on_finisher {
                 let _ = h.join();
             }
         }
@@ -197,26 +206,28 @@ impl Queue {
                 None,
             )?;
             let (tx, rx) = std::sync::mpsc::channel::<SubmitJob>();
+            let vk_queue = device.device.get_device_queue(device.queue_family, 0);
+            let inner = Arc::new(QueueInner {
+                device: device.clone(),
+                vk_queue,
+                pool: Mutex::new(pool),
+                free_cbs: Mutex::new(Vec::new()),
+                pending_waits: Mutex::new(Vec::new()),
+                variants: Mutex::new(HashMap::new()),
+                tx: Some(tx),
+                waiter: Mutex::new(None),
+                finisher_tid: Mutex::new(None),
+            });
             let waiter = {
                 let device = device.clone();
+                let queue = Arc::downgrade(&inner);
                 std::thread::Builder::new()
                     .name("m2v-queue".into())
-                    .spawn(move || waiter_loop(device, rx))
+                    .spawn(move || waiter_loop(device, queue, rx))
                     .map_err(|e| Error::Invalid(format!("queue thread: {e}")))?
             };
-            let vk_queue = device.device.get_device_queue(device.queue_family, 0);
-            Ok(Arc::new(Queue {
-                inner: Arc::new(QueueInner {
-                    device: device.clone(),
-                    vk_queue,
-                    pool: Mutex::new(pool),
-                    free_cbs: Mutex::new(Vec::new()),
-                    pending_waits: Mutex::new(Vec::new()),
-                    variants: Mutex::new(HashMap::new()),
-                    tx: Some(tx),
-                    waiter: Some(waiter),
-                }),
-            }))
+            *inner.waiter.lock() = Some(waiter);
+            Ok(Arc::new(Queue { inner }))
         }
     }
 
@@ -362,9 +373,30 @@ impl Queue {
     }
 }
 
-/// One waiter thread per queue: submits serially, waits the fence, converts the
-/// timestamps, recycles the command buffers, then runs the completion callback.
-fn waiter_loop(device: Arc<DeviceInner>, rx: Receiver<SubmitJob>) {
+struct InFlight {
+    job: SubmitJob,
+    fence: vk::Fence,
+    waits: Vec<(Arc<Event>, u64)>,
+}
+
+/// Two threads per queue: the waiter submits every job as it arrives and never
+/// blocks on GPU completion; the finisher waits each fence in submit order,
+/// converts the timestamps, recycles the command buffers and runs the
+/// completion callback. Keeping the wait out of the submit path lets the GPU
+/// stay fed while the caller is already encoding the next buffers — a single
+/// round trip per burst instead of one per command buffer.
+fn waiter_loop(device: Arc<DeviceInner>, queue: Weak<QueueInner>, rx: Receiver<SubmitJob>) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<InFlight>();
+    let finisher = {
+        let device = device.clone();
+        std::thread::Builder::new()
+            .name("m2v-finish".into())
+            .spawn(move || finish_loop(device, done_rx))
+            .expect("m2v-finish thread")
+    };
+    if let Some(q) = queue.upgrade() {
+        *q.finisher_tid.lock() = Some(finisher.thread().id());
+    }
     while let Ok(job) = rx.recv() {
         let queue = job.cbs.first().and_then(|cb| cb.queue.upgrade());
         // Test-only delay so lifecycle tests can land a caller-side drop while
@@ -423,6 +455,41 @@ fn waiter_loop(device: Arc<DeviceInner>, rx: Receiver<SubmitJob>) {
             finish_with_error(job, e.into());
             continue;
         }
+        // The finisher outlives this channel (dropped below after the loop); a
+        // dead finisher (panicked callback) fails the job loudly instead of
+        // leaving its wait unreaped.
+        if let Err(std::sync::mpsc::SendError(flight)) = done_tx.send(InFlight { job, fence, waits })
+        {
+            unsafe {
+                let _ = device
+                    .device
+                    .wait_for_fences(&[flight.fence], true, deadline_ns);
+                device.device.destroy_fence(flight.fence, None);
+            }
+            finish_with_error(flight.job, Error::Invalid("queue finisher is gone".into()));
+            break;
+        }
+    }
+    drop(done_tx);
+    let _ = finisher.join();
+}
+
+/// Waits each submitted job's fence in order and finishes it: timestamps,
+/// command-buffer recycling, completion callback. GPU-bound waits only ever
+/// happen here, so the submitter above never stalls behind execution.
+fn finish_loop(device: Arc<DeviceInner>, rx: Receiver<InFlight>) {
+    while let Ok(flight) = rx.recv() {
+        let InFlight { job, fence, waits } = flight;
+        let queue = job.cbs.first().and_then(|cb| cb.queue.upgrade());
+        // Test-only delay so lifecycle tests can land a caller-side drop while
+        // a job is in flight. Compiled only with --features test-hooks.
+        #[cfg(feature = "test-hooks")]
+        if let Ok(ms) = std::env::var("M2V_TEST_WAITER_DELAY_MS") {
+            if let Ok(ms) = ms.parse::<u64>() {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+        }
+        let deadline_ns = device.submit_seconds_ns();
         let outcome = unsafe { device.device.wait_for_fences(&[fence], true, deadline_ns) };
         let error = match outcome {
             Ok(()) => None,
