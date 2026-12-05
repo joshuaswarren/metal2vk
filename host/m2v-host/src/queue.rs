@@ -106,8 +106,9 @@ pub struct QueueInner {
     pub(crate) vk_queue: vk::Queue,
     pub(crate) pool: Mutex<vk::CommandPool>,
     pub(crate) free_cbs: Mutex<Vec<FreeCb>>,
-    /// Timeline waits applied to the next submit (Queue::wait_event).
-    pub(crate) pending_waits: Mutex<Vec<(vk::Semaphore, u64)>>,
+    /// Waits applied to the next real submit. The Arc keeps the semaphore
+    /// alive if the caller releases the event before the submit drains it.
+    pub(crate) pending_waits: Mutex<Vec<(Arc<Event>, u64)>>,
     /// Pipeline variants specialised for dynamic threadgroup lengths, keyed by
     /// library, function name, base constants and lengths. See Encoder::resolve_pipeline.
     pub(crate) variants: Mutex<HashMap<crate::encoder::VariantKey, Arc<crate::Pipeline>>>,
@@ -352,11 +353,11 @@ impl Queue {
 
     /// Make the NEXT submit on this queue wait until the event reaches `value`
     /// (Metal-style: the wait is queued on the GPU timeline, not host-blocking).
-    pub fn wait_event(&self, event: &Event, value: u64) -> Result<()> {
+    pub fn wait_event(&self, event: &Arc<Event>, value: u64) -> Result<()> {
         self.inner
             .pending_waits
             .lock()
-            .push((event.semaphore, value));
+            .push((event.clone(), value));
         Ok(())
     }
 }
@@ -383,16 +384,16 @@ fn waiter_loop(device: Arc<DeviceInner>, rx: Receiver<SubmitJob>) {
                 continue;
             }
         };
-        let waits: Vec<(vk::Semaphore, u64)> = queue
+        let waits: Vec<(Arc<Event>, u64)> = queue
             .as_ref()
             .map(|q| std::mem::take(&mut *q.pending_waits.lock()))
             .unwrap_or_default();
         let raws: Vec<vk::CommandBuffer> = job.cbs.iter().map(|c| c.raw).collect();
         let wait_infos: Vec<vk::SemaphoreSubmitInfo> = waits
             .iter()
-            .map(|(s, v)| {
+            .map(|(e, v)| {
                 vk::SemaphoreSubmitInfo::default()
-                    .semaphore(*s)
+                    .semaphore(e.semaphore)
                     .value(*v)
                     .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             })
@@ -426,11 +427,11 @@ fn waiter_loop(device: Arc<DeviceInner>, rx: Receiver<SubmitJob>) {
                 // wait below would never return. Cancel those waits (signal
                 // the value the submit asked for) so the queue drains, then
                 // wait for the device as usual.
-                for (semaphore, value) in &waits {
+                for (event, value) in &waits {
                     let _ = unsafe {
                         device.device.signal_semaphore(
                             &vk::SemaphoreSignalInfo::default()
-                                .semaphore(*semaphore)
+                                .semaphore(event.semaphore)
                                 .value(*value),
                         )
                     };
