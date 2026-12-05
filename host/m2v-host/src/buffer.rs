@@ -40,6 +40,126 @@ pub struct BufferInner {
     /// When `ptr` is a shim-created mmap (dma-buf imports), its length; 0 when
     /// `ptr` belongs to Vulkan (map_memory) or the caller (host wraps).
     pub(crate) map_len: usize,
+    /// Dedicated allocations only: wraps/imports own foreign pages and must
+    /// never re-enter the pool as a plain buffer.
+    pub(crate) poolable: bool,
+}
+
+/// A released dedicated buffer's Vulkan objects, kept for exact-size reuse:
+/// create_buffer + allocate_memory + map cost ~14us (4KiB) to ~1ms (16MiB) on
+/// Borealis, while a pool hit is a hash pop.
+pub(crate) struct PooledBuffer {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub ptr: *mut u8,
+    pub va: u64,
+    seq: u64,
+}
+
+unsafe impl Send for PooledBuffer {}
+
+pub(crate) enum GiveResult {
+    /// Entry stored, nothing evicted.
+    Stored,
+    /// Pool declined the entry; the caller destroys it as usual.
+    Rejected,
+    /// Entry stored by evicting the oldest pooled entry, returned here for
+    /// the caller to destroy (each entry is a live VkDeviceMemory and counts
+    /// against maxMemoryAllocationCount).
+    Evicted(PooledBuffer),
+}
+
+pub(crate) struct BufferPool {
+    by_size: std::collections::HashMap<u64, Vec<PooledBuffer>>,
+    bytes: u64,
+    entries: u64,
+    next_seq: u64,
+    /// Derived from the device's maxMemoryAllocationCount at open.
+    max_entries: u64,
+}
+
+impl BufferPool {
+    /// Bounds pooled memory: per-size depth and total bytes.
+    const MAX_PER_SIZE: usize = 64;
+    const MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+    pub(crate) fn new(max_entries: u64) -> Self {
+        BufferPool {
+            by_size: std::collections::HashMap::new(),
+            bytes: 0,
+            entries: 0,
+            next_seq: 0,
+            max_entries,
+        }
+    }
+
+    fn take(&mut self, size: u64) -> Option<PooledBuffer> {
+        let bucket = self.by_size.get_mut(&size)?;
+        let p = bucket.pop();
+        if bucket.is_empty() {
+            self.by_size.remove(&size);
+        }
+        let p = p?;
+        self.bytes -= size;
+        self.entries -= 1;
+        Some(p)
+    }
+
+    /// Remove the globally oldest pooled entry (smallest seq) and return it
+    /// for the caller to destroy.
+    fn evict_oldest(&mut self) -> Option<PooledBuffer> {
+        let mut oldest: Option<(u64, u64)> = None;
+        for (size, bucket) in &self.by_size {
+            for p in bucket {
+                if oldest.is_none_or(|(_, q)| p.seq < q) {
+                    oldest = Some((*size, p.seq));
+                }
+            }
+        }
+        let (size, seq) = oldest?;
+        let bucket = self.by_size.get_mut(&size)?;
+        let idx = bucket.iter().position(|p| p.seq == seq)?;
+        let p = bucket.remove(idx);
+        if bucket.is_empty() {
+            self.by_size.remove(&size);
+        }
+        self.bytes -= size;
+        self.entries -= 1;
+        Some(p)
+    }
+
+    /// `size` is the entry's allocation size. Evicts the oldest entry when the
+    /// entry cap (not the byte cap) is the only thing in the way.
+    fn give(&mut self, size: u64, mut entry: PooledBuffer) -> GiveResult {
+        if self.bytes + size > Self::MAX_BYTES
+            || self.by_size.get(&size).is_some_and(|b| b.len() >= Self::MAX_PER_SIZE)
+        {
+            return GiveResult::Rejected;
+        }
+        let mut evicted = None;
+        if self.entries >= self.max_entries {
+            match self.evict_oldest() {
+                Some(p) => evicted = Some(p),
+                None => return GiveResult::Rejected,
+            }
+        }
+        entry.seq = self.next_seq;
+        self.next_seq += 1;
+        self.by_size.entry(size).or_default().push(entry);
+        self.bytes += size;
+        self.entries += 1;
+        match evicted {
+            Some(p) => GiveResult::Evicted(p),
+            None => GiveResult::Stored,
+        }
+    }
+
+    /// Device teardown: hand every pooled object to the caller for destroy.
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = PooledBuffer> + '_ {
+        self.bytes = 0;
+        self.entries = 0;
+        self.by_size.values_mut().flat_map(|v| v.drain(..))
+    }
 }
 
 unsafe impl Send for BufferInner {}
@@ -56,6 +176,29 @@ impl Drop for BufferInner {
             return; // device already gone; Vulkan teardown frees everything
         };
         device.map.remove(self.va);
+        if self.poolable && self.memory != vk::DeviceMemory::null() {
+            let outcome = device.buffer_pool.lock().give(
+                self.len as u64,
+                PooledBuffer {
+                    buffer: self.buffer,
+                    memory: self.memory,
+                    ptr: self.ptr,
+                    va: self.va,
+                    seq: 0,
+                },
+            );
+            match outcome {
+                GiveResult::Stored => return,
+                GiveResult::Rejected => {}
+                GiveResult::Evicted(old) => {
+                    unsafe {
+                        device.device.destroy_buffer(old.buffer, None);
+                        device.device.free_memory(old.memory, None);
+                    }
+                    return;
+                }
+            }
+        }
         unsafe {
             device.device.destroy_buffer(self.buffer, None);
             device.device.free_memory(self.memory, None);
@@ -67,6 +210,23 @@ impl Buffer {
     pub(crate) fn allocate(device: &Arc<DeviceInner>, size: usize) -> Result<Arc<Buffer>> {
         if size == 0 {
             return Err(Error::Invalid("zero-size buffer".into()));
+        }
+        if let Some(p) = device.buffer_pool.lock().take(size as u64) {
+            let buffer = Arc::new(Buffer {
+                inner: BufferInner {
+                    device: Arc::downgrade(device),
+                    buffer: p.buffer,
+                    memory: p.memory,
+                    ptr: p.ptr,
+                    len: size,
+                    va: p.va,
+                    map_len: 0,
+                    poolable: true,
+                },
+            });
+            // The VA stays reserved while pooled; re-register the live weak.
+            device.map.register(p.va, &buffer, size as u64);
+            return Ok(buffer);
         }
         unsafe {
             let buffer = device.device.create_buffer(
@@ -109,6 +269,7 @@ impl Buffer {
                     len: size,
                     va,
                     map_len: 0,
+                    poolable: true,
                 },
             });
             device.map.register(va, &buffer, size as u64);
@@ -232,6 +393,7 @@ impl Buffer {
                     len: size,
                     va,
                     map_len: 0,
+                    poolable: false,
                 },
             });
             device.map.register(va, &buffer, size as u64);
@@ -359,6 +521,7 @@ impl Buffer {
                     len: size,
                     va,
                     map_len,
+                    poolable: false,
                 },
             });
             device.map.register(va, &buffer, size as u64);
@@ -406,14 +569,78 @@ impl Buffer {
             len: 0,
             va: 0,
             map_len: 0,
+            poolable: false,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Buffer;
+    use super::{Buffer, BufferPool, GiveResult, PooledBuffer};
     use crate::Error;
+    use ash::vk;
+
+    fn pooled(tag: u64) -> PooledBuffer {
+        PooledBuffer {
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            ptr: std::ptr::null_mut(),
+            va: tag,
+            seq: 0,
+        }
+    }
+
+    /// Repro: N distinct small sizes each hold a dedicated VkDeviceMemory, so
+    /// a byte-bounded pool alone can exhaust maxMemoryAllocationCount. At the
+    /// entry cap the newest give must evict the oldest entry, not grow.
+    #[test]
+    fn pool_evicts_oldest_at_entry_cap() {
+        let mut pool = BufferPool::new(3);
+        for size in [1u64, 2, 3] {
+            assert!(matches!(pool.give(size, pooled(size)), GiveResult::Stored));
+        }
+        // A fourth distinct size exceeds the cap: evict the oldest (size 1),
+        // keep the entry count at the cap.
+        let GiveResult::Evicted(old) = pool.give(4, pooled(4)) else {
+            panic!("expected eviction at the entry cap");
+        };
+        assert_eq!(old.va, 1, "oldest entry should be evicted");
+        assert_eq!(pool.entries, 3);
+        assert_eq!(pool.bytes, 2 + 3 + 4);
+        // The evicted entry was its bucket's only member: bucket removed.
+        assert!(!pool.by_size.contains_key(&1));
+        // take() then gives back the new oldest (size 2) on its own bucket.
+        let next = pool.give(5, pooled(5));
+        assert!(matches!(next, GiveResult::Evicted(_)));
+        let GiveResult::Evicted(old) = next else { unreachable!() };
+        assert_eq!(old.va, 2);
+    }
+
+    /// Repro: rejected gives must not insert empty buckets and take() must
+    /// remove a bucket that drained to zero, or the size map grows forever.
+    #[test]
+    fn pool_leaves_no_empty_buckets() {
+        let mut pool = BufferPool::new(64);
+        // Byte-cap rejection for never-seen sizes must not create buckets.
+        for i in 1..=64u64 {
+            let size = BufferPool::MAX_BYTES + i;
+            assert!(matches!(pool.give(size, pooled(i)), GiveResult::Rejected));
+        }
+        assert!(pool.by_size.is_empty(), "rejected gives left buckets");
+        // give+take returns the bucket map to empty.
+        assert!(matches!(pool.give(4096, pooled(7)), GiveResult::Stored));
+        assert!(pool.take(4096).is_some());
+        assert!(pool.by_size.is_empty(), "take left an empty bucket");
+        assert_eq!(pool.entries, 0);
+        assert_eq!(pool.bytes, 0);
+        // A bucket at MAX_PER_SIZE rejects without growing other buckets.
+        for _ in 0..BufferPool::MAX_PER_SIZE {
+            assert!(matches!(pool.give(8, pooled(8)), GiveResult::Stored));
+        }
+        assert!(matches!(pool.give(8, pooled(8)), GiveResult::Rejected));
+        assert_eq!(pool.by_size.len(), 1);
+    }
+
 
     #[test]
     fn check_host_ptr_rejects_null_and_zero() {

@@ -37,12 +37,20 @@ pub struct DeviceInner {
     /// create+destroy per submit, and pushes it back once it is signaled.
     pub(crate) fence_pool: parking_lot::Mutex<Vec<vk::Fence>>,
     pub(crate) map: Arc<AddressMap>,
+    /// Exact-size free list of released dedicated buffers; see `BufferPool`.
+    pub(crate) buffer_pool: parking_lot::Mutex<crate::buffer::BufferPool>,
 }
 
 impl Drop for DeviceInner {
     fn drop(&mut self) {
         for f in self.fence_pool.get_mut().drain(..) {
             unsafe { self.device.destroy_fence(f, None) };
+        }
+        for p in self.buffer_pool.get_mut().drain() {
+            unsafe {
+                self.device.destroy_buffer(p.buffer, None);
+                self.device.free_memory(p.memory, None);
+            }
         }
     }
 }
@@ -374,6 +382,12 @@ impl Device {
             has_dma_buf_import,
             map: Arc::new(AddressMap::new()),
             fence_pool: parking_lot::Mutex::new(Vec::new()),
+            // Pooled buffers each hold a VkDeviceMemory; cap entries at a
+            // quarter of the device's allocation limit so the pool cannot
+            // exhaust it while live buffers still need slots.
+            buffer_pool: parking_lot::Mutex::new(crate::buffer::BufferPool::new(
+                (props2.properties.limits.max_memory_allocation_count / 4).max(1) as u64,
+            )),
         });
         Ok(Arc::new(Device { inner, name_str: std::sync::OnceLock::new(), policy: crate::Policy::from_env()? }))
     }
