@@ -163,3 +163,102 @@ fn descriptor_rebind_keeps_each_dispatch_without_push_descriptors() {
         descriptor_messages.join("\n")
     );
 }
+
+/// Two kernels with an identical binding table and identical push range are
+/// set-0 compatible: switching between them with the same bound arguments
+/// must neither rebind descriptors nor repush equal push bytes. The counters
+/// prove both skips; the readback proves the pushed scalar recorded under the
+/// first kernel's layout still drove the last dispatch.
+/// Needs --features test-hooks. Skips unless M2V_GPU=1.
+#[test]
+fn kernel_switch_skips_rebind_and_repush() {
+    if !common::gpu_enabled() {
+        eprintln!("skip (M2V_GPU!=1)");
+        return;
+    }
+    assert!(
+        cfg!(feature = "test-hooks"),
+        "needs --features test-hooks (bind/push counters)"
+    );
+    let device = Device::new().expect("device");
+    let library = common::load(&device, "descriptors.m2vlib");
+    device
+        .policy()
+        .set_fallback("add_scalar", Fallback::Cpu("cpu_add_scalar".into()));
+    device
+        .policy()
+        .set_fallback("mul_scalar", Fallback::Cpu("cpu_mul_scalar".into()));
+    let queue = device.create_queue().expect("queue");
+    let p_add = device
+        .create_pipeline(&library, "add_scalar", &[])
+        .expect("add pipeline");
+    let p_mul = device
+        .create_pipeline(&library, "mul_scalar", &[])
+        .expect("mul pipeline");
+    let input = device.create_buffer(N * 4).expect("input");
+    let out = device.create_buffer(N * 4).expect("out");
+    let in1: Vec<f32> = (0..N).map(|i| i as f32 + 1.0).collect();
+    common::fill_f32(&input, &in1);
+    common::fill_f32(&out, &vec![0.0f32; N]);
+
+    let cb = queue.new_command_buffer().expect("cb");
+    #[cfg(feature = "test-hooks")]
+    let (binds, pushes);
+    {
+        let mut enc = cb.begin().expect("enc");
+        for p in [&p_add, &p_mul, &p_add, &p_mul] {
+            enc.set_pipeline(p).expect("pipeline");
+            enc.set_address(0, input.gpu_address()).expect("in address");
+            enc.set_address(1, out.gpu_address()).expect("out address");
+            enc.set_bytes(2, &3.0f32.to_le_bytes()).expect("scalar");
+            enc.dispatch_threadgroups([4, 1, 1], [64, 1, 1])
+                .expect("dispatch");
+            enc.barrier().expect("barrier");
+        }
+        #[cfg(feature = "test-hooks")]
+        {
+            binds = enc.descriptor_binds();
+            pushes = enc.pushes_recorded();
+        }
+        enc.end().expect("enc end");
+    }
+    cb.end().expect("cb end");
+    let completion = common::submit_and_wait(&queue, &[&cb], Duration::from_secs(60));
+    assert!(completion.error.is_none(), "GPU error: {:?}", completion.error);
+    #[cfg(feature = "test-hooks")]
+    {
+        assert_eq!(binds, 1, "same-table switches must not rebind descriptors");
+        assert_eq!(pushes, 1, "same-range same-data switches must not repush");
+    }
+    // All four dispatches write the same output and barriers serialise them,
+    // so the last (mul by 3) is what remains; it only lands correctly if the
+    // 3.0 pushed under add_scalar's layout survived three pipeline switches.
+    let want: Vec<f32> = in1.iter().map(|v| v * 3.0).collect();
+    assert_eq!(common::read_f32(&out, N), want);
+
+    // Steady-state cost of the skipped rebind+repush path.
+    let cb = queue.new_command_buffer().expect("timing cb");
+    let t = std::time::Instant::now();
+    {
+        let mut enc = cb.begin().expect("enc");
+        for i in 0..200usize {
+            let p = if i % 2 == 0 { &p_add } else { &p_mul };
+            enc.set_pipeline(p).expect("pipeline");
+            enc.set_address(0, input.gpu_address()).expect("in address");
+            enc.set_address(1, out.gpu_address()).expect("out address");
+            enc.set_bytes(2, &3.0f32.to_le_bytes()).expect("scalar");
+            enc.dispatch_threadgroups([4, 1, 1], [64, 1, 1])
+                .expect("dispatch");
+            enc.barrier().expect("barrier");
+        }
+        enc.end().expect("enc end");
+    }
+    let per_dispatch = t.elapsed() / 200;
+    cb.end().expect("cb end");
+    let completion = common::submit_and_wait(&queue, &[&cb], Duration::from_secs(60));
+    assert!(completion.error.is_none(), "GPU error: {:?}", completion.error);
+    eprintln!(
+        "kernel-switch same-args encode on {}: {per_dispatch:?}/dispatch",
+        device.name()
+    );
+}

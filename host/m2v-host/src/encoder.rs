@@ -38,6 +38,9 @@ pub struct Encoder {
     /// bind_descriptors calls actually made. Test-only observability.
     #[cfg(feature = "test-hooks")]
     desc_binds: u32,
+    /// cmd_push_constants calls actually made. Test-only observability.
+    #[cfg(feature = "test-hooks")]
+    pushes_recorded: u32,
 }
 
 struct BoundSig {
@@ -57,17 +60,22 @@ pub(crate) fn use_push_descriptors(device: &DeviceInner) -> bool {
     device.use_push_descriptor
 }
 
+/// Push ranges round sizes to 4-byte multiples (pipeline.rs), so push sizes
+/// 5 and 7 declare the same 8-byte range.
+fn push_ranges_equal(a_push_size: u32, b_push_size: u32) -> bool {
+    a_push_size.div_ceil(4) == b_push_size.div_ceil(4)
+}
+
 /// Vulkan's "compatible for set 0" rule: identically-defined set layouts and
 /// identical push-constant ranges. Set layouts are identical exactly when the
-/// buffer binding tables match; push ranges round sizes to 4-byte multiples
-/// (pipeline.rs), so push sizes 5 and 7 share the same 8-byte range.
+/// buffer binding tables match.
 fn layout_compatible(
     a_bindings: &[(u32, u32, u32)],
     a_push_size: u32,
     b_bindings: &[(u32, u32, u32)],
     b_push_size: u32,
 ) -> bool {
-    a_bindings == b_bindings && a_push_size.div_ceil(4) == b_push_size.div_ceil(4)
+    a_bindings == b_bindings && push_ranges_equal(a_push_size, b_push_size)
 }
 
 /// Cached pipelines specialised for one base pipeline's dynamic threadgroup
@@ -105,6 +113,8 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             barriers_recorded: 0,
             #[cfg(feature = "test-hooks")]
             desc_binds: 0,
+            #[cfg(feature = "test-hooks")]
+            pushes_recorded: 0,
         }
     }
 
@@ -307,6 +317,14 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
     #[cfg(feature = "test-hooks")]
     pub fn descriptor_binds(&self) -> u32 {
         self.desc_binds
+    }
+
+    /// vkCmdPushConstants calls actually recorded (layout-compatible repushes
+    /// skipped by the bound-state signature don't count).
+    /// Compiled only with --features test-hooks.
+    #[cfg(feature = "test-hooks")]
+    pub fn pushes_recorded(&self) -> u32 {
+        self.pushes_recorded
     }
 
     /// VK_EXT_debug_utils named group when the instance has it; documented no-op otherwise.
@@ -573,7 +591,12 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                         &pipeline.buffer_bindings,
                         pipeline.push_size,
                     ) && s.addresses == self.addresses,
-                    same && s.push_data == self.push_data,
+                    // A bound pipeline must have a push range compatible with
+                    // the layout the last push was recorded under; identical
+                    // ranges keep previously pushed values valid, so an
+                    // equal byte block needs no repush.
+                    push_ranges_equal(s.resolved.push_size, pipeline.push_size)
+                        && s.push_data == self.push_data,
                 )
             }
             None => (false, false, false),
@@ -599,6 +622,10 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         // vkCmdPushConstants with a zero-size range (honeykrisp G13C/G14C
         // segfault on it, 2026-10-09).
         if !same_push && !self.push_data.is_empty() {
+            #[cfg(feature = "test-hooks")]
+            {
+                self.pushes_recorded += 1;
+            }
             self.cb.device.device.cmd_push_constants(
                 self.cb.raw,
                 pipeline.layout,
