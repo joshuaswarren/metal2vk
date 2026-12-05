@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ash::vk;
 
@@ -27,6 +27,11 @@ pub struct Encoder {
     /// earlier command buffers submitted to the same queue, which this flag
     /// cannot see.
     pending_writes: bool,
+    /// Recently resolved (va base, len, buffer) regions. AddressMap lookups
+    /// take a global device lock; engines bind a small working set of buffers
+    /// so a hit skips the lock and the tree walk (the upgrade still checks
+    /// liveness, matching AddressMap::resolve semantics).
+    addr_memo: Vec<(u64, u64, Weak<crate::Buffer>)>,
     /// Driver barriers actually recorded. Test-only observability.
     #[cfg(feature = "test-hooks")]
     barriers_recorded: u32,
@@ -46,7 +51,7 @@ struct BoundSig {
 /// the fallback pool exactly when this returns false, and the encoder uses
 /// push descriptors exactly when it returns true.
 pub(crate) fn use_push_descriptors(device: &DeviceInner) -> bool {
-    device.has_push_descriptor && std::env::var_os("M2V_NO_PUSH_DESCRIPTOR").is_none()
+    device.use_push_descriptor
 }
 
 /// Cached pipelines specialised for one base pipeline's dynamic threadgroup
@@ -79,6 +84,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             tg_lengths: Vec::new(),
             bound: None,
             pending_writes: true,
+            addr_memo: Vec::new(),
             #[cfg(feature = "test-hooks")]
             barriers_recorded: 0,
         }
@@ -169,10 +175,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         let _ = threads_per_threadgroup; // already baked into the pipeline's spec constants
         let pipeline = self.resolve_pipeline()?;
         let (buffer, offset) = self
-            .cb
-            .device
-            .map
-            .resolve(gpu_address)
+            .resolve_addr(gpu_address)
             .ok_or_else(|| Error::Invalid(format!("dispatch_indirect: no buffer at address {gpu_address:#x}")))?;
         if offset % 4 != 0 || buffer.len() < (offset as usize + 12) {
             return Err(Error::Invalid(format!(
@@ -394,12 +397,36 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         Ok(variant)
     }
 
+    /// addr -> (buffer, offset) via the per-encoder memo, falling back to the
+    /// device's locked AddressMap. A dead weak entry falls through to the map,
+    /// which reports dropped buffers exactly like an unmemorised lookup.
+    fn resolve_addr(&mut self, addr: u64) -> Option<(Arc<crate::Buffer>, u64)> {
+        if let Some(i) = self
+            .addr_memo
+            .iter()
+            .position(|(va, len, _)| (*va..*va + *len).contains(&addr))
+        {
+            match self.addr_memo[i].2.upgrade() {
+                Some(buffer) => return Some((buffer, addr - self.addr_memo[i].0)),
+                None => {
+                    self.addr_memo.remove(i);
+                }
+            }
+        }
+        let (buffer, va, len) = self.cb.device.map.resolve_entry(addr)?;
+        if self.addr_memo.len() >= 16 {
+            self.addr_memo.remove(0);
+        }
+        self.addr_memo.push((va, len, Arc::downgrade(&buffer)));
+        Some((buffer, addr - va))
+    }
+
     fn bind_descriptors(&mut self, pipeline: &Arc<Pipeline>) -> Result<()> {
-        let device: &DeviceInner = &self.cb.device;
         // Honeykrisp on M2 Max (G14C) segfaults in vkCmdPushDescriptorSetKHR at
         // record time (2026-10-09); M2V_NO_PUSH_DESCRIPTOR=1 forces the plain
         // descriptor-set path on such drivers.
-        let use_push = use_push_descriptors(device);
+        let use_push = use_push_descriptors(&self.cb.device);
+        let max_range = self.cb.device.max_storage_buffer_range;
         let mut infos = Vec::with_capacity(pipeline.buffer_bindings.len());
         for (arg, _binding, _set) in &pipeline.buffer_bindings {
             let addr = self
@@ -410,18 +437,19 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                 .ok_or_else(|| {
                     Error::Invalid(format!("dispatch: no address bound for argument {arg}"))
                 })?;
-            let (buffer, offset) = device.map.resolve(addr).ok_or_else(|| {
+            let (buffer, offset) = self.resolve_addr(addr).ok_or_else(|| {
                 Error::Invalid(format!("dispatch: address {addr:#x} (argument {arg}) is not a live buffer"))
             })?;
-            if buffer.len() as u64 > device.max_storage_buffer_range {
+            if buffer.len() as u64 > max_range {
                 return Err(Error::Invalid(format!(
                     "buffer for argument {arg} is {} bytes, above maxStorageBufferRange ({})",
                     buffer.len(),
-                    device.max_storage_buffer_range
+                    max_range
                 )));
             }
             infos.push(buffer.descriptor_range(offset));
         }
+        let device: &DeviceInner = &self.cb.device;
         unsafe {
             if use_push {
                 let writes: Vec<vk::WriteDescriptorSet> = infos

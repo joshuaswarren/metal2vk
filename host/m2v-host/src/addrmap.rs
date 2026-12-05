@@ -55,15 +55,21 @@ impl AddressMap {
         self.ranges.lock().remove(&va);
     }
 
-    /// Which live buffer owns `addr`, and the offset into it.
-    pub(crate) fn resolve(&self, addr: u64) -> Option<(Arc<Buffer>, u64)> {
+    /// Which live buffer owns `addr`, plus the region's base and length so
+    /// callers can memoise the interval and skip the locked lookup.
+    pub(crate) fn resolve_entry(&self, addr: u64) -> Option<(Arc<Buffer>, u64, u64)> {
         let ranges = self.ranges.lock();
         let (&va, entry) = ranges.range(..=addr).next_back()?;
         if addr >= va + entry.len {
             return None;
         }
         let buffer = entry.buffer.upgrade()?;
-        Some((buffer, addr - va))
+        Some((buffer, va, entry.len))
+    }
+
+    /// Which live buffer owns `addr`, and the offset into it.
+    pub(crate) fn resolve(&self, addr: u64) -> Option<(Arc<Buffer>, u64)> {
+        self.resolve_entry(addr).map(|(b, va, _)| (b, addr - va))
     }
 
 }
