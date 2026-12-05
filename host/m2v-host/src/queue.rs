@@ -133,6 +133,9 @@ pub struct Completion {
 pub(crate) struct SubmitJob {
     pub(crate) vk_queue: vk::Queue,
     pub(crate) cbs: Vec<Arc<CbInner>>,
+    /// Timeline signals applied to this submit. The Arc keeps the semaphore
+    /// alive if the caller releases the event while the job is queued.
+    pub(crate) signals: Vec<(Arc<Event>, u64)>,
     pub(crate) on_complete: Option<Box<dyn FnOnce(crate::Completion) + Send>>,
 }
 
@@ -314,6 +317,7 @@ impl Queue {
         let job = SubmitJob {
             vk_queue: self.inner.vk_queue,
             cbs: command_buffers.iter().map(|c| c.inner.clone()).collect(),
+            signals: Vec::new(),
             on_complete,
         };
         self.inner
@@ -324,30 +328,26 @@ impl Queue {
             .map_err(|_| Error::Invalid("queue thread is gone".into()))
     }
 
-    /// Signal a timeline event from the GPU side: a tiny empty submit that
-    /// signals at `value`, so GPU-ordered consumers observe it in order.
-    pub fn signal_event(&self, event: &Event, value: u64) -> Result<()> {
-        let q: &QueueInner = &self.inner;
-        unsafe {
-            let fence = q
-                .device
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)?;
-            let signal = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(event.semaphore)
-                .value(value)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let infos = [vk::SubmitInfo2::default().signal_semaphore_infos(&signal)];
-            let res = q.device.device.queue_submit2(q.vk_queue, &infos, fence);
-            if let Err(e) = res {
-                q.device.device.destroy_fence(fence, None);
-                return Err(e.into());
-            }
-            let wait = q.device.device.wait_for_fences(&[fence], true, q.device.submit_seconds_ns());
-            q.device.device.destroy_fence(fence, None);
-            wait?;
-        }
-        Ok(())
+    /// Signal a timeline event on the GPU side, in submit order: a consumer
+    /// waiting on the timeline observes `value` only after previously queued
+    /// work. Returns once the signal is queued; wait on the event itself for
+    /// completion. The job rides the queue thread: the `VkQueue` may only be
+    /// submitted on from one thread at a time, so callers never submit
+    /// directly (a caller-thread submit raced the waiter on Arc Pro B60 and
+    /// segfaulted inside the driver).
+    pub fn signal_event(self: &Arc<Self>, event: &Arc<Event>, value: u64) -> Result<()> {
+        let job = SubmitJob {
+            vk_queue: self.inner.vk_queue,
+            cbs: Vec::new(),
+            signals: vec![(event.clone(), value)],
+            on_complete: None,
+        };
+        self.inner
+            .tx
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("queue is shutting down".into()))?
+            .send(job)
+            .map_err(|_| Error::Invalid("queue thread is gone".into()))
     }
 
     /// Make the NEXT submit on this queue wait until the event reaches `value`
@@ -365,7 +365,7 @@ impl Queue {
 /// timestamps, recycles the command buffers, then runs the completion callback.
 fn waiter_loop(device: Arc<DeviceInner>, rx: Receiver<SubmitJob>) {
     while let Ok(job) = rx.recv() {
-        let queue = job.cbs[0].queue.upgrade();
+        let queue = job.cbs.first().and_then(|cb| cb.queue.upgrade());
         // Test-only delay so lifecycle tests can land a caller-side drop while
         // a job is in flight. Compiled only with --features test-hooks.
         #[cfg(feature = "test-hooks")]
@@ -401,8 +401,19 @@ fn waiter_loop(device: Arc<DeviceInner>, rx: Receiver<SubmitJob>) {
             .iter()
             .map(|c| vk::CommandBufferSubmitInfo::default().command_buffer(*c))
             .collect();
+        let signal_infos: Vec<vk::SemaphoreSubmitInfo> = job
+            .signals
+            .iter()
+            .map(|(e, v)| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(e.semaphore)
+                    .value(*v)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            })
+            .collect();
         let submit_infos = [vk::SubmitInfo2::default()
             .wait_semaphore_infos(&wait_infos)
+            .signal_semaphore_infos(&signal_infos)
             .command_buffer_infos(&cb_infos)];
         let submit_result =
             unsafe { device.device.queue_submit2(job.vk_queue, &submit_infos, fence) };
@@ -446,8 +457,11 @@ fn waiter_loop(device: Arc<DeviceInner>, rx: Receiver<SubmitJob>) {
         unsafe { device.device.destroy_fence(fence, None) };
 
         // GPU timestamps: TOP of the first buffer to BOTTOM of the last.
-        let (gpu_start_ns, gpu_end_ns) =
-            if error.is_none() { unsafe { read_span_ns(&device, &job.cbs) } } else { (0, 0) };
+        let (gpu_start_ns, gpu_end_ns) = if error.is_none() && !job.cbs.is_empty() {
+            unsafe { read_span_ns(&device, &job.cbs) }
+        } else {
+            (0, 0)
+        };
 
         if let Some(q) = queue {
             recycle(&q, job.cbs);
