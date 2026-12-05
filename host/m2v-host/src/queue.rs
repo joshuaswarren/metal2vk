@@ -118,8 +118,9 @@ pub struct QueueInner {
     /// alive if the caller releases the event before the submit drains it.
     pub(crate) pending_waits: Mutex<Vec<(Arc<Event>, u64)>>,
     /// Pipeline variants specialised for dynamic threadgroup lengths, keyed by
-    /// library, function name, base constants and lengths. See Encoder::resolve_pipeline.
-    pub(crate) variants: Mutex<HashMap<crate::encoder::VariantKey, Arc<crate::Pipeline>>>,
+    /// base pipeline pointer then sorted (argument, length) list.
+    /// See Encoder::resolve_pipeline.
+    pub(crate) variants: Mutex<HashMap<usize, crate::encoder::VariantEntry>>,
     /// Closed (taken) by Drop before the waiter is joined.
     tx: Option<Sender<SubmitJob>>,
     /// Set right after spawn (the join handle cannot exist before the Arc).

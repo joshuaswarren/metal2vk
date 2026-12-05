@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ash::vk;
 
-use crate::{ConstantValue, DeviceInner, Error, Pipeline, Result, TimestampPool};
+#[cfg(test)]
+use crate::ConstantValue;
+use crate::{DeviceInner, Error, Pipeline, Result, TimestampPool};
 
 /// A compute command encoder. Created from [`CommandBuffer::begin`]; close it
 /// with [`Encoder::end`] before ending the command buffer.
@@ -46,20 +49,17 @@ pub(crate) fn use_push_descriptors(device: &DeviceInner) -> bool {
     device.has_push_descriptor && std::env::var_os("M2V_NO_PUSH_DESCRIPTOR").is_none()
 }
 
-/// Queue cache key for a dynamic-threadgroup pipeline variant: the library, the
-/// function name and the full specialization list (base function constants, then
-/// threadgroup lengths) that `Pipeline::create` receives.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct VariantKey {
-    /// Address of the base pipeline's library. Each cached variant holds an `Arc`
-    /// of that library, so no other library can reuse the address while the
-    /// entry exists.
-    library: usize,
-    name: String,
-    /// (constant index, 32-bit value as packed into the specialization data).
-    constants: Vec<(u32, u32)>,
+/// Cached pipelines specialised for one base pipeline's dynamic threadgroup
+/// lengths. The entry pins the base `Arc` so the pointer key cannot be
+/// recycled by a new allocation while the entry lives.
+pub(crate) struct VariantEntry {
+    _base: Arc<Pipeline>,
+    /// Keyed by the encoder's (argument, length) list sorted by argument, so
+    /// lookups borrow `tg_lengths` directly and need no key allocation.
+    by_lengths: HashMap<Vec<(u32, u32)>, Arc<Pipeline>>,
 }
 
+#[cfg(test)]
 fn constant_bits(value: &ConstantValue) -> u32 {
     match *value {
         ConstantValue::Bool(b) => b as u32,
@@ -137,7 +137,12 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         }
         match self.tg_lengths.iter_mut().find(|(a, _)| *a == index) {
             Some(slot) => slot.1 = bytes,
-            None => self.tg_lengths.push((index, bytes)),
+            None => {
+                self.tg_lengths.push((index, bytes));
+                // Sorted by argument so resolve_pipeline can borrow this list
+                // directly as the variant cache key.
+                self.tg_lengths.sort_unstable_by_key(|(a, _)| *a);
+            }
         }
         Ok(())
     }
@@ -344,10 +349,24 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             return Ok(base);
         }
         // Dynamic threadgroup memory: the lengths must be specialised into the
-        // pipeline (u32 spec constants). Variant pipelines are cached on the queue.
+        // pipeline (u32 spec constants). Variant pipelines are cached on the
+        // queue, keyed by base pipeline then the sorted (argument, length)
+        // list — hits need no key allocation.
+        let queue = self
+            .cb
+            .queue
+            .upgrade()
+            .ok_or_else(|| Error::Invalid("queue is gone".into()))?;
+        let ptr = Arc::as_ptr(&base) as usize;
+        let mut variants = queue.variants.lock();
+        if let Some(p) = variants
+            .get(&ptr)
+            .and_then(|e| e.by_lengths.get(self.tg_lengths.as_slice()))
+        {
+            return Ok(p.clone());
+        }
         // The lengths are spec ids, not declared function constants, so they
-        // travel to Pipeline::create separately; the cache key still names them.
-        let mut combined = base.constants.clone();
+        // travel to Pipeline::create separately.
         let mut lengths: Vec<(u32, u32)> = Vec::with_capacity(base.threadgroup.len());
         for (arg, spec_id) in &base.threadgroup {
             let len = self
@@ -360,27 +379,18 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                         "argument {arg} needs set_threadgroup_memory_length before dispatch"
                     ))
                 })?;
-            combined.push((*spec_id, ConstantValue::U32(len)));
             lengths.push((*spec_id, len));
-        }
-        // The key is every input of the Pipeline::create call below.
-        let key = VariantKey {
-            library: Arc::as_ptr(&base.library) as usize,
-            name: base.name.clone(),
-            constants: combined.iter().map(|(index, value)| (*index, constant_bits(value))).collect(),
-        };
-        let queue = self
-            .cb
-            .queue
-            .upgrade()
-            .ok_or_else(|| Error::Invalid("queue is gone".into()))?;
-        let mut variants = queue.variants.lock();
-        if let Some(p) = variants.get(&key) {
-            return Ok(p.clone());
         }
         let variant =
             Pipeline::create(&self.cb.device, &base.library, &base.name, &base.constants, &lengths)?;
-        variants.insert(key, variant.clone());
+        variants
+            .entry(ptr)
+            .or_insert_with(|| VariantEntry {
+                _base: base.clone(),
+                by_lengths: HashMap::new(),
+            })
+            .by_lengths
+            .insert(self.tg_lengths.clone(), variant.clone());
         Ok(variant)
     }
 
@@ -504,7 +514,8 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         }
         // A failure below (e.g. bind_descriptors) must not leave a signature
         // that no longer matches the recorded state; force a full rebind.
-        self.bound = None;
+        // take() keeps the signature's allocations for reuse after success.
+        let old = self.bound.take();
         if !same_pipeline {
             self.cb.device.device.cmd_bind_pipeline(
                 self.cb.raw,
@@ -527,12 +538,24 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                 &self.push_data,
             );
         }
-        self.bound = Some(BoundSig {
-            base: self.pipeline()?.clone(),
-            resolved: pipeline.clone(),
-            addresses: self.addresses.clone(),
-            push_data: self.push_data.clone(),
-            tg_lengths: self.tg_lengths.clone(),
+        let base = self.pipeline()?.clone();
+        self.bound = Some(match old {
+            // clone_from keeps the vectors' capacity across rebinding churn.
+            Some(mut s) => {
+                s.base = base;
+                s.resolved = pipeline.clone();
+                s.addresses.clone_from(&self.addresses);
+                s.push_data.clone_from(&self.push_data);
+                s.tg_lengths.clone_from(&self.tg_lengths);
+                s
+            }
+            None => BoundSig {
+                base,
+                resolved: pipeline.clone(),
+                addresses: self.addresses.clone(),
+                push_data: self.push_data.clone(),
+                tg_lengths: self.tg_lengths.clone(),
+            },
         });
         Ok(())
     }
