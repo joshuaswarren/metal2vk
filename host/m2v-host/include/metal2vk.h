@@ -187,6 +187,12 @@ m2v_status m2v_event_wait(struct m2v_event *e, uint64_t value, uint64_t timeout_
 m2v_status m2v_queue_signal_event(struct m2v_queue *q, struct m2v_event *e, uint64_t value);
 
 /**
+ * Signal the event from the host: the MTLSharedEvent `signaledValue` setter.
+ * `value` must exceed the event's current counter.
+ */
+m2v_status m2v_event_signal(struct m2v_event *e, uint64_t value);
+
+/**
  * Queue the next submit on this queue behind the event value.
  */
 m2v_status m2v_queue_wait_event(struct m2v_queue *q, struct m2v_event *e, uint64_t value);

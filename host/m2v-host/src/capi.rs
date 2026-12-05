@@ -369,6 +369,13 @@ pub unsafe extern "C" fn m2v_queue_signal_event(q: *mut m2v_queue, e: *mut m2v_e
     status_of(queue_ref(q).signal_event(event_ref(e), value))
 }
 
+/// Signal the event from the host: the MTLSharedEvent `signaledValue` setter.
+/// `value` must exceed the event's current counter.
+#[no_mangle]
+pub unsafe extern "C" fn m2v_event_signal(e: *mut m2v_event, value: u64) -> m2v_status {
+    status_of(event_ref(e).signal(value))
+}
+
 /// Queue the next submit on this queue behind the event value.
 #[no_mangle]
 pub unsafe extern "C" fn m2v_queue_wait_event(q: *mut m2v_queue, e: *mut m2v_event, value: u64) -> m2v_status {
