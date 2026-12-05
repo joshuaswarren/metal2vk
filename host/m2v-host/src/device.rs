@@ -382,7 +382,12 @@ impl Device {
             has_dma_buf_import,
             map: Arc::new(AddressMap::new()),
             fence_pool: parking_lot::Mutex::new(Vec::new()),
-            buffer_pool: parking_lot::Mutex::new(crate::buffer::BufferPool::new()),
+            // Pooled buffers each hold a VkDeviceMemory; cap entries at a
+            // quarter of the device's allocation limit so the pool cannot
+            // exhaust it while live buffers still need slots.
+            buffer_pool: parking_lot::Mutex::new(crate::buffer::BufferPool::new(
+                (props2.properties.limits.max_memory_allocation_count / 4).max(1) as u64,
+            )),
         });
         Ok(Arc::new(Device { inner, name_str: std::sync::OnceLock::new(), policy: crate::Policy::from_env()? }))
     }
