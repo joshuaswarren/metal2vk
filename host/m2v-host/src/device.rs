@@ -15,6 +15,8 @@ pub struct DeviceInner {
     pub(crate) queue_family: u32,
     pub(crate) info: DeviceInfo,
     pub(crate) timestamp_period: f32,
+    /// Parsed once at open; the env knob is a process-lifetime setting.
+    pub(crate) submit_seconds: f64,
     pub(crate) max_storage_buffer_range: u64,
     pub(crate) max_push_constants_size: u32,
     pub(crate) has_push_descriptor: bool,
@@ -368,6 +370,11 @@ impl Device {
             queue_family,
             info,
             timestamp_period: props2.properties.limits.timestamp_period,
+            submit_seconds: std::env::var("M2V_MAX_SUBMIT_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|ms| ms as f64 / 1000.0)
+                .unwrap_or(5.0),
             max_storage_buffer_range: props2.properties.limits.max_storage_buffer_range as u64,
             max_push_constants_size: props2.properties.limits.max_push_constants_size,
             has_push_descriptor,
@@ -526,15 +533,11 @@ impl DeviceInner {
     /// Every submit this shim issues must finish under this many seconds
     /// (`M2V_MAX_SUBMIT_MS`, default 5000).
     pub(crate) fn limits_gpu_submit_seconds(&self) -> f64 {
-        std::env::var("M2V_MAX_SUBMIT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|ms| ms as f64 / 1000.0)
-            .unwrap_or(5.0)
+        self.submit_seconds
     }
 
     pub(crate) fn submit_seconds_ns(&self) -> u64 {
-        (self.limits_gpu_submit_seconds() * 1e9) as u64
+        (self.submit_seconds * 1e9) as u64
     }
 
     pub(crate) fn find_host_memory_type(&self, flags: vk::MemoryRequirements) -> Result<u32> {

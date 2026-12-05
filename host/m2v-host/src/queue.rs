@@ -50,12 +50,17 @@ impl CommandBuffer {
                 self.inner.raw,
                 &vk::CommandBufferBeginInfo::default(),
             )?;
-            device.device.cmd_reset_query_pool(self.inner.raw, self.inner.query_pool, 0, 2);
+            device.device.cmd_reset_query_pool(
+                self.inner.raw,
+                self.inner.query_pool,
+                self.inner.first_query,
+                2,
+            );
             device.device.cmd_write_timestamp(
                 self.inner.raw,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
                 self.inner.query_pool,
-                0,
+                self.inner.first_query,
             );
         }
         st.recording = true;
@@ -90,7 +95,7 @@ impl CommandBuffer {
                 self.inner.raw,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 self.inner.query_pool,
-                1,
+                self.inner.first_query + 1,
             );
             device.device.end_command_buffer(self.inner.raw)?
         };
@@ -106,6 +111,9 @@ pub struct QueueInner {
     pub(crate) vk_queue: vk::Queue,
     pub(crate) pool: Mutex<vk::CommandPool>,
     pub(crate) free_cbs: Mutex<Vec<FreeCb>>,
+    /// Batch-created timestamp pools; each covers CB_BATCH command buffers.
+    /// Queue-lifetime objects, destroyed in Drop.
+    pub(crate) query_pools: Mutex<Vec<vk::QueryPool>>,
     /// Waits applied to the next real submit. The Arc keeps the semaphore
     /// alive if the caller releases the event before the submit drains it.
     pub(crate) pending_waits: Mutex<Vec<(Arc<Event>, u64)>>,
@@ -124,6 +132,7 @@ pub struct QueueInner {
 pub(crate) struct FreeCb {
     raw: vk::CommandBuffer,
     query_pool: vk::QueryPool,
+    first_query: u32,
     desc_pool: Option<vk::DescriptorPool>,
 }
 
@@ -156,6 +165,8 @@ pub struct CbInner {
     pub(crate) device: Arc<DeviceInner>,
     pub(crate) raw: vk::CommandBuffer,
     pub(crate) query_pool: vk::QueryPool,
+    /// This buffer's two timestamp slots inside the shared `query_pool`.
+    pub(crate) first_query: u32,
     /// Fallback descriptor pool when VK_KHR_push_descriptor is unavailable.
     pub(crate) desc_pool: Option<vk::DescriptorPool>,
     pub(crate) state: Mutex<CbState>,
@@ -185,10 +196,12 @@ impl Drop for QueueInner {
         unsafe {
             self.device.device.destroy_command_pool(pool, None);
             for free in frees {
-                self.device.device.destroy_query_pool(free.query_pool, None);
                 if let Some(p) = free.desc_pool {
                     self.device.device.destroy_descriptor_pool(p, None);
                 }
+            }
+            for qp in self.query_pools.lock().drain(..) {
+                self.device.device.destroy_query_pool(qp, None);
             }
         }
     }
@@ -212,6 +225,7 @@ impl Queue {
                 vk_queue,
                 pool: Mutex::new(pool),
                 free_cbs: Mutex::new(Vec::new()),
+                query_pools: Mutex::new(Vec::new()),
                 pending_waits: Mutex::new(Vec::new()),
                 variants: Mutex::new(HashMap::new()),
                 tx: Some(tx),
@@ -235,70 +249,87 @@ impl Queue {
         let q_arc: Arc<QueueInner> = self.inner.clone();
         let q: &QueueInner = &q_arc;
         unsafe {
+            /// Command buffers are allocated in batches: one
+            /// vkAllocateCommandBuffers + one vkCreateQueryPool covers CB_BATCH
+            /// buffers, which amortises ~10-20us per call on honeykrisp across
+            /// submit bursts that drain the free list.
+            const CB_BATCH: u32 = 8;
             let free = q.free_cbs.lock().pop();
-            let (raw, query_pool, desc_pool) = match free {
+            let (raw, query_pool, first_query, mut desc_pool) = match free {
                 Some(f) => {
-                    q.device
-                        .device
-                        .reset_command_buffer(f.raw, vk::CommandBufferResetFlags::RELEASE_RESOURCES)?;
+                    // No vkResetCommandBuffer: the pool was created with
+                    // RESET_COMMAND_BUFFER, so vkBeginCommandBuffer resets the
+                    // recycled buffer implicitly — that call is ~10-20us on
+                    // honeykrisp and was pure overhead per submit.
                     if let Some(p) = f.desc_pool {
                         q.device.device.reset_descriptor_pool(
                             p,
                             vk::DescriptorPoolResetFlags::empty(),
                         )?;
                     }
-                    (f.raw, f.query_pool, f.desc_pool)
+                    (f.raw, f.query_pool, f.first_query, f.desc_pool)
                 }
                 None => {
-                    let raw = q
+                    let raws = q
                         .device
                         .device
                         .allocate_command_buffers(&vk::CommandBufferAllocateInfo {
                             command_pool: *q.pool.lock(),
                             level: vk::CommandBufferLevel::PRIMARY,
-                            command_buffer_count: 1,
+                            command_buffer_count: CB_BATCH,
                             ..Default::default()
-                        })?[0];
+                        })?;
                     let query_pool = q.device.device.create_query_pool(
                         &vk::QueryPoolCreateInfo {
                             query_type: vk::QueryType::TIMESTAMP,
-                            query_count: 2,
+                            query_count: CB_BATCH * 2,
                             ..Default::default()
                         },
                         None,
                     )?;
-                    // Fallback only: each recycled command buffer owns a pool
-                    // sized for several encoders. Created whenever dispatch
-                    // will use plain descriptor sets (no extension, or the
-                    // M2V_NO_PUSH_DESCRIPTOR override).
-                    let desc_pool =
-                        (!crate::encoder::use_push_descriptors(q.device.as_ref())).then(|| {
-                        let sizes = [vk::DescriptorPoolSize {
-                            ty: vk::DescriptorType::STORAGE_BUFFER,
-                            descriptor_count: 2048,
-                        }];
-                        q.device
-                            .device
-                            .create_descriptor_pool(
-                                &vk::DescriptorPoolCreateInfo {
-                                    max_sets: 256,
-                                    pool_size_count: 1,
-                                    p_pool_sizes: sizes.as_ptr(),
-                                    ..Default::default()
-                                },
-                                None,
-                            )
-                            .expect("descriptor pool")
-                    });
-                    (raw, query_pool, desc_pool)
+                    q.query_pools.lock().push(query_pool);
+                    let mut free = q.free_cbs.lock();
+                    for (i, raw) in raws.iter().enumerate().skip(1) {
+                        free.push(FreeCb {
+                            raw: *raw,
+                            query_pool,
+                            first_query: i as u32 * 2,
+                            desc_pool: None,
+                        });
+                    }
+                    (raws[0], query_pool, 0, None)
                 }
             };
+            // Fallback only: each command buffer owns a pool sized for several
+            // encoders. Created whenever dispatch will use plain descriptor
+            // sets (no extension, or the M2V_NO_PUSH_DESCRIPTOR override).
+            if desc_pool.is_none() && !crate::encoder::use_push_descriptors(q.device.as_ref()) {
+                let sizes = [vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 2048,
+                }];
+                desc_pool = Some(
+                    q.device
+                        .device
+                        .create_descriptor_pool(
+                            &vk::DescriptorPoolCreateInfo {
+                                max_sets: 256,
+                                pool_size_count: 1,
+                                p_pool_sizes: sizes.as_ptr(),
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                        .expect("descriptor pool"),
+                );
+            }
             Ok(CommandBuffer {
                 inner: Arc::new(CbInner {
                     queue: Arc::downgrade(&q_arc),
                     device: q.device.clone(),
                     raw,
                     query_pool,
+                    first_query,
                     desc_pool,
                     state: Mutex::new(CbState {
                         recording: false,
@@ -581,8 +612,8 @@ unsafe fn read_span_ns(device: &DeviceInner, cbs: &[Arc<CbInner>]) -> (u64, u64)
         );
         v[0]
     };
-    let start = read(cbs[0].query_pool, 0);
-    let end = read(cbs[cbs.len() - 1].query_pool, 1);
+    let start = read(cbs[0].query_pool, cbs[0].first_query);
+    let end = read(cbs[cbs.len() - 1].query_pool, cbs[cbs.len() - 1].first_query + 1);
     let p = device.timestamp_period as f64;
     ((start as f64 * p) as u64, (end as f64 * p) as u64)
 }
@@ -593,6 +624,7 @@ fn recycle(queue: &QueueInner, cbs: Vec<Arc<CbInner>>) {
         free.push(FreeCb {
             raw: cb.raw,
             query_pool: cb.query_pool,
+            first_query: cb.first_query,
             desc_pool: cb.desc_pool,
         });
     }

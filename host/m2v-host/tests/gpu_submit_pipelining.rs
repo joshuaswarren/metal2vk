@@ -53,3 +53,79 @@ fn back_to_back_submits_do_not_stack_round_trips() {
         "{N} empty submits took {total:?}: submits still stack a fence wait each"
     );
 }
+
+#[test]
+fn submit_host_cost_breakdown() {
+    if !common::gpu_enabled() {
+        eprintln!("skip (M2V_GPU!=1)");
+        return;
+    }
+    let device = Device::new().expect("Vulkan 1.3 device");
+    let queue = device.create_queue().expect("queue");
+
+    const N: usize = 60;
+    // Each iteration waits for the previous submit's completion so the
+    // command buffer is recycled and new_command_buffer hits the free list.
+    let (mut t_new, mut t_begin, mut t_end, mut t_submit) =
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    let (tx, rx) = mpsc::channel::<()>();
+    for _ in 0..N {
+        let t = Instant::now();
+        let cb = queue.new_command_buffer().unwrap();
+        t_new += t.elapsed();
+        let t = Instant::now();
+        let enc = cb.begin().unwrap();
+        t_begin += t.elapsed();
+        enc.end().unwrap();
+        let t = Instant::now();
+        cb.end().unwrap();
+        t_end += t.elapsed();
+        let tx = tx.clone();
+        let t = Instant::now();
+        queue
+            .submit(&[&cb], Some(Box::new(move |c| {
+                assert!(c.error.is_none(), "submit error: {:?}", c.error);
+                let _ = tx.send(());
+            })))
+            .unwrap();
+        t_submit += t.elapsed();
+        rx.recv_timeout(Duration::from_secs(60)).expect("completion");
+    }
+    let n = N as u32;
+    eprintln!(
+        "recycled-cb host cost/submit on {}: new_cb {:?} begin {:?} end {:?} submit-call {:?}",
+        device.name(),
+        t_new / n,
+        t_begin / n,
+        t_end / n,
+        t_submit / n
+    );
+
+    // Alloc path: submit bursts outpace recycling, so most new_command_buffer
+    // calls here draw from a fresh allocate_command_buffers batch.
+    let mut t_new = Duration::ZERO;
+    let (tx, rx) = mpsc::channel::<()>();
+    for _ in 0..N {
+        let t = Instant::now();
+        let cb = queue.new_command_buffer().unwrap();
+        t_new += t.elapsed();
+        let enc = cb.begin().unwrap();
+        enc.end().unwrap();
+        cb.end().unwrap();
+        let tx = tx.clone();
+        queue
+            .submit(&[&cb], Some(Box::new(move |c| {
+                assert!(c.error.is_none(), "submit error: {:?}", c.error);
+                let _ = tx.send(());
+            })))
+            .unwrap();
+    }
+    for _ in 0..N {
+        rx.recv_timeout(Duration::from_secs(60)).expect("completion");
+    }
+    eprintln!(
+        "burst new_cb avg on {}: {:?}",
+        device.name(),
+        t_new / n
+    );
+}

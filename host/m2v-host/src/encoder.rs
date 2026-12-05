@@ -17,6 +17,10 @@ pub struct Encoder {
     /// pushed descriptors and push constants all persist in the command buffer
     /// until overwritten.
     bound: Option<BoundSig>,
+    /// Set by every command that writes device memory. A barrier recorded
+    /// with none pending orders no writes and is a spec no-op, so it is
+    /// skipped — one driver call saved per redundant barrier.
+    pending_writes: bool,
 }
 
 struct BoundSig {
@@ -68,6 +72,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             push_data: Vec::new(),
             tg_lengths: Vec::new(),
             bound: None,
+            pending_writes: false,
         }
     }
 
@@ -164,6 +169,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         unsafe {
             self.bind_for_dispatch(&pipeline)?;
             self.cb.device.device.cmd_dispatch_indirect(self.cb.raw, buffer.buffer, offset);
+            self.pending_writes = true;
         }
         Ok(())
     }
@@ -187,6 +193,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                 u32::from_ne_bytes([value; 4]),
             );
         }
+        self.pending_writes = true;
         Ok(())
     }
 
@@ -213,11 +220,18 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                 &[vk::BufferCopy { src_offset, dst_offset, size }],
             );
         }
+        self.pending_writes = true;
         Ok(())
     }
 
     /// Compute -> compute and transfer memory barrier (device visibility).
+    /// Skipped when nothing has written since the last barrier (or begin):
+    /// ordering no writes is a no-op, and the driver call is ~1-10us each.
     pub fn barrier(&mut self) -> Result<()> {
+        if !self.pending_writes {
+            return Ok(());
+        }
+        self.pending_writes = false;
         unsafe {
             self.cb.device.device.cmd_pipeline_barrier(
                 self.cb.raw,
@@ -445,6 +459,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
     unsafe fn record_dispatch(&mut self, pipeline: &Arc<Pipeline>, grid: [u32; 3]) -> Result<()> {
         self.bind_for_dispatch(pipeline)?;
         self.cb.device.device.cmd_dispatch(self.cb.raw, grid[0], grid[1], grid[2]);
+        self.pending_writes = true;
         Ok(())
     }
 
