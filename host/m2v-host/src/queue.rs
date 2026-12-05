@@ -258,19 +258,26 @@ impl Queue {
             };
             *inner.waiter.lock() = Some(waiter);
             let queue = Arc::new(Queue { inner });
-            // Self-test the timestamp path: a working device clock advances
-            // between two serialised submits and spans a buffer's TOP to
-            // BOTTOM. Borealis stamps every query with the submit-time clock,
-            // so all four values come back identical; when the second probe's
-            // start has not moved past the first's, the reported span can
-            // never be nonzero and the per-buffer writes are pure cost.
-            let mut prev_start = None;
-            let mut useful = false;
+            // Self-test the timestamp path: each probe buffer fills real GPU
+            // work between its TOP and BOTTOM timestamps, so a clock that
+            // measures execution must show end > start. Borealis stamps every
+            // query with the submit-time clock — the span is always 0 no
+            // matter how much work ran — so the per-buffer writes are pure
+            // cost and disabling them changes nothing the caller can observe.
+            let probe_buf = crate::buffer::Buffer::allocate(device, 32 << 20)?;
+            let mut spans = Vec::new();
             for _ in 0..2 {
                 let probe = queue.new_command_buffer()?;
                 {
                     let enc = probe.begin()?;
-                    enc.end()?;
+                    drop(enc);
+                    device.device.cmd_fill_buffer(
+                        probe.inner.raw,
+                        probe_buf.inner.buffer,
+                        0,
+                        vk::WHOLE_SIZE,
+                        0,
+                    );
                 }
                 probe.end()?;
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -284,17 +291,12 @@ impl Queue {
                     // A wedged probe leaves the flag on: the caller's own
                     // submits surface that device failure either way.
                     Ok(c) if c.error.is_none() => {
-                        if c.gpu_end_ns > c.gpu_start_ns
-                            && prev_start.is_some_and(|p| c.gpu_start_ns > p)
-                        {
-                            useful = true;
-                        }
-                        prev_start = Some(c.gpu_start_ns);
+                        spans.push((c.gpu_start_ns, c.gpu_end_ns));
                     }
                     _ => break,
                 }
             }
-            if !useful {
+            if spans.len() == 2 && !timestamps_useful(&spans) {
                 queue.inner.timestamps_ok.store(false, Ordering::Relaxed);
                 eprintln!(
                     "m2v: device returns constant GPU timestamps; skipping per-buffer \
@@ -669,6 +671,38 @@ fn finish_loop(device: Arc<DeviceInner>, rx: Receiver<InFlight>) {
 fn finish_with_error(job: SubmitJob, error: Error) {
     if let Some(cb) = job.on_complete {
         cb(crate::Completion { error: Some(error), gpu_start_ns: 0, gpu_end_ns: 0 });
+    }
+}
+
+/// Whether the creation probes showed a clock worth recording: any probe
+/// with `end > start`. The probe buffers carry a large fill, so a clock
+/// that measures execution always spans; a constant or submit-time clock
+/// shows 0 no matter what ran between the stamps.
+fn timestamps_useful(spans: &[(u64, u64)]) -> bool {
+    spans.iter().any(|&(start, end)| end > start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timestamps_useful;
+
+    #[test]
+    fn constant_clock_is_useless() {
+        // Borealis: every query stamped with the same submit-time value.
+        assert!(!timestamps_useful(&[
+            (5896974725750, 5896974725750),
+            (5896974725750, 5896974725750)
+        ]));
+        // A submit-time clock advances between submissions but never spans.
+        assert!(!timestamps_useful(&[(100, 100), (105, 105)]));
+        assert!(!timestamps_useful(&[(0, 0), (0, 0)]));
+        assert!(!timestamps_useful(&[]));
+    }
+
+    #[test]
+    fn spanning_clock_is_useful() {
+        assert!(timestamps_useful(&[(100, 104), (104, 104)]));
+        assert!(timestamps_useful(&[(100, 100), (100, 103)]));
     }
 }
 
