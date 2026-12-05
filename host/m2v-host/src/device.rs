@@ -33,7 +33,18 @@ pub struct DeviceInner {
     /// Validation messenger, kept alive for the life of the device.
     #[allow(dead_code)]
     pub(crate) debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
+    /// Reusable submit fences: waiter_loop pops one per job instead of
+    /// create+destroy per submit, and pushes it back once it is signaled.
+    pub(crate) fence_pool: parking_lot::Mutex<Vec<vk::Fence>>,
     pub(crate) map: Arc<AddressMap>,
+}
+
+impl Drop for DeviceInner {
+    fn drop(&mut self) {
+        for f in self.fence_pool.get_mut().drain(..) {
+            unsafe { self.device.destroy_fence(f, None) };
+        }
+    }
 }
 
 impl std::ops::Deref for Device {
@@ -362,6 +373,7 @@ impl Device {
             external_memory_fd,
             has_dma_buf_import,
             map: Arc::new(AddressMap::new()),
+            fence_pool: parking_lot::Mutex::new(Vec::new()),
         });
         Ok(Arc::new(Device { inner, name_str: std::sync::OnceLock::new(), policy: crate::Policy::from_env()? }))
     }

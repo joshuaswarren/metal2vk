@@ -412,7 +412,9 @@ fn waiter_loop(device: Arc<DeviceInner>, queue: Weak<QueueInner>, rx: Receiver<S
             }
         }
         let deadline_ns = device.submit_seconds_ns();
-        let fence = unsafe { device.device.create_fence(&vk::FenceCreateInfo::default(), None) };
+        let fence = device.fence_pool.lock().pop().map(Ok).unwrap_or_else(|| unsafe {
+            device.device.create_fence(&vk::FenceCreateInfo::default(), None)
+        });
         let fence = match fence {
             Ok(f) => f,
             Err(e) => {
@@ -535,7 +537,16 @@ fn finish_loop(device: Arc<DeviceInner>, rx: Receiver<InFlight>) {
             }
             Err(e) => (Some(e.into()), true),
         };
-        unsafe { device.device.destroy_fence(fence, None) };
+        // Recycle only a fence the wait resolved; a timed-out or failed
+        // submit leaves its state uncertain, so that one is destroyed.
+        if error.is_none() {
+            match unsafe { device.device.reset_fences(&[fence]) } {
+                Ok(()) => device.fence_pool.lock().push(fence),
+                Err(_) => unsafe { device.device.destroy_fence(fence, None) },
+            }
+        } else {
+            unsafe { device.device.destroy_fence(fence, None) };
+        }
 
         // GPU timestamps: TOP of the first buffer to BOTTOM of the last.
         let (gpu_start_ns, gpu_end_ns) = if error.is_none() && !job.cbs.is_empty() {
