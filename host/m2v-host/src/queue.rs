@@ -540,8 +540,10 @@ fn finish_loop(device: Arc<DeviceInner>, rx: Receiver<InFlight>) {
         // Recycle only a fence the wait resolved; a timed-out or failed
         // submit leaves its state uncertain, so that one is destroyed.
         if error.is_none() {
-            let _ = unsafe { device.device.reset_fences(&[fence]) };
-            device.fence_pool.lock().push(fence);
+            match unsafe { device.device.reset_fences(&[fence]) } {
+                Ok(()) => device.fence_pool.lock().push(fence),
+                Err(_) => unsafe { device.device.destroy_fence(fence, None) },
+            }
         } else {
             unsafe { device.device.destroy_fence(fence, None) };
         }
