@@ -235,6 +235,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "cbindgen",
+ "libc",
  "parking_lot",
  "serde",
  "serde_json",

@@ -181,6 +181,26 @@ m2v_status m2v_buffer_wrap_host(struct m2v_device *d,
                                 struct m2v_buffer **out);
 
 /**
+ * Nonzero when the driver can import dma-buf memory
+ * (VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf). On hosts
+ * with udmabuf (Linux /dev/udmabuf), a memfd can be exported as a dma-buf
+ * for a zero-copy import path.
+ */
+uint32_t m2v_device_can_import_dmabuf(struct m2v_device *d);
+
+/**
+ * Zero-copy import of `size` bytes of dma-buf memory behind `fd`
+ * (VK_KHR_external_memory_fd). `fd` stays owned by the caller; Vulkan
+ * consumes a duplicate. m2v_buffer_contents() aliases the exporter's
+ * pages. UNSUPPORTED (see m2v_last_error) when the driver cannot import
+ * dma-bufs — fall back to m2v_device_create_buffer plus a copy.
+ */
+m2v_status m2v_buffer_import_dmabuf(struct m2v_device *d,
+                                    int fd,
+                                    uintptr_t size,
+                                    struct m2v_buffer **out);
+
+/**
  * Map a shim GPU address back to its live buffer and offset.
  * INVALID (with a message in m2v_last_error) when no live buffer covers it.
  */
