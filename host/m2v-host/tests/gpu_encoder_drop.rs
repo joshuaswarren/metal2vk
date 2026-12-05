@@ -21,11 +21,24 @@ fn dropped_encoder_still_reports_the_gpu_span() {
     cb.end().expect("command buffer end");
     let completion = common::submit_and_wait(&queue, &[&cb], Duration::from_secs(30));
     assert!(completion.error.is_none(), "GPU error: {:?}", completion.error);
-    assert!(completion.gpu_start_ns > 0, "start timestamp missing");
-    assert!(
-        completion.gpu_end_ns >= completion.gpu_start_ns,
-        "end timestamp {} before start {}",
-        completion.gpu_end_ns,
-        completion.gpu_start_ns
-    );
+    #[cfg(feature = "test-hooks")]
+    if queue.timestamps_enabled() {
+        assert!(completion.gpu_start_ns > 0, "start timestamp missing");
+        assert!(
+            completion.gpu_end_ns >= completion.gpu_start_ns,
+            "end timestamp {} before start {}",
+            completion.gpu_end_ns,
+            completion.gpu_start_ns
+        );
+    } else {
+        // The queue-creation probe found a constant device clock, so no
+        // timestamp commands were recorded and the span reports 0.
+        assert_eq!(
+            (completion.gpu_start_ns, completion.gpu_end_ns),
+            (0, 0),
+            "disabled timestamps must report 0, not partial data"
+        );
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    assert!(completion.gpu_end_ns >= completion.gpu_start_ns);
 }

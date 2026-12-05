@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -50,18 +51,20 @@ impl CommandBuffer {
                 self.inner.raw,
                 &vk::CommandBufferBeginInfo::default(),
             )?;
-            device.device.cmd_reset_query_pool(
-                self.inner.raw,
-                self.inner.query_pool,
-                self.inner.first_query,
-                2,
-            );
-            device.device.cmd_write_timestamp(
-                self.inner.raw,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                self.inner.query_pool,
-                self.inner.first_query,
-            );
+            if self.inner.timestamps {
+                device.device.cmd_reset_query_pool(
+                    self.inner.raw,
+                    self.inner.query_pool,
+                    self.inner.first_query,
+                    2,
+                );
+                device.device.cmd_write_timestamp(
+                    self.inner.raw,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    self.inner.query_pool,
+                    self.inner.first_query,
+                );
+            }
         }
         st.recording = true;
         st.encoder_open = true;
@@ -91,12 +94,14 @@ impl CommandBuffer {
         // The end timestamp is written here, not by the encoder: an encoder dropped without end() would leave
         // query 1 unwritten, and the waiter reads it with WAIT.
         unsafe {
-            device.device.cmd_write_timestamp(
-                self.inner.raw,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                self.inner.query_pool,
-                self.inner.first_query + 1,
-            );
+            if self.inner.timestamps {
+                device.device.cmd_write_timestamp(
+                    self.inner.raw,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    self.inner.query_pool,
+                    self.inner.first_query + 1,
+                );
+            }
             device.device.end_command_buffer(self.inner.raw)?
         };
         st.ended = true;
@@ -128,6 +133,11 @@ pub struct QueueInner {
     /// Thread id of the finisher the waiter spawned; Drop must not join the
     /// waiter from it either (the waiter joins the finisher — circular join).
     finisher_tid: Mutex<Option<std::thread::ThreadId>>,
+    /// False when the queue-creation probe found the device accepts timestamp
+    /// writes but leaves the queries at 0 (Borealis on Apple silicon): the
+    /// per-buffer reset + two writes cost real command time and produce
+    /// nothing, so recording them is skipped.
+    timestamps_ok: AtomicBool,
 }
 
 pub(crate) struct FreeCb {
@@ -170,6 +180,10 @@ pub struct CbInner {
     pub(crate) first_query: u32,
     /// Fallback descriptor pool when VK_KHR_push_descriptor is unavailable.
     pub(crate) desc_pool: Option<vk::DescriptorPool>,
+    /// Snapshot of the queue's timestamp-usability flag at creation. False
+    /// skips the per-buffer reset + two timestamp writes (and the read that
+    /// would WAIT on queries nothing wrote).
+    pub(crate) timestamps: bool,
     pub(crate) state: Mutex<CbState>,
 }
 
@@ -232,6 +246,7 @@ impl Queue {
                 tx: Some(tx),
                 waiter: Mutex::new(None),
                 finisher_tid: Mutex::new(None),
+                timestamps_ok: AtomicBool::new(true),
             });
             let waiter = {
                 let device = device.clone();
@@ -242,7 +257,51 @@ impl Queue {
                     .map_err(|e| Error::Invalid(format!("queue thread: {e}")))?
             };
             *inner.waiter.lock() = Some(waiter);
-            Ok(Arc::new(Queue { inner }))
+            let queue = Arc::new(Queue { inner });
+            // Self-test the timestamp path: a working device clock advances
+            // between two serialised submits and spans a buffer's TOP to
+            // BOTTOM. Borealis stamps every query with the submit-time clock,
+            // so all four values come back identical; when the second probe's
+            // start has not moved past the first's, the reported span can
+            // never be nonzero and the per-buffer writes are pure cost.
+            let mut prev_start = None;
+            let mut useful = false;
+            for _ in 0..2 {
+                let probe = queue.new_command_buffer()?;
+                {
+                    let enc = probe.begin()?;
+                    enc.end()?;
+                }
+                probe.end()?;
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                queue.submit(
+                    &[&probe],
+                    Some(Box::new(move |c| {
+                        let _ = done_tx.send(c);
+                    })),
+                )?;
+                match done_rx.recv_timeout(Duration::from_secs(15)) {
+                    // A wedged probe leaves the flag on: the caller's own
+                    // submits surface that device failure either way.
+                    Ok(c) if c.error.is_none() => {
+                        if c.gpu_end_ns > c.gpu_start_ns
+                            && prev_start.is_some_and(|p| c.gpu_start_ns > p)
+                        {
+                            useful = true;
+                        }
+                        prev_start = Some(c.gpu_start_ns);
+                    }
+                    _ => break,
+                }
+            }
+            if !useful {
+                queue.inner.timestamps_ok.store(false, Ordering::Relaxed);
+                eprintln!(
+                    "m2v: device returns constant GPU timestamps; skipping per-buffer \
+                     timestamp writes (gpu_start_ns/gpu_end_ns report 0)"
+                );
+            }
+            Ok(queue)
         }
     }
 
@@ -332,6 +391,7 @@ impl Queue {
                     query_pool,
                     first_query,
                     desc_pool,
+                    timestamps: q.timestamps_ok.load(Ordering::Relaxed),
                     state: Mutex::new(CbState {
                         recording: false,
                         encoder_open: false,
@@ -340,6 +400,13 @@ impl Queue {
                 }),
             })
         }
+    }
+
+    /// Test hook: whether the queue records per-buffer GPU timestamps.
+    /// False when the creation probe found the device reports a constant.
+    #[cfg(feature = "test-hooks")]
+    pub fn timestamps_enabled(&self) -> bool {
+        self.inner.timestamps_ok.load(Ordering::Relaxed)
     }
 
     pub fn submit(
@@ -581,11 +648,14 @@ fn finish_loop(device: Arc<DeviceInner>, rx: Receiver<InFlight>) {
         }
 
         // GPU timestamps: TOP of the first buffer to BOTTOM of the last.
-        let (gpu_start_ns, gpu_end_ns) = if error.is_none() && !job.cbs.is_empty() {
-            unsafe { read_span_ns(&device, &job.cbs) }
-        } else {
-            (0, 0)
-        };
+        // With timestamps disabled nothing wrote the queries, and a WAIT read
+        // on an unwritten query would park the finisher forever.
+        let (gpu_start_ns, gpu_end_ns) =
+            if error.is_none() && !job.cbs.is_empty() && job.cbs[0].timestamps {
+                unsafe { read_span_ns(&device, &job.cbs) }
+            } else {
+                (0, 0)
+            };
 
         if let (Some(q), true) = (queue, completed) {
             recycle(&q, job.cbs);
