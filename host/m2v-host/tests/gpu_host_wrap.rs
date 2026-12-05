@@ -128,6 +128,15 @@ fn wrap_host_rejects_unusable_pointers() {
         device.wrap_host_buffer(pages.ptr, 0),
         Err(Error::Invalid(_))
     ));
+
+    // A region smaller than minImportedHostPointerAlignment can never meet
+    // VUID-01745's allocation-size multiple: the caller must see
+    // UNSUPPORTED, not a raw Vulkan error.
+    match device.wrap_host_buffer(pages.ptr, 128) {
+        Err(Error::Unsupported(_)) => {}
+        Err(e) => panic!("sub-alignment wrap: unexpected error {e}"),
+        Ok(_) => panic!("sub-alignment wrap must not succeed"),
+    }
 }
 
 #[test]

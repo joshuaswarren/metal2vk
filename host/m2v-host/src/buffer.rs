@@ -158,11 +158,15 @@ impl Buffer {
             )?;
             // From here on, destroy `buffer` before returning an error.
             let mut reqs = device.device.get_buffer_memory_requirements(buffer);
-            if reqs.size > size as u64 {
+            // VUID-vkAllocateMemory-pNext-01745: the imported range is rounded
+            // to a multiple of minImportedHostPointerAlignment, and every
+            // imported byte must lie inside the caller's region.
+            let alignment = device.min_host_ptr_alignment.max(1);
+            let alloc_size = reqs.size.div_ceil(alignment) * alignment;
+            if alloc_size > size as u64 {
                 device.device.destroy_buffer(buffer, None);
                 return Err(Error::Unsupported(format!(
-                    "driver wants {} bytes behind a {size}-byte wrap",
-                    reqs.size
+                    "driver needs {alloc_size} imported bytes behind a {size}-byte region"
                 )));
             }
             let mut host_props = vk::MemoryHostPointerPropertiesEXT::default();
@@ -190,7 +194,7 @@ impl Buffer {
             let memory = match device.device.allocate_memory(
                 &vk::MemoryAllocateInfo {
                     p_next: &mut import as *mut _ as *const std::ffi::c_void,
-                    allocation_size: reqs.size,
+                    allocation_size: alloc_size,
                     memory_type_index: memory_type,
                     ..Default::default()
                 },
