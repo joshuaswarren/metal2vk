@@ -478,7 +478,8 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         }
         // A failure below (e.g. bind_descriptors) must not leave a signature
         // that no longer matches the recorded state; force a full rebind.
-        self.bound = None;
+        // take() keeps the signature's allocations for reuse after success.
+        let old = self.bound.take();
         if !same_pipeline {
             self.cb.device.device.cmd_bind_pipeline(
                 self.cb.raw,
@@ -502,25 +503,24 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             );
         }
         let base = self.pipeline()?.clone();
-        match &mut self.bound {
+        self.bound = Some(match old {
             // clone_from keeps the vectors' capacity across rebinding churn.
-            Some(s) => {
+            Some(mut s) => {
                 s.base = base;
                 s.resolved = pipeline.clone();
                 s.addresses.clone_from(&self.addresses);
                 s.push_data.clone_from(&self.push_data);
                 s.tg_lengths.clone_from(&self.tg_lengths);
+                s
             }
-            None => {
-                self.bound = Some(BoundSig {
-                    base,
-                    resolved: pipeline.clone(),
-                    addresses: self.addresses.clone(),
-                    push_data: self.push_data.clone(),
-                    tg_lengths: self.tg_lengths.clone(),
-                });
-            }
-        }
+            None => BoundSig {
+                base,
+                resolved: pipeline.clone(),
+                addresses: self.addresses.clone(),
+                push_data: self.push_data.clone(),
+                tg_lengths: self.tg_lengths.clone(),
+            },
+        });
         Ok(())
     }
 
