@@ -1,3 +1,4 @@
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::sync::Arc;
 
 use ash::vk;
@@ -36,6 +37,9 @@ pub struct BufferInner {
     pub(crate) ptr: *mut u8,
     pub(crate) len: usize,
     pub(crate) va: u64,
+    /// When `ptr` is a shim-created mmap (dma-buf imports), its length; 0 when
+    /// `ptr` belongs to Vulkan (map_memory) or the caller (host wraps).
+    pub(crate) map_len: usize,
 }
 
 unsafe impl Send for BufferInner {}
@@ -43,6 +47,11 @@ unsafe impl Sync for BufferInner {}
 
 impl Drop for BufferInner {
     fn drop(&mut self) {
+        if self.map_len > 0 {
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.map_len);
+            }
+        }
         let Some(device) = self.device.upgrade() else {
             return; // device already gone; Vulkan teardown frees everything
         };
@@ -99,6 +108,7 @@ impl Buffer {
                     ptr: ptr.cast(),
                     len: size,
                     va,
+                    map_len: 0,
                 },
             });
             device.map.register(va, &buffer, size as u64);
@@ -221,6 +231,134 @@ impl Buffer {
                     ptr,
                     len: size,
                     va,
+                    map_len: 0,
+                },
+            });
+            device.map.register(va, &buffer, size as u64);
+            Ok(buffer)
+        }
+    }
+
+    /// Zero-copy import of `size` bytes of dma-buf memory behind `fd`
+    /// (VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf). `fd`
+    /// stays owned by the caller — Vulkan consumes a duplicate. The imported
+    /// memory is host-mapped, so `contents()` aliases the exporter's pages.
+    /// dma-buf CPU/GPU coherency is the caller's contract: wrap host access
+    /// through `contents()` in `DMA_BUF_IOCTL_SYNC` (START before writes /
+    /// reads, END after) whenever another agent may touch the dma-buf.
+    pub(crate) fn import_dmabuf(
+        device: &Arc<DeviceInner>,
+        fd: std::os::fd::RawFd,
+        size: usize,
+    ) -> Result<Arc<Buffer>> {
+        if fd < 0 || size == 0 {
+            return Err(Error::Invalid(
+                "dmabuf import needs a valid fd and a non-zero size".into(),
+            ));
+        }
+        if !device.has_dma_buf_import {
+            return Err(Error::Unsupported(
+                "driver cannot import dma-buf memory".into(),
+            ));
+        }
+        let fd_ext = device.external_memory_fd.as_ref().unwrap();
+        let owned_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .map_err(|e| Error::Invalid(format!("dup dma-buf fd {fd}: {e}")))?;
+        unsafe {
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let buffer = device.device.create_buffer(
+                &vk::BufferCreateInfo {
+                    p_next: &mut external as *mut _ as *const std::ffi::c_void,
+                    size: size as u64,
+                    usage: vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::INDIRECT_BUFFER,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            // From here on, destroy `buffer` before returning an error.
+            let mut reqs = device.device.get_buffer_memory_requirements(buffer);
+            let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+            let result = (fd_ext.fp().get_memory_fd_properties_khr)(
+                device.device.handle(),
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                fd,
+                &mut fd_props,
+            );
+            if result != vk::Result::SUCCESS {
+                device.device.destroy_buffer(buffer, None);
+                return Err(Error::Vulkan(result));
+            }
+            reqs.memory_type_bits &= fd_props.memory_type_bits;
+            let memory_type = match device.find_host_memory_type(reqs) {
+                Ok(t) => t,
+                Err(e) => {
+                    device.device.destroy_buffer(buffer, None);
+                    return Err(e);
+                }
+            };
+            // Borrow the fd: Vulkan only takes ownership on success, so the
+            // OwnedFd must still close itself when allocate fails.
+            let mut import = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                .fd(owned_fd.as_raw_fd());
+            let memory = match device.device.allocate_memory(
+                &vk::MemoryAllocateInfo {
+                    p_next: &mut import as *mut _ as *const std::ffi::c_void,
+                    allocation_size: reqs.size,
+                    memory_type_index: memory_type,
+                    ..Default::default()
+                },
+                None,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    device.device.destroy_buffer(buffer, None);
+                    return Err(e.into());
+                }
+            };
+            // The allocation owns a reference on the dma-buf now; leak the dup.
+            let _ = owned_fd.into_raw_fd();
+            // From here on, free `memory` too before returning an error.
+            if let Err(e) = device.device.bind_buffer_memory(buffer, memory, 0) {
+                device.device.destroy_buffer(buffer, None);
+                device.device.free_memory(memory, None);
+                return Err(e.into());
+            }
+            // Host access comes from mmap'ing the dma-buf fd, not vkMapMemory:
+            // anv returns a mapping that SIGBUSes on access for foreign
+            // dma-bufs (found on Arc B60, 2026-12-05). The exporter's own
+            // mmap aliases the same pages.
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            let (ptr, map_len) = if ptr == libc::MAP_FAILED {
+                // The exporter does not implement dma-buf mmap: the import
+                // still works GPU-side; contents() is NULL.
+                (std::ptr::null_mut(), 0)
+            } else {
+                (ptr.cast(), size)
+            };
+
+            let va = device.map.reserve(size as u64);
+            let buffer = Arc::new(Buffer {
+                inner: BufferInner {
+                    device: Arc::downgrade(device),
+                    buffer,
+                    memory,
+                    ptr,
+                    len: size,
+                    va,
+                    map_len,
                 },
             });
             device.map.register(va, &buffer, size as u64);
@@ -267,6 +405,7 @@ impl Buffer {
             ptr: std::ptr::null_mut(),
             len: 0,
             va: 0,
+            map_len: 0,
         }
     }
 }

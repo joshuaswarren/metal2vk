@@ -25,6 +25,10 @@ pub struct DeviceInner {
     pub(crate) external_memory_host: Option<ash::ext::external_memory_host::Device>,
     /// minImportedHostPointerAlignment; 0 when host-pointer import is unsupported.
     pub(crate) min_host_ptr_alignment: u64,
+    /// Loader for VK_KHR_external_memory_fd; `Some` iff the extension is enabled.
+    pub(crate) external_memory_fd: Option<ash::khr::external_memory_fd::Device>,
+    /// VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf both enabled.
+    pub(crate) has_dma_buf_import: bool,
     pub(crate) debug_utils: ash::ext::debug_utils::Device,
     /// Validation messenger, kept alive for the life of the device.
     #[allow(dead_code)]
@@ -246,6 +250,10 @@ impl Device {
         let has_push_descriptor = dev_exts_avail.contains(khr::push_descriptor::NAME.to_bytes());
         let has_external_memory_host =
             dev_exts_avail.contains(ext::external_memory_host::NAME.to_bytes());
+        let has_external_memory_fd =
+            dev_exts_avail.contains(khr::external_memory_fd::NAME.to_bytes());
+        let has_dma_buf_import = has_external_memory_fd
+            && dev_exts_avail.contains(ext::external_memory_dma_buf::NAME.to_bytes());
         let mut enabled_exts: Vec<&std::ffi::CStr> = Vec::new();
         if has_coopmat {
             enabled_exts.push(khr::cooperative_matrix::NAME);
@@ -255,6 +263,12 @@ impl Device {
         }
         if has_external_memory_host {
             enabled_exts.push(ext::external_memory_host::NAME);
+        }
+        if has_external_memory_fd {
+            enabled_exts.push(khr::external_memory_fd::NAME);
+        }
+        if has_dma_buf_import {
+            enabled_exts.push(ext::external_memory_dma_buf::NAME);
         }
 
         f11.storage_buffer16_bit_access = f11.storage_buffer16_bit_access.min(vk::TRUE);
@@ -322,6 +336,8 @@ impl Device {
             has_push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         let external_memory_host = has_external_memory_host
             .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
+        let external_memory_fd = has_external_memory_fd
+            .then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
         let inner = Arc::new(DeviceInner {
             _entry: entry,
             debug_utils,
@@ -343,6 +359,8 @@ impl Device {
             } else {
                 0
             },
+            external_memory_fd,
+            has_dma_buf_import,
             map: Arc::new(AddressMap::new()),
         });
         Ok(Arc::new(Device { inner, name_str: std::sync::OnceLock::new(), policy: crate::Policy::from_env()? }))
@@ -407,6 +425,21 @@ impl Device {
     /// [`Device::host_ptr_alignment`]; callers should then `create_buffer` and copy.
     pub fn wrap_host_buffer(&self, ptr: *mut u8, size: usize) -> Result<Arc<Buffer>> {
         Buffer::wrap_host(self.inner(), ptr, size)
+    }
+
+    /// True when the driver can import dma-buf memory
+    /// (VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf).
+    pub fn can_import_dmabuf(&self) -> bool {
+        self.inner.has_dma_buf_import
+    }
+
+    /// Zero-copy import of `size` bytes of dma-buf memory behind `fd` (e.g. a
+    /// udmabuf handle over a memfd). `fd` stays owned by the caller. The
+    /// imported pages are host-mapped: `contents()` aliases the same pages
+    /// the exporter mapped. `Error::Unsupported` when the driver cannot
+    /// import dma-bufs or no host-visible coherent memory type fits.
+    pub fn import_dmabuf(&self, fd: std::os::fd::RawFd, size: usize) -> Result<Arc<Buffer>> {
+        Buffer::import_dmabuf(self.inner(), fd, size)
     }
 
     /// Interval-map lookup: which live buffer owns `addr`, and the offset into it.

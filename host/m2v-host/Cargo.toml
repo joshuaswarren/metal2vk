@@ -11,6 +11,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
 ash = { workspace = true }
+libc = "0.2"
 parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
