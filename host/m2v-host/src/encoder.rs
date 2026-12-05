@@ -17,6 +17,16 @@ pub struct Encoder {
     /// pushed descriptors and push constants all persist in the command buffer
     /// until overwritten.
     bound: Option<BoundSig>,
+    /// Set by every command that writes device memory. A barrier recorded
+    /// with none pending orders no writes and is a spec no-op, so it is
+    /// skipped — one driver call saved per redundant barrier. Starts true:
+    /// the first barrier of a command buffer also orders writes recorded in
+    /// earlier command buffers submitted to the same queue, which this flag
+    /// cannot see.
+    pending_writes: bool,
+    /// Driver barriers actually recorded. Test-only observability.
+    #[cfg(feature = "test-hooks")]
+    barriers_recorded: u32,
 }
 
 struct BoundSig {
@@ -68,6 +78,9 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             push_data: Vec::new(),
             tg_lengths: Vec::new(),
             bound: None,
+            pending_writes: true,
+            #[cfg(feature = "test-hooks")]
+            barriers_recorded: 0,
         }
     }
 
@@ -164,6 +177,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         unsafe {
             self.bind_for_dispatch(&pipeline)?;
             self.cb.device.device.cmd_dispatch_indirect(self.cb.raw, buffer.buffer, offset);
+            self.pending_writes = true;
         }
         Ok(())
     }
@@ -187,6 +201,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                 u32::from_ne_bytes([value; 4]),
             );
         }
+        self.pending_writes = true;
         Ok(())
     }
 
@@ -213,11 +228,24 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                 &[vk::BufferCopy { src_offset, dst_offset, size }],
             );
         }
+        self.pending_writes = true;
         Ok(())
     }
 
     /// Compute -> compute and transfer memory barrier (device visibility).
+    /// The first barrier of a command buffer always records: it may also
+    /// order writes an earlier command buffer submitted to the same queue.
+    /// Later barriers with no intervening writes in this encoder are skipped:
+    /// ordering no writes is a no-op, and the driver call is ~1-10us each.
     pub fn barrier(&mut self) -> Result<()> {
+        if !self.pending_writes {
+            return Ok(());
+        }
+        self.pending_writes = false;
+        #[cfg(feature = "test-hooks")]
+        {
+            self.barriers_recorded += 1;
+        }
         unsafe {
             self.cb.device.device.cmd_pipeline_barrier(
                 self.cb.raw,
@@ -238,6 +266,13 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             );
         }
         Ok(())
+    }
+
+    /// Barriers actually emitted to the driver (elided ones don't count).
+    /// Compiled only with --features test-hooks.
+    #[cfg(feature = "test-hooks")]
+    pub fn barriers_recorded(&self) -> u32 {
+        self.barriers_recorded
     }
 
     /// VK_EXT_debug_utils named group when the instance has it; documented no-op otherwise.
@@ -445,6 +480,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
     unsafe fn record_dispatch(&mut self, pipeline: &Arc<Pipeline>, grid: [u32; 3]) -> Result<()> {
         self.bind_for_dispatch(pipeline)?;
         self.cb.device.device.cmd_dispatch(self.cb.raw, grid[0], grid[1], grid[2]);
+        self.pending_writes = true;
         Ok(())
     }
 
