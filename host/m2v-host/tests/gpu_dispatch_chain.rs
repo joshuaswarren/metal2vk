@@ -140,3 +140,92 @@ fn failed_bind_forces_rebind() {
     // Two real p1 passes of +65; a stale signature reads back 1+65+66 = 132.
     assert_eq!(common::read_f32(&buf, N), vec![131.0f32; N]);
 }
+
+/// Switching between variants of one base pipeline with unchanged addresses
+/// must not re-bind descriptors: the variants' set-0 layouts are identically
+/// defined, so the pushed/bound descriptors persist. The counter proves the
+/// skip; the readback proves both kernels still saw the right buffer.
+/// Needs --features test-hooks. Skips unless M2V_GPU=1.
+#[test]
+fn variant_switch_skips_descriptor_rebind() {
+    if !common::gpu_enabled() {
+        eprintln!("skip (M2V_GPU!=1)");
+        return;
+    }
+    assert!(
+        cfg!(feature = "test-hooks"),
+        "needs --features test-hooks (descriptor_binds counter)"
+    );
+    let device = Device::new().expect("device");
+    device
+        .policy()
+        .set_fallback("vary", Fallback::Cpu("cpu_vary".into()));
+    let queue = device.create_queue().expect("queue");
+    let library = common::load(&device, "vary_add.m2vlib");
+    let p1 = device
+        .create_pipeline(&library, "vary", &[(0, ConstantValue::F32(1.0))])
+        .expect("pipeline k=1");
+    let p2 = device
+        .create_pipeline(&library, "vary", &[(0, ConstantValue::F32(2.0))])
+        .expect("pipeline k=2");
+    const N: usize = 256;
+    const LEN: u32 = 64;
+    let buf = device.create_buffer(N * 4).expect("buf");
+    common::fill_f32(&buf, &vec![1.0f32; N]);
+
+    let cb = queue.new_command_buffer().expect("cb");
+    #[cfg(feature = "test-hooks")]
+    let binds;
+    {
+        let mut enc = cb.begin().expect("enc");
+        for p in [&p1, &p2, &p1, &p2] {
+            enc.set_pipeline(p).expect("pipeline");
+            enc.set_address(0, buf.gpu_address()).expect("address");
+            enc.set_threadgroup_memory_length(1, LEN).expect("len");
+            enc.dispatch_threadgroups([(N / 64) as u32, 1, 1], [64, 1, 1])
+                .expect("dispatch");
+            enc.barrier().expect("barrier");
+        }
+        #[cfg(feature = "test-hooks")]
+        {
+            binds = enc.descriptor_binds();
+        }
+        enc.end().expect("enc end");
+    }
+    cb.end().expect("cb end");
+    let completion = common::submit_and_wait(&queue, &[&cb], Duration::from_secs(60));
+    assert!(completion.error.is_none(), "GPU error: {:?}", completion.error);
+    #[cfg(feature = "test-hooks")]
+    assert_eq!(
+        binds, 1,
+        "variant switches with unchanged addresses must not re-bind"
+    );
+    // 1.0 + (1+64) + (2+64) + (1+64) + (2+64) = 263; only correct if every
+    // variant still saw buf's data through the persisted descriptors.
+    assert_eq!(common::read_f32(&buf, N), vec![263.0f32; N]);
+
+    // Steady-state cost of the skipped rebind path.
+    let cb = queue.new_command_buffer().expect("timing cb");
+    let t = Instant::now();
+    {
+        let mut enc = cb.begin().expect("enc");
+        for i in 0..200usize {
+            let p = if i % 2 == 0 { &p1 } else { &p2 };
+            enc.set_pipeline(p).expect("pipeline");
+            enc.set_address(0, buf.gpu_address()).expect("address");
+            enc.set_threadgroup_memory_length(1, LEN).expect("len");
+            enc.dispatch_threadgroups([(N / 64) as u32, 1, 1], [64, 1, 1])
+                .expect("dispatch");
+            enc.barrier().expect("barrier");
+        }
+        enc.end().expect("enc end");
+    }
+    let per_dispatch = t.elapsed() / 200;
+    cb.end().expect("cb end");
+    let completion = common::submit_and_wait(&queue, &[&cb], Duration::from_secs(60));
+    assert!(completion.error.is_none(), "GPU error: {:?}", completion.error);
+    eprintln!(
+        "variant-switch same-address encode on {}: {per_dispatch:?}/dispatch",
+        device.name()
+    );
+}
