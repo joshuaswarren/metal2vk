@@ -290,6 +290,36 @@ pub unsafe extern "C" fn m2v_device_create_buffer(
     }
 }
 
+/// Byte alignment `m2v_buffer_wrap_host` requires of `ptr`
+/// (VK_EXT_external_memory_host's minImportedHostPointerAlignment). 0 means
+/// the driver cannot import host memory at all.
+#[no_mangle]
+pub unsafe extern "C" fn m2v_device_host_ptr_alignment(d: *mut m2v_device) -> u64 {
+    device_ref(d).host_ptr_alignment()
+}
+
+/// Zero-copy wrap of `size` bytes of caller-owned host memory at `ptr`
+/// (VK_EXT_external_memory_host). The pages must stay mapped for the
+/// buffer's life; m2v_buffer_release detaches them, never frees them.
+/// UNSUPPORTED (see m2v_last_error) when the driver cannot import host
+/// memory or `ptr` misses m2v_device_host_ptr_alignment — fall back to
+/// m2v_device_create_buffer plus a copy.
+#[no_mangle]
+pub unsafe extern "C" fn m2v_buffer_wrap_host(
+    d: *mut m2v_device,
+    ptr: *mut u8,
+    size: usize,
+    out: *mut *mut m2v_buffer,
+) -> m2v_status {
+    match device_ref(d).wrap_host_buffer(ptr, size) {
+        Ok(b) => {
+            *out = buffer_into(b);
+            m2v_status::OK
+        }
+        Err(e) => fail(&e),
+    }
+}
+
 /// Map a shim GPU address back to its live buffer and offset.
 /// INVALID (with a message in m2v_last_error) when no live buffer covers it.
 #[no_mangle]
