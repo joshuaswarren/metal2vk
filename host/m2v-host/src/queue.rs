@@ -375,6 +375,10 @@ impl Queue {
 
 struct InFlight {
     job: SubmitJob,
+    /// Strong reference held until the GPU fence completes: dropping the
+    /// caller's queue handle while a job is in flight must never destroy the
+    /// command pool underneath executing command buffers.
+    queue: Option<Arc<QueueInner>>,
     fence: vk::Fence,
     waits: Vec<(Arc<Event>, u64)>,
 }
@@ -458,7 +462,8 @@ fn waiter_loop(device: Arc<DeviceInner>, queue: Weak<QueueInner>, rx: Receiver<S
         // The finisher outlives this channel (dropped below after the loop); a
         // dead finisher (panicked callback) fails the job loudly instead of
         // leaving its wait unreaped.
-        if let Err(std::sync::mpsc::SendError(flight)) = done_tx.send(InFlight { job, fence, waits })
+        if let Err(std::sync::mpsc::SendError(flight)) =
+            done_tx.send(InFlight { job, queue, fence, waits })
         {
             unsafe {
                 let _ = device
@@ -479,8 +484,7 @@ fn waiter_loop(device: Arc<DeviceInner>, queue: Weak<QueueInner>, rx: Receiver<S
 /// happen here, so the submitter above never stalls behind execution.
 fn finish_loop(device: Arc<DeviceInner>, rx: Receiver<InFlight>) {
     while let Ok(flight) = rx.recv() {
-        let InFlight { job, fence, waits } = flight;
-        let queue = job.cbs.first().and_then(|cb| cb.queue.upgrade());
+        let InFlight { job, queue, fence, waits } = flight;
         // Test-only delay so lifecycle tests can land a caller-side drop while
         // a job is in flight. Compiled only with --features test-hooks.
         #[cfg(feature = "test-hooks")]
@@ -491,8 +495,11 @@ fn finish_loop(device: Arc<DeviceInner>, rx: Receiver<InFlight>) {
         }
         let deadline_ns = device.submit_seconds_ns();
         let outcome = unsafe { device.device.wait_for_fences(&[fence], true, deadline_ns) };
-        let error = match outcome {
-            Ok(()) => None,
+        // `completed`: the fence signaled, so the command buffers may be
+        // recycled; a job that survives two waits stays unrecycled (leaked,
+        // never reused while possibly still executing).
+        let (error, completed) = match outcome {
+            Ok(()) => (None, true),
             Err(vk::Result::TIMEOUT) => {
                 // Standing rule: every submit must finish inside the limit.
                 #[cfg(debug_assertions)]
@@ -501,10 +508,11 @@ fn finish_loop(device: Arc<DeviceInner>, rx: Receiver<InFlight>) {
                     deadline_ns as f64 / 1e9
                 );
                 // A submit that waits on a timeline value nobody signals can
-                // not be waited out: the queue stays blocked and the device
-                // wait below would never return. Cancel those waits (signal
-                // the value the submit asked for) so the queue drains, then
-                // wait for the device as usual.
+                // not be waited out: the queue stays blocked and the fence
+                // would never signal. Cancel only this job's waits (signal
+                // the values it asked for), then wait its own fence again —
+                // never the whole device, which would hang on a pipelined
+                // sibling submit's unsatisfied timeline wait.
                 for (event, value) in &waits {
                     let _ = unsafe {
                         device.device.signal_semaphore(
@@ -514,13 +522,18 @@ fn finish_loop(device: Arc<DeviceInner>, rx: Receiver<InFlight>) {
                         )
                     };
                 }
-                let _ = unsafe { device.device.device_wait_idle() };
-                Some(Error::Invalid(format!(
-                    "submit exceeded M2V_MAX_SUBMIT_MS ({:.1}s)",
-                    deadline_ns as f64 / 1e9
-                )))
+                let done = unsafe {
+                    device.device.wait_for_fences(&[fence], true, deadline_ns).is_ok()
+                };
+                (
+                    Some(Error::Invalid(format!(
+                        "submit exceeded M2V_MAX_SUBMIT_MS ({:.1}s)",
+                        deadline_ns as f64 / 1e9
+                    ))),
+                    done,
+                )
             }
-            Err(e) => Some(e.into()),
+            Err(e) => (Some(e.into()), true),
         };
         unsafe { device.device.destroy_fence(fence, None) };
 
@@ -531,7 +544,7 @@ fn finish_loop(device: Arc<DeviceInner>, rx: Receiver<InFlight>) {
             (0, 0)
         };
 
-        if let Some(q) = queue {
+        if let (Some(q), true) = (queue, completed) {
             recycle(&q, job.cbs);
         }
         if let Some(cb) = job.on_complete {

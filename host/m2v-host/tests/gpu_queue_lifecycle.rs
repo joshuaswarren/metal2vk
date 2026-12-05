@@ -148,6 +148,61 @@ fn child_unsatisfied_timeline_wait_bounded() {
     drop(device);
 }
 
+/// Two pipelined submits parked on different unsatisfiable timeline values:
+/// the first job's timeout recovery must not wait the whole device, or it
+/// would hang on the sibling's unsatisfied wait. Both completions must
+/// arrive with the named error inside a bound of a few submit limits.
+#[test]
+fn child_two_unsatisfied_timeline_waits_bounded() {
+    if !common::is_child("child_two_unsatisfied_timeline_waits_bounded") {
+        return;
+    }
+    let start = Instant::now();
+    let device = Device::new().expect("device");
+    let event = device.create_event();
+    let queue = device.create_queue().expect("queue");
+
+    let mut cbs = Vec::new();
+    let (tx, rx) = std::sync::mpsc::channel::<Completion>();
+    for (i, value) in [7u64, 9].into_iter().enumerate() {
+        if i > 0 {
+            // Pending waits are taken when the job reaches the submitter: a
+            // pause keeps the second job's wait out of the first job's set.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        queue.wait_event(&event, value).expect("wait event");
+        let cb = queue.new_command_buffer().expect("command buffer");
+        {
+            let enc = cb.begin().expect("encoder");
+            enc.end().expect("encoder end");
+        }
+        cb.end().expect("command buffer end");
+        let tx = tx.clone();
+        queue
+            .submit(&[&cb], Some(Box::new(move |c| {
+                let _ = tx.send(c);
+            })))
+            .expect("submit");
+        cbs.push(cb);
+    }
+
+    for _ in 0..2 {
+        let c = rx.recv_timeout(Duration::from_secs(60)).expect("completion never arrived");
+        assert!(c.error.is_some(), "the waits can never be satisfied");
+    }
+    let elapsed = start.elapsed();
+    let limit = Duration::from_millis(SUBMIT_LIMIT_MS.parse().expect("limit"));
+    assert!(
+        elapsed < limit * 5,
+        "two gated submits took {elapsed:?}, far past {limit:?} each"
+    );
+
+    drop(cbs);
+    drop(event);
+    drop(queue);
+    drop(device);
+}
+
 /// A queue dropped while its submit is still in flight: the waiter thread
 /// ends up as the last owner of the queue state, and the teardown must not
 /// try to join the waiter from the waiter itself. The child must exit
@@ -310,6 +365,22 @@ fn unsatisfied_timeline_wait_is_bounded() {
     }
     let outcome = common::run_child(
         "child_unsatisfied_timeline_wait_bounded",
+        &[("M2V_MAX_SUBMIT_MS", SUBMIT_LIMIT_MS)],
+        DEADLINE,
+    );
+    assert!(!outcome.timed_out, "child timed out:\n{}", outcome.output);
+    assert!(outcome.success, "child did not exit normally:\n{}", outcome.output);
+}
+
+/// Parent: two pipelined unsatisfied waits both fail inside the bound.
+#[test]
+fn pipelined_unsatisfied_waits_are_bounded() {
+    if !common::gpu_enabled() {
+        eprintln!("SKIP queue lifecycle tests (set M2V_GPU=1 on a GPU host)");
+        return;
+    }
+    let outcome = common::run_child(
+        "child_two_unsatisfied_timeline_waits_bounded",
         &[("M2V_MAX_SUBMIT_MS", SUBMIT_LIMIT_MS)],
         DEADLINE,
     );
