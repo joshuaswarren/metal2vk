@@ -199,6 +199,56 @@ fn child_queue_drop_while_job_inflight() {
     drop(device);
 }
 
+/// A submit parked on a GPU-side timeline wait is released by a host-side
+/// signal (Event::signal → vkSignalSemaphore). This is the MTLSharedEvent
+/// `signaledValue` setter path the fm_d2 gate needs: the wait is queued
+/// first, then released from the host while the submit is in flight.
+#[test]
+fn child_host_signal_releases_gate() {
+    if !common::is_child("child_host_signal_releases_gate") {
+        return;
+    }
+    let device = Device::new().expect("device");
+    let event = device.create_event();
+    let queue = device.create_queue().expect("queue");
+
+    assert_eq!(event.signaled_value().expect("counter"), 0);
+    queue.wait_event(&event, 7).expect("wait event");
+
+    let cb = queue.new_command_buffer().expect("command buffer");
+    {
+        let enc = cb.begin().expect("encoder");
+        enc.end().expect("encoder end");
+    }
+    cb.end().expect("command buffer end");
+
+    let (tx, rx) = std::sync::mpsc::channel::<Completion>();
+    queue
+        .submit(&[&cb], Some(Box::new(move |c| {
+            let _ = tx.send(c);
+        })))
+        .expect("submit");
+
+    // Release the gate from the host while the submit is parked on it.
+    event.signal(7).expect("host signal");
+    assert_eq!(event.signaled_value().expect("counter"), 7);
+    event.wait(7, Duration::from_secs(5)).expect("host wait");
+
+    let completion = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("completion never arrived");
+    assert!(
+        completion.error.is_none(),
+        "gated submit must complete: {:?}",
+        completion.error
+    );
+
+    drop(cb);
+    drop(event);
+    drop(queue);
+    drop(device);
+}
+
 /// Parent: an empty queue must drop and exit normally.
 #[test]
 fn empty_queue_drop_exits_cleanly() {
@@ -263,6 +313,18 @@ fn unsatisfied_timeline_wait_is_bounded() {
         &[("M2V_MAX_SUBMIT_MS", SUBMIT_LIMIT_MS)],
         DEADLINE,
     );
+    assert!(!outcome.timed_out, "child timed out:\n{}", outcome.output);
+    assert!(outcome.success, "child did not exit normally:\n{}", outcome.output);
+}
+
+/// Parent: a host-signalled gate releases the parked submit and exits cleanly.
+#[test]
+fn host_signal_releases_gate_exits_cleanly() {
+    if !common::gpu_enabled() {
+        eprintln!("SKIP queue lifecycle tests (set M2V_GPU=1 on a GPU host)");
+        return;
+    }
+    let outcome = common::run_child("child_host_signal_releases_gate", &[], DEADLINE);
     assert!(!outcome.timed_out, "child timed out:\n{}", outcome.output);
     assert!(outcome.success, "child did not exit normally:\n{}", outcome.output);
 }

@@ -518,6 +518,25 @@ impl Event {
         Arc::new(Event { device: Arc::downgrade(device), semaphore })
     }
 
+    /// Signal the semaphore from the host (vkSignalSemaphore). Releases any
+    /// queued `wait_event` for `value` or lower without GPU work — the
+    /// MTLSharedEvent `signaledValue` setter equivalent. `value` must exceed
+    /// the current counter (Vulkan requires monotonic timeline signals).
+    pub fn signal(&self, value: u64) -> Result<()> {
+        let device = self
+            .device
+            .upgrade()
+            .ok_or_else(|| Error::Invalid("device is gone".into()))?;
+        unsafe {
+            device.device.signal_semaphore(
+                &vk::SemaphoreSignalInfo::default()
+                    .semaphore(self.semaphore)
+                    .value(value),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Last signalled value (0 if never signalled).
     pub fn signaled_value(&self) -> Result<u64> {
         let device = self
