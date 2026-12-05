@@ -1,4 +1,4 @@
-use std::os::fd::IntoRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::sync::Arc;
 
 use ash::vk;
@@ -243,6 +243,9 @@ impl Buffer {
     /// (VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf). `fd`
     /// stays owned by the caller — Vulkan consumes a duplicate. The imported
     /// memory is host-mapped, so `contents()` aliases the exporter's pages.
+    /// dma-buf CPU/GPU coherency is the caller's contract: wrap host access
+    /// through `contents()` in `DMA_BUF_IOCTL_SYNC` (START before writes /
+    /// reads, END after) whenever another agent may touch the dma-buf.
     pub(crate) fn import_dmabuf(
         device: &Arc<DeviceInner>,
         fd: std::os::fd::RawFd,
@@ -263,8 +266,11 @@ impl Buffer {
             .try_clone_to_owned()
             .map_err(|e| Error::Invalid(format!("dup dma-buf fd {fd}: {e}")))?;
         unsafe {
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             let buffer = device.device.create_buffer(
                 &vk::BufferCreateInfo {
+                    p_next: &mut external as *mut _ as *const std::ffi::c_void,
                     size: size as u64,
                     usage: vk::BufferUsageFlags::STORAGE_BUFFER
                         | vk::BufferUsageFlags::TRANSFER_SRC
@@ -295,9 +301,11 @@ impl Buffer {
                     return Err(e);
                 }
             };
+            // Borrow the fd: Vulkan only takes ownership on success, so the
+            // OwnedFd must still close itself when allocate fails.
             let mut import = vk::ImportMemoryFdInfoKHR::default()
                 .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-                .fd(owned_fd.into_raw_fd());
+                .fd(owned_fd.as_raw_fd());
             let memory = match device.device.allocate_memory(
                 &vk::MemoryAllocateInfo {
                     p_next: &mut import as *mut _ as *const std::ffi::c_void,
@@ -313,6 +321,8 @@ impl Buffer {
                     return Err(e.into());
                 }
             };
+            // The allocation owns a reference on the dma-buf now; leak the dup.
+            let _ = owned_fd.into_raw_fd();
             // From here on, free `memory` too before returning an error.
             if let Err(e) = device.device.bind_buffer_memory(buffer, memory, 0) {
                 device.device.destroy_buffer(buffer, None);

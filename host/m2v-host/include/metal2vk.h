@@ -192,7 +192,10 @@ uint32_t m2v_device_can_import_dmabuf(struct m2v_device *d);
  * Zero-copy import of `size` bytes of dma-buf memory behind `fd`
  * (VK_KHR_external_memory_fd). `fd` stays owned by the caller; Vulkan
  * consumes a duplicate. m2v_buffer_contents() aliases the exporter's
- * pages. UNSUPPORTED (see m2v_last_error) when the driver cannot import
+ * pages; callers wrap host access through it in DMA_BUF_IOCTL_SYNC
+ * (START before, END after) whenever another agent may touch the
+ * dma-buf — CPU/GPU coherency is the caller's contract.
+ * UNSUPPORTED (see m2v_last_error) when the driver cannot import
  * dma-bufs — fall back to m2v_device_create_buffer plus a copy.
  */
 m2v_status m2v_buffer_import_dmabuf(struct m2v_device *d,
