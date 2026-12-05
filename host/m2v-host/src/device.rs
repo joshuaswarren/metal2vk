@@ -19,7 +19,9 @@ pub struct DeviceInner {
     pub(crate) submit_seconds: f64,
     pub(crate) max_storage_buffer_range: u64,
     pub(crate) max_push_constants_size: u32,
-    pub(crate) has_push_descriptor: bool,
+    /// VK_KHR_push_descriptor enabled && !M2V_NO_PUSH_DESCRIPTOR; parsed once
+    /// at open so per-dispatch binds do not re-read the environment.
+    pub(crate) use_push_descriptor: bool,
     pub(crate) has_debug_utils: bool,
     /// Loader for VK_KHR_push_descriptor; `Some` iff the extension is enabled.
     pub(crate) push_descriptor: Option<ash::khr::push_descriptor::Device>,
@@ -377,7 +379,8 @@ impl Device {
                 .unwrap_or(5.0),
             max_storage_buffer_range: props2.properties.limits.max_storage_buffer_range as u64,
             max_push_constants_size: props2.properties.limits.max_push_constants_size,
-            has_push_descriptor,
+            use_push_descriptor: has_push_descriptor
+                && std::env::var_os("M2V_NO_PUSH_DESCRIPTOR").is_none(),
             has_debug_utils: debug_utils_flag,
             external_memory_host,
             min_host_ptr_alignment: if has_external_memory_host {
