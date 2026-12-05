@@ -21,6 +21,10 @@ pub struct DeviceInner {
     pub(crate) has_debug_utils: bool,
     /// Loader for VK_KHR_push_descriptor; `Some` iff the extension is enabled.
     pub(crate) push_descriptor: Option<ash::khr::push_descriptor::Device>,
+    /// Loader for VK_EXT_external_memory_host; `Some` iff the extension is enabled.
+    pub(crate) external_memory_host: Option<ash::ext::external_memory_host::Device>,
+    /// minImportedHostPointerAlignment; 0 when host-pointer import is unsupported.
+    pub(crate) min_host_ptr_alignment: u64,
     pub(crate) debug_utils: ash::ext::debug_utils::Device,
     /// Validation messenger, kept alive for the life of the device.
     #[allow(dead_code)]
@@ -221,7 +225,11 @@ impl Device {
         };
         instance.get_physical_device_features2(physical_device, &mut f2);
 
-        let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut host_ptr_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        let mut p11 = vk::PhysicalDeviceVulkan11Properties {
+            p_next: &mut host_ptr_props as *mut _ as *mut std::ffi::c_void,
+            ..Default::default()
+        };
         let mut props2 = vk::PhysicalDeviceProperties2 {
             p_next: &mut p11 as *mut _ as *mut std::ffi::c_void,
             ..Default::default()
@@ -236,12 +244,17 @@ impl Device {
         let has_coopmat = dev_exts_avail.contains(khr::cooperative_matrix::NAME.to_bytes())
             && cm_features.cooperative_matrix == vk::TRUE;
         let has_push_descriptor = dev_exts_avail.contains(khr::push_descriptor::NAME.to_bytes());
+        let has_external_memory_host =
+            dev_exts_avail.contains(ext::external_memory_host::NAME.to_bytes());
         let mut enabled_exts: Vec<&std::ffi::CStr> = Vec::new();
         if has_coopmat {
             enabled_exts.push(khr::cooperative_matrix::NAME);
         }
         if has_push_descriptor {
             enabled_exts.push(khr::push_descriptor::NAME);
+        }
+        if has_external_memory_host {
+            enabled_exts.push(ext::external_memory_host::NAME);
         }
 
         f11.storage_buffer16_bit_access = f11.storage_buffer16_bit_access.min(vk::TRUE);
@@ -307,6 +320,8 @@ impl Device {
         let debug_utils = ash::ext::debug_utils::Device::new(&instance, &device);
         let push_descriptor =
             has_push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+        let external_memory_host = has_external_memory_host
+            .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         let inner = Arc::new(DeviceInner {
             _entry: entry,
             debug_utils,
@@ -322,6 +337,12 @@ impl Device {
             max_push_constants_size: props2.properties.limits.max_push_constants_size,
             has_push_descriptor,
             has_debug_utils: debug_utils_flag,
+            external_memory_host,
+            min_host_ptr_alignment: if has_external_memory_host {
+                host_ptr_props.min_imported_host_pointer_alignment
+            } else {
+                0
+            },
             map: Arc::new(AddressMap::new()),
         });
         Ok(Arc::new(Device { inner, name_str: std::sync::OnceLock::new(), policy: crate::Policy::from_env()? }))
@@ -369,6 +390,23 @@ impl Device {
     /// Unified host-visible coherent allocation, persistently mapped.
     pub fn create_buffer(&self, size: usize) -> Result<Arc<Buffer>> {
         Buffer::allocate(self.inner(), size)
+    }
+
+    /// Alignment `wrap_host_buffer` requires of `ptr`
+    /// (VK_EXT_external_memory_host's minImportedHostPointerAlignment). 0 when
+    /// the driver cannot import host memory at all.
+    pub fn host_ptr_alignment(&self) -> u64 {
+        self.inner.min_host_ptr_alignment
+    }
+
+    /// Zero-copy wrap of a caller-owned host allocation
+    /// (VK_EXT_external_memory_host). The pages behind `ptr` must stay mapped
+    /// and writable for `size` bytes for the buffer's life; dropping the
+    /// buffer detaches them, never frees them. `Error::Unsupported` when the
+    /// driver cannot import host memory or `ptr` misses
+    /// [`Device::host_ptr_alignment`]; callers should then `create_buffer` and copy.
+    pub fn wrap_host_buffer(&self, ptr: *mut u8, size: usize) -> Result<Arc<Buffer>> {
+        Buffer::wrap_host(self.inner(), ptr, size)
     }
 
     /// Interval-map lookup: which live buffer owns `addr`, and the offset into it.

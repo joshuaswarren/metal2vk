@@ -106,6 +106,128 @@ impl Buffer {
         }
     }
 
+    /// The host-side contract a caller's pages must satisfy before Vulkan sees
+    /// them: non-null, non-zero, aligned to minImportedHostPointerAlignment.
+    fn check_host_ptr(has_ext: bool, min_alignment: u64, ptr: *mut u8, size: usize) -> Result<()> {
+        if ptr.is_null() || size == 0 {
+            return Err(Error::Invalid(
+                "wrap needs a non-null pointer and a non-zero size".into(),
+            ));
+        }
+        if !has_ext {
+            return Err(Error::Unsupported("VK_EXT_external_memory_host not available".into()));
+        }
+        if (ptr as usize) % min_alignment.max(1) as usize != 0 {
+            return Err(Error::Unsupported(format!(
+                "host pointer {ptr:p} misses the required {min_alignment}-byte alignment"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Zero-copy wrap of a caller-owned host allocation
+    /// (VK_EXT_external_memory_host). The caller owns the pages: they must
+    /// stay mapped for `size` bytes for the buffer's life, and freeing the
+    /// imported VkDeviceMemory detaches them, never frees them.
+    pub(crate) fn wrap_host(
+        device: &Arc<DeviceInner>,
+        ptr: *mut u8,
+        size: usize,
+    ) -> Result<Arc<Buffer>> {
+        Self::check_host_ptr(
+            device.external_memory_host.is_some(),
+            device.min_host_ptr_alignment,
+            ptr,
+            size,
+        )?;
+        unsafe {
+            let host_ext = device.external_memory_host.as_ref().unwrap();
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+            let buffer = device.device.create_buffer(
+                &vk::BufferCreateInfo {
+                    p_next: &mut external as *mut _ as *const std::ffi::c_void,
+                    size: size as u64,
+                    usage: vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::INDIRECT_BUFFER,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            // From here on, destroy `buffer` before returning an error.
+            let mut reqs = device.device.get_buffer_memory_requirements(buffer);
+            // VUID-vkAllocateMemory-pNext-01745: the imported range is rounded
+            // to a multiple of minImportedHostPointerAlignment, and every
+            // imported byte must lie inside the caller's region.
+            let alignment = device.min_host_ptr_alignment.max(1);
+            let alloc_size = reqs.size.div_ceil(alignment) * alignment;
+            if alloc_size > size as u64 {
+                device.device.destroy_buffer(buffer, None);
+                return Err(Error::Unsupported(format!(
+                    "driver needs {alloc_size} imported bytes behind a {size}-byte region"
+                )));
+            }
+            let mut host_props = vk::MemoryHostPointerPropertiesEXT::default();
+            let result = (host_ext.fp().get_memory_host_pointer_properties_ext)(
+                device.device.handle(),
+                vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+                ptr.cast(),
+                &mut host_props,
+            );
+            if result != vk::Result::SUCCESS {
+                device.device.destroy_buffer(buffer, None);
+                return Err(Error::Vulkan(result));
+            }
+            reqs.memory_type_bits &= host_props.memory_type_bits;
+            let memory_type = match device.find_host_memory_type(reqs) {
+                Ok(t) => t,
+                Err(e) => {
+                    device.device.destroy_buffer(buffer, None);
+                    return Err(e);
+                }
+            };
+            let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+                .host_pointer(ptr.cast());
+            let memory = match device.device.allocate_memory(
+                &vk::MemoryAllocateInfo {
+                    p_next: &mut import as *mut _ as *const std::ffi::c_void,
+                    allocation_size: alloc_size,
+                    memory_type_index: memory_type,
+                    ..Default::default()
+                },
+                None,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    device.device.destroy_buffer(buffer, None);
+                    return Err(e.into());
+                }
+            };
+            if let Err(e) = device.device.bind_buffer_memory(buffer, memory, 0) {
+                device.device.destroy_buffer(buffer, None);
+                device.device.free_memory(memory, None);
+                return Err(e.into());
+            }
+
+            let va = device.map.reserve(size as u64);
+            let buffer = Arc::new(Buffer {
+                inner: BufferInner {
+                    device: Arc::downgrade(device),
+                    buffer,
+                    memory,
+                    ptr,
+                    len: size,
+                    va,
+                },
+            });
+            device.map.register(va, &buffer, size as u64);
+            Ok(buffer)
+        }
+    }
+
     /// Persistently mapped host pointer; write through it directly.
     pub fn contents(&self) -> *mut u8 {
         self.ptr
@@ -146,5 +268,47 @@ impl Buffer {
             len: 0,
             va: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Buffer;
+    use crate::Error;
+
+    #[test]
+    fn check_host_ptr_rejects_null_and_zero() {
+        let p = 0x4000usize as *mut u8;
+        assert!(matches!(
+            Buffer::check_host_ptr(true, 4096, std::ptr::null_mut(), 4096),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            Buffer::check_host_ptr(true, 4096, p, 0),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn check_host_ptr_rejects_when_extension_missing() {
+        let p = 0x4000usize as *mut u8;
+        assert!(matches!(
+            Buffer::check_host_ptr(false, 4096, p, 4096),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn check_host_ptr_enforces_driver_alignment() {
+        assert!(matches!(
+            Buffer::check_host_ptr(true, 0x4000, 0x4001usize as *mut u8, 4096),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            Buffer::check_host_ptr(true, 0x4000, 0x6000usize as *mut u8, 4096),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(Buffer::check_host_ptr(true, 0x4000, 0x4000usize as *mut u8, 4096).is_ok());
+        assert!(Buffer::check_host_ptr(true, 0x4000, 0x8000usize as *mut u8, 4096).is_ok());
     }
 }

@@ -161,6 +161,26 @@ double m2v_device_limits_gpu_submit_seconds(struct m2v_device *d);
 m2v_status m2v_device_create_buffer(struct m2v_device *d, uintptr_t size, struct m2v_buffer **out);
 
 /**
+ * Byte alignment `m2v_buffer_wrap_host` requires of `ptr`
+ * (VK_EXT_external_memory_host's minImportedHostPointerAlignment). 0 means
+ * the driver cannot import host memory at all.
+ */
+uint64_t m2v_device_host_ptr_alignment(struct m2v_device *d);
+
+/**
+ * Zero-copy wrap of `size` bytes of caller-owned host memory at `ptr`
+ * (VK_EXT_external_memory_host). The pages must stay mapped for the
+ * buffer's life; m2v_buffer_release detaches them, never frees them.
+ * UNSUPPORTED (see m2v_last_error) when the driver cannot import host
+ * memory or `ptr` misses m2v_device_host_ptr_alignment — fall back to
+ * m2v_device_create_buffer plus a copy.
+ */
+m2v_status m2v_buffer_wrap_host(struct m2v_device *d,
+                                uint8_t *ptr,
+                                uintptr_t size,
+                                struct m2v_buffer **out);
+
+/**
  * Map a shim GPU address back to its live buffer and offset.
  * INVALID (with a message in m2v_last_error) when no live buffer covers it.
  */
