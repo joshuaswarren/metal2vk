@@ -12,6 +12,21 @@ pub struct Encoder {
     addresses: Vec<(u32, u64)>,
     push_data: Vec<u8>,
     tg_lengths: Vec<(u32, u32)>,
+    /// Inputs of the last dispatch's bind, kept so a dispatch repeating some or
+    /// all of them can skip the matching state commands: Vulkan pipeline binds,
+    /// pushed descriptors and push constants all persist in the command buffer
+    /// until overwritten.
+    bound: Option<BoundSig>,
+}
+
+struct BoundSig {
+    /// The encoder's pipeline at bind time and the variant it resolved to
+    /// (variant differs when threadgroup lengths are specialised).
+    base: Arc<Pipeline>,
+    resolved: Arc<Pipeline>,
+    addresses: Vec<(u32, u64)>,
+    push_data: Vec<u8>,
+    tg_lengths: Vec<(u32, u32)>,
 }
 
 /// Single source of truth for push-vs-fallback descriptors: the queue creates
@@ -52,6 +67,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             addresses: Vec::new(),
             push_data: Vec::new(),
             tg_lengths: Vec::new(),
+            bound: None,
         }
     }
 
@@ -284,6 +300,11 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
 
     fn resolve_pipeline(&mut self) -> Result<Arc<Pipeline>> {
         let base = self.pipeline()?.clone();
+        if let Some(s) = &self.bound {
+            if Arc::ptr_eq(&s.base, &base) && s.tg_lengths == self.tg_lengths {
+                return Ok(s.resolved.clone());
+            }
+        }
         if base.threadgroup.is_empty() {
             return Ok(base);
         }
@@ -429,17 +450,39 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
 
     /// Pipeline, descriptors and push constants for the next dispatch, direct or indirect.
     unsafe fn bind_for_dispatch(&mut self, pipeline: &Arc<Pipeline>) -> Result<()> {
-        // Bind at every dispatch so mid-encoder pipeline switches just work.
-        self.cb.device.device.cmd_bind_pipeline(
-            self.cb.raw,
-            vk::PipelineBindPoint::COMPUTE,
-            pipeline.pipeline,
-        );
-        self.bind_descriptors(pipeline)?;
+        // Skip every state command the previous dispatch already recorded with
+        // identical inputs; all of this state persists in the command buffer.
+        let (same_pipeline, same_desc, same_push) = match &self.bound {
+            Some(s) => {
+                let same = Arc::ptr_eq(&s.resolved, pipeline);
+                (
+                    same,
+                    same && s.addresses == self.addresses,
+                    same && s.push_data == self.push_data,
+                )
+            }
+            None => (false, false, false),
+        };
+        if same_pipeline && same_desc && same_push {
+            return Ok(());
+        }
+        // A failure below (e.g. bind_descriptors) must not leave a signature
+        // that no longer matches the recorded state; force a full rebind.
+        self.bound = None;
+        if !same_pipeline {
+            self.cb.device.device.cmd_bind_pipeline(
+                self.cb.raw,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline.pipeline,
+            );
+        }
+        if !same_desc {
+            self.bind_descriptors(pipeline)?;
+        }
         // Kernels without POD arguments have an empty push block; do not call
         // vkCmdPushConstants with a zero-size range (honeykrisp G13C/G14C
         // segfault on it, 2026-10-09).
-        if !self.push_data.is_empty() {
+        if !same_push && !self.push_data.is_empty() {
             self.cb.device.device.cmd_push_constants(
                 self.cb.raw,
                 pipeline.layout,
@@ -448,6 +491,13 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
                 &self.push_data,
             );
         }
+        self.bound = Some(BoundSig {
+            base: self.pipeline()?.clone(),
+            resolved: pipeline.clone(),
+            addresses: self.addresses.clone(),
+            push_data: self.push_data.clone(),
+            tg_lengths: self.tg_lengths.clone(),
+        });
         Ok(())
     }
 
