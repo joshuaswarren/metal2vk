@@ -466,6 +466,9 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         if same_pipeline && same_desc && same_push {
             return Ok(());
         }
+        // A failure below (e.g. bind_descriptors) must not leave a signature
+        // that no longer matches the recorded state; force a full rebind.
+        self.bound = None;
         if !same_pipeline {
             self.cb.device.device.cmd_bind_pipeline(
                 self.cb.raw,
