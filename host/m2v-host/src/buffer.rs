@@ -40,6 +40,60 @@ pub struct BufferInner {
     /// When `ptr` is a shim-created mmap (dma-buf imports), its length; 0 when
     /// `ptr` belongs to Vulkan (map_memory) or the caller (host wraps).
     pub(crate) map_len: usize,
+    /// Dedicated allocations only: wraps/imports own foreign pages and must
+    /// never re-enter the pool as a plain buffer.
+    pub(crate) poolable: bool,
+}
+
+/// A released dedicated buffer's Vulkan objects, kept for exact-size reuse:
+/// create_buffer + allocate_memory + map cost ~14us (4KiB) to ~1ms (16MiB) on
+/// Borealis, while a pool hit is a hash pop.
+pub(crate) struct PooledBuffer {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub ptr: *mut u8,
+    pub va: u64,
+}
+
+unsafe impl Send for PooledBuffer {}
+
+pub(crate) struct BufferPool {
+    by_size: std::collections::HashMap<u64, Vec<PooledBuffer>>,
+    bytes: u64,
+}
+
+impl BufferPool {
+    /// Bounds pooled memory: per-size depth and total bytes.
+    const MAX_PER_SIZE: usize = 64;
+    const MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+    pub(crate) fn new() -> Self {
+        BufferPool { by_size: std::collections::HashMap::new(), bytes: 0 }
+    }
+
+    fn take(&mut self, size: u64) -> Option<PooledBuffer> {
+        let p = self.by_size.get_mut(&size)?.pop()?;
+        self.bytes -= size;
+        Some(p)
+    }
+
+    /// `size` is the entry's allocation size. Returns false when the pool is
+    /// full; the caller then destroys the objects as usual.
+    fn give(&mut self, size: u64, entry: PooledBuffer) -> bool {
+        let bucket = self.by_size.entry(size).or_default();
+        if bucket.len() >= Self::MAX_PER_SIZE || self.bytes + size > Self::MAX_BYTES {
+            return false;
+        }
+        self.bytes += size;
+        bucket.push(entry);
+        true
+    }
+
+    /// Device teardown: hand every pooled object to the caller for destroy.
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = PooledBuffer> + '_ {
+        self.bytes = 0;
+        self.by_size.values_mut().flat_map(|v| v.drain(..))
+    }
 }
 
 unsafe impl Send for BufferInner {}
@@ -56,6 +110,20 @@ impl Drop for BufferInner {
             return; // device already gone; Vulkan teardown frees everything
         };
         device.map.remove(self.va);
+        if self.poolable
+            && self.memory != vk::DeviceMemory::null()
+            && device.buffer_pool.lock().give(
+                self.len as u64,
+                PooledBuffer {
+                    buffer: self.buffer,
+                    memory: self.memory,
+                    ptr: self.ptr,
+                    va: self.va,
+                },
+            )
+        {
+            return;
+        }
         unsafe {
             device.device.destroy_buffer(self.buffer, None);
             device.device.free_memory(self.memory, None);
@@ -67,6 +135,23 @@ impl Buffer {
     pub(crate) fn allocate(device: &Arc<DeviceInner>, size: usize) -> Result<Arc<Buffer>> {
         if size == 0 {
             return Err(Error::Invalid("zero-size buffer".into()));
+        }
+        if let Some(p) = device.buffer_pool.lock().take(size as u64) {
+            let buffer = Arc::new(Buffer {
+                inner: BufferInner {
+                    device: Arc::downgrade(device),
+                    buffer: p.buffer,
+                    memory: p.memory,
+                    ptr: p.ptr,
+                    len: size,
+                    va: p.va,
+                    map_len: 0,
+                    poolable: true,
+                },
+            });
+            // The VA stays reserved while pooled; re-register the live weak.
+            device.map.register(p.va, &buffer, size as u64);
+            return Ok(buffer);
         }
         unsafe {
             let buffer = device.device.create_buffer(
@@ -109,6 +194,7 @@ impl Buffer {
                     len: size,
                     va,
                     map_len: 0,
+                    poolable: true,
                 },
             });
             device.map.register(va, &buffer, size as u64);
@@ -232,6 +318,7 @@ impl Buffer {
                     len: size,
                     va,
                     map_len: 0,
+                    poolable: false,
                 },
             });
             device.map.register(va, &buffer, size as u64);
@@ -359,6 +446,7 @@ impl Buffer {
                     len: size,
                     va,
                     map_len,
+                    poolable: false,
                 },
             });
             device.map.register(va, &buffer, size as u64);
@@ -406,6 +494,7 @@ impl Buffer {
             len: 0,
             va: 0,
             map_len: 0,
+            poolable: false,
         }
     }
 }
