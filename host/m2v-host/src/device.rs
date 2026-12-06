@@ -165,6 +165,15 @@ impl Device {
         use ash::ext;
         use ash::khr;
 
+        // The Vulkan loader's lazy ICD/layer discovery is not reliably
+        // thread-safe: two threads inside vkEnumerateInstanceExtension-
+        // Properties concurrently crash in the loader (seen with the
+        // asahi + intel + lvp ICD set through MESA_device_select).
+        // Serialise the whole enumeration→creation surface; open() runs
+        // once per device, so contention never matters.
+        static LOADER_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _loader_guard = LOADER_LOCK.lock();
+
         let entry = ash::Entry::load().map_err(|e| Error::Invalid(format!("vulkan loader: {e}")))?;
         let instance_exts = available_instance_exts(&entry)?;
         let debug_utils_flag = instance_exts.iter().any(|e| e.as_c_str() == ext::debug_utils::NAME);
