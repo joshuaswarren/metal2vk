@@ -76,6 +76,15 @@ def pointer_index_bits(text):
     return int(match.group(2) or match.group(1)) if match else None
 
 
+QUOTE_LOCAL = re.compile(r'%"((?:[^"\\]|\\.)*)"')
+QUOTE_ESC = re.compile(r"\\([0-9A-Fa-f]{2})")
+
+
+def unquote_name(inner):
+    """Decode a quoted LLVM name body: backslash escapes carry hex bytes."""
+    return QUOTE_ESC.sub(lambda m: chr(int(m.group(1), 16)), inner)
+
+
 def rewrite_function(chunk, index_bits=None):
     """chunk: list of lines of one function body (or module header chunk). Returns new lines."""
     arrays = {}  # alloca name -> (slots, addrspace, align)
@@ -86,12 +95,17 @@ def rewrite_function(chunk, index_bits=None):
     if not arrays or index_bits is None or index_bits < 32:
         return chunk, 0
 
-    # Quoted names and leading-zero numeric locals may alias other names.
-    # Generated %pa names share the local namespace with inputs and labels.
-    # Decline these functions instead of guessing; supported paired lifetime
-    # markers are handled below.
-    if any('%"' in line or '@"' in line or
-           re.search(r"%pa|%0[0-9]+(?![\w.$-])|^\s*(?:pa[\w.$-]*:|0[0-9]+:|\")", line) for line in chunk):
+    # Quoted spellings and leading-zero numeric locals may alias other names:
+    # %"table" is the same identifier as %table, invisible to the name regexes
+    # below, so a call taking %"table" mutates the array behind the rewrite.
+    # Decline when a quoted local decodes to a name spelled unquoted in this
+    # chunk or to a %pa* name the rewrite may generate. Quoted type names like
+    # %"struct.metal::i16" can never appear unquoted and are safe. Generated
+    # %pa names share the local namespace with inputs and labels.
+    local_names = set(re.findall(r"%[\w.]+", "".join(chunk)))
+    if any(re.search(r"%pa|%0[0-9]+(?![\w.$-])|^\s*(?:pa[\w.$-]*:|0[0-9]+:|\")", line) for line in chunk) or \
+            any(("%" + unquote_name(q)) in local_names or unquote_name(q).startswith("pa")
+                for q in QUOTE_LOCAL.findall("".join(chunk))):
         return chunk, 0
 
     geps = {}  # gep name -> (indent, array, idx, idxtypetext, slots, aspace, align)
