@@ -80,7 +80,8 @@ does not claim dispatch-level numerics for the batch corpus.
 
 ## Provenance
 
-- metal2vk HEAD: `502021a` ("README: add The projects ecosystem index", #113).
+- metal2vk HEAD: `502021a` ("README: add The projects ecosystem index", #113); the join re-run at `99927db` (#145) reproduces `parity-table.md` byte for byte — the recorded sweep results the table reads have not moved.
+- Companion table: `docs/r21-air-spirv-parity.md` (#144) covers the same audit over the mlx wheel's own neural kernels (the 0.32.2 metallib AIR dumps); this table covers the custom-`metal_kernel` corpus — different kernel sets, same verdict column meaning.
 - m2v sweep results: recorded TSVs at HEAD, plus `c8182cc` for the unpatched
   repro matrix (the on-disk `repro-results.txt`/`results-vlmb.tsv` rows for
   the nvfp4 family predate the `b412d40` pass removal and are stale — see
