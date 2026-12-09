@@ -102,7 +102,7 @@ def rewrite_function(chunk, index_bits=None):
     # chunk or to a %pa* name the rewrite may generate. Quoted type names like
     # %"struct.metal::i16" can never appear unquoted and are safe. Generated
     # %pa names share the local namespace with inputs and labels.
-    local_names = set(re.findall(r"%[\w.]+", "".join(chunk)))
+    local_names = set(re.findall(r"%[-\w.$]+", "".join(chunk)))
     if any(re.search(r"%pa|%0[0-9]+(?![\w.$-])|^\s*(?:pa[\w.$-]*:|0[0-9]+:|\")", line) for line in chunk) or \
             any(("%" + unquote_name(q)) in local_names or unquote_name(q).startswith("pa")
                 for q in QUOTE_LOCAL.findall("".join(chunk))):
