@@ -1,9 +1,21 @@
 #!/usr/bin/env python3
-"""R21 per-op parity join: m2v SPIR-V lowering vs macOS metallib reference."""
-import re, csv, pathlib, collections
+"""R21 per-op parity join: m2v SPIR-V lowering vs macOS metallib reference.
 
-M2V = pathlib.Path("/home/joshuawarren/src/metal2vk")
-OUT = pathlib.Path("/home/joshuawarren/scratch/T3/r21-wt")
+Checkout-relative: run from any repo checkout; --root overrides the repo
+root, --out the output directory (defaults to this file's directory).
+"""
+import re, csv, pathlib, collections, argparse
+
+_p = argparse.ArgumentParser()
+_p.add_argument("--root", type=pathlib.Path,
+                default=pathlib.Path(__file__).resolve().parents[3])
+_p.add_argument("--out", type=pathlib.Path,
+                default=pathlib.Path(__file__).resolve().parent)
+_a = _p.parse_args()
+
+M2V = _a.root
+OUT = _a.out
+HERE = pathlib.Path(__file__).resolve().parent
 
 # ---- corpus: expected entries per file (host_name or bare [[kernel]] void)
 def strip_comments(t):
@@ -40,9 +52,12 @@ load_tsv(M2V/"sweep/mlx-batch/others/results-others.tsv", "others")
 load_tsv(M2V/"sweep/mlx-batch/vlmA/results-vlmA.tsv", "vlmA")
 load_tsv(M2V/"sweep/mlx-batch/vlmb/results-vlmb.tsv", "vlmb")
 
-# repro: results keyed per variant entry, file -> all-ok flag
+# repro: results keyed per variant entry, file -> all-ok flag. Committed
+# post-b412d40 re-run of the variants at the audit HEAD (2026-12-01) —
+# after guarded_wg_load_select was removed, so the unpatched pipeline's
+# spirv-val state is recorded (repro-results.txt predates the removal).
 repro = {}
-rr = OUT/"repro-results-head.tsv"
+rr = M2V/"sweep/mlx-batch/vlmb/repro/repro-results-head.tsv"
 if rr.exists():
     for line in [l for l in rr.read_text().splitlines() if l.strip()]:
         parts = line.split("\t")
@@ -54,9 +69,9 @@ if rr.exists():
             d["ok"] += (status == "ok")
             d["variants"].append(f"{variant}:{status}")
 
-# ---- metallib side
+# ---- metallib side (committed macOS capture)
 mtl = {}
-for r in csv.DictReader(open(OUT/"results.tsv"), delimiter="\t"):
+for r in csv.DictReader(open(HERE/"metallib-results.tsv"), delimiter="\t"):
     mtl[r["file"]] = r
 
 # ---- join
@@ -86,9 +101,12 @@ for rel in sorted(corpus):
         else:
             m2v_v = s["valid"] or "?"
             m2v_ok = s["valid"] == "yes" and (not s["spirv_val"] or s["spirv_val"] in ("ok","yes"))
-    # parity verdict
+    # parity verdict: requires the .metallib link to have succeeded —
+    # a failed link proves nothing about the SPIR-V side.
     if metal_rc != "0":
         verdict = "metal-fail"
+    elif mlib_rc != "0":
+        verdict = "metallib-fail" if mlib_rc != "-" else "unknown"
     elif m2v_ok is True and entry_ok == "yes":
         verdict = "parity"
     elif m2v_ok is True:

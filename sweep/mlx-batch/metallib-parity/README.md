@@ -18,10 +18,12 @@ builtin dependencies (`U air.*` symbols) are read back out of the bitcode with
 `llvm-nm`. Script: `capture.sh`. Raw output: `metallib-results.tsv`.
 
 SPIR-V side: the recorded sweep results (`results.tsv` per family;
-`vlmb/repro/repro-results.txt` for the reduced variants). Two rows of the
+`vlmb/repro/repro-results-head.tsv` for the reduced variants — the
+post-`b412d40` re-run committed with this table; the on-disk
+`repro-results.txt` predates the pass removal and is stale). Two rows of the
 recorded results are stale relative to HEAD: `b412d40` removed the unsafe
 `guarded_wg_load_select` pass the `spirv_val ok` marks depended on, so the
-unpatched-pipeline matrix (`c8182cc`) is used for the repro family, and the
+unpatched-pipeline matrix is used for the repro family, and the
 `quantized_verify_nvfp4_argmax` row is re-marked from "ok" to the invalid
 pointer `OpSelect` state the removal commit documents ("nvfp4 returns to
 unresolved invalid pointer OpSelect", verified v20_single_token exit 5).
@@ -82,10 +84,10 @@ does not claim dispatch-level numerics for the batch corpus.
 
 - metal2vk HEAD: `502021a` ("README: add The projects ecosystem index", #113); the join re-run at `99927db` (#145) reproduces `parity-table.md` byte for byte — the recorded sweep results the table reads have not moved.
 - Companion table: `docs/r21-air-spirv-parity.md` (#144) covers the same audit over the mlx wheel's own neural kernels (the 0.32.2 metallib AIR dumps); this table covers the custom-`metal_kernel` corpus — different kernel sets, same verdict column meaning.
-- m2v sweep results: recorded TSVs at HEAD, plus `c8182cc` for the unpatched
-  repro matrix (the on-disk `repro-results.txt`/`results-vlmb.tsv` rows for
-  the nvfp4 family predate the `b412d40` pass removal and are stale — see
-  Method).
+- m2v sweep results: recorded TSVs at HEAD, plus `repro-results-head.tsv`
+  for the unpatched repro matrix (the on-disk `repro-results.txt` and the
+  `results-vlmb.tsv` rows for the nvfp4 family predate the `b412d40` pass
+  removal and are stale — see Method).
 - macOS reference host: Apple M1 Ultra, macOS 26.6.2, Xcode 27.2,
   metalfe-32023.922.4 (`env.txt` in the raw capture).
 - Commands: `xcrun -sdk macosx metal -I mlxinc -c <src> -o <out>.air`,
