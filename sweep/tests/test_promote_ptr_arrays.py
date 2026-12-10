@@ -165,6 +165,35 @@ class ReusedPointerArrayTest(unittest.TestCase):
                                        check=True, capture_output=True, text=True).stdout
             self.assertRegex(optimized, r"(?s)define [^\n]*@main\([^)]*\)[^\n]*\{.*?ret i32 0")
 
+    def test_inbounds_nuw_gep_promotes(self):
+        # clang 23 marks the array GEP `inbounds nuw`; the flag must not hide
+        # it from the rewrite, or clspv's producer gets the pointer array and
+        # (in Release, with the unreachable compiled out) never finishes.
+        source = self.source.replace('getelementptr inbounds [2 x ptr addrspace(1)]',
+                                     'getelementptr inbounds nuw [2 x ptr addrspace(1)]')
+        self.assertIn("inbounds nuw", source)
+        lines, count = self.rewrite(source)
+        self.assertEqual(count, 1)
+        self.assertNotIn("ptr %s0", "".join(lines))
+        clang = os.environ.get("CLANG", "clang")
+        if not shutil.which(clang):
+            self.skipTest("clang required to execute IR")
+        with tempfile.TemporaryDirectory() as tmp:
+            ll = pathlib.Path(tmp) / "promoted.ll"
+            ll.write_text("".join(lines).replace('target datalayout = "e-p:64:64:64:64"\n', "", 1))
+            exe = pathlib.Path(tmp) / "promoted"
+            subprocess.run([clang, "-Wno-override-module", str(ll), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_nusw_without_inbounds_declines(self):
+        # nusw alone is matched by the GEP pattern but is not inbounds: the
+        # wrap argument of test_plain_gep_scaled_offset_wrap_declines applies.
+        source = self.source.replace('getelementptr inbounds [2 x ptr addrspace(1)]',
+                                     'getelementptr nusw [2 x ptr addrspace(1)]')
+        lines, count = self.rewrite(source)
+        self.assertEqual(count, 0)
+        self.assertEqual("".join(lines), source)
+
     def test_inbounds_i64_index_declines(self):
         source = self.source.replace('i32 %idx', 'i64 %idx')
         source = source.replace('@test(i32 0)', '@test(i64 0)').replace('@test(i32 1)', '@test(i64 1)')

@@ -44,7 +44,7 @@ ALLOCA = re.compile(
     r"^(\s*)(%[\w.]+) = alloca \[(\d+) x ptr addrspace\((\d+)\)\], align (\d+)\s*$"
 )
 GEP = re.compile(
-    r"^(\s*)(%[\w.]+) = getelementptr (?:inbounds )?\[(\d+) x ptr addrspace\((\d+)\)\], "
+    r"^(\s*)(%[\w.]+) = getelementptr (?:inbounds |nusw )?(?:nuw )?\[(\d+) x ptr addrspace\((\d+)\)\], "
     r"ptr (%[\w.]+), i32 0, (i32|i64) (%[\w.]+)\s*$"
 )
 STORE = re.compile(
