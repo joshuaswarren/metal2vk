@@ -48,11 +48,11 @@ CAST = re.compile(
     r"^(\s*)(%[\w.]+) = addrspacecast ptr (%[\w.]+) to ptr addrspace\(4\)\s*$"
 )
 GEP_DYN = re.compile(
-    r"^(\s*)(%[\w.]+) = getelementptr (?:inbounds )?\[(\d+) x ptr addrspace\(1\)\], "
+    r"^(\s*)(%[\w.]+) = getelementptr (?:inbounds |nusw )?(?:nuw )?\[(\d+) x ptr addrspace\(1\)\], "
     r"ptr addrspace\(4\) (%[\w.]+), i64 0, (i32|i64) (%[\w.]+)\s*$"
 )
 GEP_CONST = re.compile(
-    r"^(\s*)(%[\w.]+) = getelementptr (?:inbounds )?ptr addrspace\(1\), ptr (%[\w.]+), i64 (\d+)\s*$"
+    r"^(\s*)(%[\w.]+) = getelementptr (?:inbounds |nusw )?(?:nuw )?ptr addrspace\(1\), ptr (%[\w.]+), i64 (\d+)\s*$"
 )
 STORE = re.compile(
     r"^(\s*)store ptr addrspace\(1\) (%[\w.]+|null), ptr (%[\w.]+), align (\d+)\s*$"
