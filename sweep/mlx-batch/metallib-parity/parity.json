@@ -662,13 +662,13 @@
  {
   "kernel": "short_block_affine5_switch_gate_up_fp16_t2_k512_n8_e1_g16",
   "family": "vlmA",
-  "m2v": "yes",
+  "m2v": "no",
   "metal": "ok",
   "metallib": "ok",
   "sig": "yes",
   "air_deps": "air.convert.f.f32.s.i32,air.simd_sum.f32",
-  "verdict": "parity",
-  "m2v_err": "",
+  "verdict": "spv-fail",
+  "m2v_err": "error: clspv compute-bound >1200 s on 54KB IR (m2 re-run); m2v-compile driver OOM-killed at 83GB RSS on a 3600s attempt; compiled ~600s at 2026-12-01 audit \u2014 resource failure, not OpSelect",
   "metal_err": ""
  },
  {
@@ -1016,7 +1016,7 @@
   "sig": "yes",
   "air_deps": "air.simd_sum.f32,air.wg.barrier",
   "verdict": "spv-fail",
-  "m2v_err": "",
+  "m2v_err": "error: error: line 651: Expected both objects to be of Result Type: Select",
   "metal_err": ""
  },
  {

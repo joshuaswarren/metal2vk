@@ -52,10 +52,10 @@ load_tsv(M2V/"sweep/mlx-batch/others/results-others.tsv", "others")
 load_tsv(M2V/"sweep/mlx-batch/vlmA/results-vlmA.tsv", "vlmA")
 load_tsv(M2V/"sweep/mlx-batch/vlmb/results-vlmb.tsv", "vlmb")
 
-# repro: results keyed per variant entry, file -> all-ok flag. Committed
-# post-b412d40 re-run of the variants at the audit HEAD (2026-12-01) —
-# after guarded_wg_load_select was removed, so the unpatched pipeline's
-# spirv-val state is recorded (repro-results.txt predates the removal).
+# repro: results keyed per variant entry, file -> all-ok flag. Re-run at
+# HEAD post-b2ce9fb (#149, clspv-patched): verdicts unchanged from the
+# 2026-12-01 audit — the OpSelect-on-workgroup-pointer family still fails
+# spirv-val (repro-results.txt predates the guarded_wg_load_select removal).
 repro = {}
 rr = M2V/"sweep/mlx-batch/vlmb/repro/repro-results-head.tsv"
 if rr.exists():
