@@ -55,7 +55,7 @@
 | nemotron_h_target_replay_mamba_t2_h2_dh4_ds32_g1_fp32_fp32 | vlmA | yes | ok | ok | yes | 1 | parity |
 | nemotron_h_target_verify_mamba_t2_h2_dh4_ds32_g1_fp32_fp32 | vlmA | yes | ok | ok | yes | 2 | parity |
 | short_block_affine5_moe_down_fp16_t2_k512_n8_e1_g16 | vlmA | yes | ok | ok | yes | 2 | parity |
-| short_block_affine5_switch_gate_up_fp16_t2_k512_n8_e1_g16 | vlmA | yes | ok | ok | yes | 2 | parity |
+| short_block_affine5_switch_gate_up_fp16_t2_k512_n8_e1_g16 | vlmA | no | ok | ok | yes | 2 | spv-fail |
 | short_block_hc_expand_fp16_r2_h4_d8 | vlmA | yes | ok | ok | yes | 1 | parity |
 | short_block_hc_norm_fp16_h4_d8_i2_he1_ne1000 | vlmA | yes | ok | ok | yes | 10 | parity |
 | short_block_hc_normalized_norm_fp16_fp16_h4_d4096_i2_he1_ne1000 | vlmA | yes | ok | ok | yes | 11 | parity |
