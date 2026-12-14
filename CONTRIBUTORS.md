@@ -2,6 +2,7 @@
 
 <!-- BEGIN GENERATED CONTRIBUTORS (contributors.yml; do not hand-edit) -->
 
+- [@antoniopicone](https://github.com/antoniopicone)
 - [@audreyt](https://github.com/audreyt)
 - [@mattmireles](https://github.com/mattmireles)
 - [@sharmis-tp](https://github.com/sharmis-tp)
