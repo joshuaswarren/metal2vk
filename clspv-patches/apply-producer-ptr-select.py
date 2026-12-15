@@ -149,9 +149,9 @@ void SPIRVProducerPassImpl::LowerPointerSelects(Module &M) {
         BasicBlock *ArmBB[2] = {
             BasicBlock::Create(F.getContext(), "ptrsel.a", &F, JoinBB),
             BasicBlock::Create(F.getContext(), "ptrsel.b", &F, JoinBB)};
-        BranchInst::Create(ArmBB[0], ArmBB[1], SI->getCondition(), HeadBB);
-        BranchInst::Create(JoinBB, ArmBB[0]);
-        BranchInst::Create(JoinBB, ArmBB[1]);
+        CondBrInst::Create(SI->getCondition(), ArmBB[0], ArmBB[1], HeadBB);
+        UncondBrInst::Create(JoinBB, ArmBB[0]);
+        UncondBrInst::Create(JoinBB, ArmBB[1]);
         LoadInst *ArmLoad[2];
         for (unsigned OpIdx = 0; OpIdx < 2; ++OpIdx) {
           Instruction *ArmTerm = ArmBB[OpIdx]->getTerminator();
