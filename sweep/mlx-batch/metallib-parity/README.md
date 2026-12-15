@@ -51,8 +51,8 @@ the gap remains in the clspv lowering, not the source.
 
 Resolved 2026-12-15: the 9-row pointer-`OpSelect` family (nvfp4_argmax + the 8
 failing `vlmb/repro` variants) is closed by clspv patch 22
-`apply-producer-ptr-select.py`, which distributes the loads feeding each
-pointer-typed select. The script was written and verified 2026-12-08/09 but
+`apply-producer-ptr-select.py`, which re-expands the loads feeding each
+pointer-typed select into guarded branch+phi diamonds. The script was written and verified 2026-12-08/09 but
 sat uncommitted, so no toolchain build carried it until now. All 21 repro
 variants and the real kernel now produce `spirv-val`-clean Vulkan 1.3 modules.
 The isolation record (which control-flow shapes drove the bug) is preserved in

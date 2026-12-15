@@ -1,8 +1,9 @@
 # Reduced repro: clspv emits an OpSelect spirv-val rejects
 
 Status: **resolved** by clspv patch 22 `apply-producer-ptr-select.py` (lowers
-pointer-typed `select` outside StorageBuffer by distributing the downstream
-loads; script written 2026-12-08, committed 2026-12-15). With clspv f2b01dd6
+pointer-typed `select` outside StorageBuffer by re-expanding each downstream
+load into the guarded branch+phi diamond (one load per arm; the unselected
+arm is never dereferenced); script written 2026-12-08, committed 2026-12-15). With clspv f2b01dd6
 plus all 22 patches, all 21 variants below — including the nvfp4_argmax
 original — compile to `spirv-val`-clean Vulkan 1.3 modules (post-patch record:
 `repro-results-head.tsv`). Former "fix"

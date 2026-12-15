@@ -8,13 +8,19 @@ has no OpSelect on pointers and VK_KHR_variable_pointers covers only
 StorageBuffer, so the emitted module fails spirv-val with "Expected both
 objects to be of Result Type: Select".
 
-Fix: before SPIRVProducerPassImpl generates anything, rewrite each
+Fix: before SPIRVProducerPassImpl generates anything, re-expand each
 pointer-typed select (outside the Global/StorageBuffer address space)
-whose transitive uses are loads through GEP/cast chains: clone the chain
-for each select operand, load both arms, and select the loaded values. A
-zero-offset chain GEP is re-expressed as a typed zero walk of the operand
-element type so the emitted access chain stays typed end to end. Selects
-with any other use (stores, calls, pointer arithmetic) are left alone.
+whose transitive uses are loads through GEP/cast chains back into the
+guarded diamond SimplifyCFG folded: split the block at each load, branch
+on the select's own condition, and emit one load per arm in its own arm
+block joined by a phi. Exactly one load executes per original load — no
+speculative dereference of the unselected arm, so guarded/OOB addresses
+stay guarded (the Trellis/Weaver partials[lane] class that removed
+sweep/guarded_wg_load_select.py) and volatile/atomic load counts are
+preserved. A zero-offset chain GEP is re-expressed as a typed zero walk
+of the operand element type so the emitted access chain stays typed end
+to end. Selects with any other use (stores, calls, pointer arithmetic)
+are left alone.
 
 Tested against clspv f2b01dd6 plus apply-coopmat-lowering.py,
 apply-coopmat-f16.py, apply-undef-pointer-type.py,
@@ -56,9 +62,9 @@ NEW_DECL = (
     "  // m2v: Vulkan has no OpSelect on pointers, and VK_KHR_variable_pointers\n"
     "  // covers only StorageBuffer. CFG folds can produce a select between two\n"
     "  // Workgroup (or other non-storage-buffer) pointers whose uses are loads\n"
-    "  // through GEP/cast chains. Lower those selects by distributing each load:\n"
-    "  // rebuild the address chain for each operand, load both, and select the\n"
-    "  // loaded values.\n"
+    "  // through GEP/cast chains. Lower those selects by re-expanding each load\n"
+    "  // into a guarded diamond: one load per arm under the select's condition,\n"
+    "  // joined by a phi (the pre-if-conversion semantics).\n"
     "  void LowerPointerSelects(Module &M);\n"
     "\n"
     "  // output the SPIR-V header block\n"
@@ -131,8 +137,24 @@ void SPIRVProducerPassImpl::LowerPointerSelects(Module &M) {
       }
 
       for (LoadInst *L : Loads) {
-        Value *NewPtr[2];
+        // Re-form the pre-if-conversion diamond around this load: split
+        // its block, branch on the select's condition into two arm
+        // blocks, and join with a phi. Each arm's load executes only
+        // under its own guard, so no unselected address is dereferenced
+        // and each load's dynamic count matches the source program.
+        BasicBlock *HeadBB = L->getParent();
+        BasicBlock *JoinBB =
+            HeadBB->splitBasicBlock(L->getIterator(), "ptrsel.join");
+        HeadBB->getTerminator()->eraseFromParent();
+        BasicBlock *ArmBB[2] = {
+            BasicBlock::Create(F.getContext(), "ptrsel.a", &F, JoinBB),
+            BasicBlock::Create(F.getContext(), "ptrsel.b", &F, JoinBB)};
+        BranchInst::Create(ArmBB[0], ArmBB[1], SI->getCondition(), HeadBB);
+        BranchInst::Create(JoinBB, ArmBB[0]);
+        BranchInst::Create(JoinBB, ArmBB[1]);
+        LoadInst *ArmLoad[2];
         for (unsigned OpIdx = 0; OpIdx < 2; ++OpIdx) {
+          Instruction *ArmTerm = ArmBB[OpIdx]->getTerminator();
           Value *Operand = SI->getOperand(OpIdx + 1);
           DenseMap<Instruction *, Value *> Memo;
           SmallVector<Instruction *, 8> PostOrder;
@@ -209,20 +231,19 @@ void SPIRVProducerPassImpl::LowerPointerSelects(Module &M) {
             Memo[NI] = Clone;
             return Clone;
           };
-          NewPtr[OpIdx] = Rebuild(L->getPointerOperand());
+          Value *NewPtr = Rebuild(L->getPointerOperand());
           for (Instruction *C : PostOrder) {
-            C->insertBefore(L->getIterator());
+            C->insertBefore(ArmTerm->getIterator());
           }
+          LoadInst *LA = cast<LoadInst>(L->clone());
+          LA->setOperand(L->getPointerOperandIndex(), NewPtr);
+          LA->insertBefore(ArmTerm->getIterator());
+          ArmLoad[OpIdx] = LA;
         }
-        LoadInst *LA = cast<LoadInst>(L->clone());
-        LA->setOperand(L->getPointerOperandIndex(), NewPtr[0]);
-        LA->insertBefore(L->getIterator());
-        LoadInst *LB = cast<LoadInst>(L->clone());
-        LB->setOperand(L->getPointerOperandIndex(), NewPtr[1]);
-        LB->insertBefore(L->getIterator());
-        SelectInst *NV =
-            SelectInst::Create(SI->getCondition(), LA, LB, "", L->getIterator());
-        L->replaceAllUsesWith(NV);
+        PHINode *Phi = PHINode::Create(L->getType(), 2, "", JoinBB->begin());
+        Phi->addIncoming(ArmLoad[0], ArmBB[0]);
+        Phi->addIncoming(ArmLoad[1], ArmBB[1]);
+        L->replaceAllUsesWith(Phi);
         L->eraseFromParent();
       }
 
