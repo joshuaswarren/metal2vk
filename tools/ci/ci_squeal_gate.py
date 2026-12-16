@@ -34,6 +34,13 @@ def main() -> int:
     if not isinstance(selected, list):
         print("squeal gate: 'selected' is not a list", file=sys.stderr)
         return 3
+    if not selected:
+        # Empty selection: squeal itself exits 3 for a narrow run (unmatched
+        # paths, no baseline yet), and even a clean code 0 proves nothing
+        # ran. Only the classic suite can cover the diff - fall back.
+        print("squeal gate: no test files selected; "
+              "falling back to the classic suite", file=sys.stderr)
+        return 3
     verdicts = []
     for entry in selected:
         if not isinstance(entry, dict):
