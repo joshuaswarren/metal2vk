@@ -39,6 +39,7 @@ Upstream status column key:
 | 19 | `apply-bool-vector-bitcast.py` | Lowers bool-vector↔small-integer bitcasts (LoopVectorize's vectorized early-exit tests) to legal SPIR-V in the producer; bool vectors up to 64 lanes only. | local fix |
 | 20 | `apply-ptr-convert-route.py` | Routes `ConvertValue` pointer conversions through the pointer-width integer — the last step of the opt-in 64-bit `M2V_PSB_CASES` physical-storage-buffer path for the four kimi/experts kernels. | local fix |
 | 21 | `apply-pointer-type-fatal.py` | Turns `getSPIRVType`'s pointer-type `llvm_unreachable` (compiled out in Release, where the producer then loops forever printing `ptr addrspace(1)`) into a `report_fatal_error` naming the type. The sweep removes the common source, private arrays of buffer pointers, before clspv. | local fix |
+| 22 | `apply-producer-ptr-select.py` | Lowers pointer-typed `select` on non-StorageBuffer pointers (SimplifyCFG's if-conversion of compare-and-pick diamonds into Workgroup scratch) by re-expanding each downstream load into the guarded diamond: one load per arm under the select's condition, phi join — the unselected arm is never dereferenced. | local fix |
 
 ## Notes
 

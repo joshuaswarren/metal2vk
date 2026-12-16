@@ -67,6 +67,7 @@ ALREADY = {
     "apply-m2v-marker.py": {"lib/Compiler.cpp": "m2v_spec_constants"},
     "apply-pointer-type-fatal.py": {PROD: "@NEW@"},
     "apply-producer-private-ptr-access-chain.py": {PROD: "@NEW@"},
+    "apply-producer-ptr-select.py": {PROD: "LowerPointerSelects(*module);"},
     "apply-ptr-convert-route.py": {"lib/BitcastUtils.cpp": "@NEW@@NEW2@"},
     "apply-simplify-iteration-hash-break.py": {SPB: "M2V-GIVEUP: spb-iter-hash"},
     "apply-simplify-no-exit.py": {

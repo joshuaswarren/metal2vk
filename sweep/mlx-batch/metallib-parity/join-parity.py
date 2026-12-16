@@ -96,8 +96,6 @@ for rel in sorted(corpus):
     else:
         s = m2v.get(rel)
         if s is None: missing_m2v.append(rel); m2v_v, m2v_ok = "?", None
-        elif "nvfp4_argmax" in rel:
-            m2v_v, m2v_ok = "invalid*", False   # stale ok; b412d40: invalid OpSelect
         else:
             m2v_v = s["valid"] or "?"
             m2v_ok = s["valid"] == "yes" and (not s["spirv_val"] or s["spirv_val"] in ("ok","yes"))
