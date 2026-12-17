@@ -1,0 +1,33 @@
+{
+  "pytest": [
+    {
+      "name": "tools-tests",
+      "include": [
+        "tools/tests/**/test_*.py"
+      ],
+      "exclude": [
+        "**/__pycache__/**",
+        "**/.*/**",
+        "**/*.egg/**",
+        "**/_darcs/**",
+        "**/build/**",
+        "**/CVS/**",
+        "**/dist/**",
+        "**/node_modules/**",
+        "**/venv/**"
+      ],
+      "python": ".venv"
+    }
+  ],
+  "shared": {
+    "ref": "refs/squeal"
+  },
+  "checks": [
+    {
+      "name": "pytest",
+      "at": "manual",
+      "runner": "pytest",
+      "description": "tools/tests suite; CI runs `squeal run pytest --base origin/<base>` on pull requests"
+    }
+  ]
+}

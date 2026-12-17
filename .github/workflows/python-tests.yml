@@ -1,0 +1,80 @@
+name: Python tests
+
+# The tests/ pytest suite (489 tests) gets its first CI gate here. On pull
+# requests Squeal 0.1.812 (squeal.config.json) runs first:
+# `squeal run pytest --base origin/<base>` selects only the test files the
+# diff can affect and runs them in the project venv. Any inconclusive
+# outcome (no daemon, unproven verdicts, a timeout) falls back to the
+# classic full `pytest tests -q`; push events always take the classic
+# path. Same pattern as omarchy-mlx collectors.yml (#2416).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: the squeal leg diffs origin/<base>...HEAD.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        if: github.event_name == 'pull_request'
+        with:
+          node-version: 24
+      - name: project venv with test deps
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q pytest numpy
+      - name: unpack pinned squeal
+        if: github.event_name == 'pull_request'
+        env:
+          SQUEAL_PIN_SHA256: b9c87af1d8213b2f979b0847839d53dc83cef2353732d99f71b94004b51fe813
+        run: bash tools/ci/ci-squeal-install.sh
+      - name: impact-scoped tests/ suite via squeal
+        if: github.event_name == 'pull_request'
+        id: squeal_gate
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -e
+          { echo ".venv/"; echo "squeal-parts/"; echo "squeal-results-*.json.gz"; echo "squeal-run.json"; } >> .git/info/exclude
+          node "$SQUEAL_CLI" start >/dev/null || true
+          # Wait for the shared export (published on every main push) to be
+          # imported; squeal run --base selects without one, so this only
+          # warms the baseline — skip straight to the run if it is absent.
+          for i in $(seq 1 12); do
+            imported=$(node "$SQUEAL_CLI" status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("importedCount",0))' || echo 0)
+            [ "$imported" -gt 0 ] && break
+            sleep 5
+          done
+          set +e
+          node "$SQUEAL_CLI" run pytest --base "origin/$BASE_REF" --wait 1200000 --json > squeal-run.json
+          python3 tools/ci/ci_squeal_gate.py squeal-run.json
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "squeal passed its selected files" >&2
+          elif [ "$rc" -eq 1 ]; then
+            exit 1
+          else
+            echo "fallback=true" >> "$GITHUB_OUTPUT"
+            echo "squeal inconclusive; falling back to the classic suite" >&2
+          fi
+      - name: classic tests/ suite
+        if: >-
+          github.event_name != 'pull_request' ||
+          steps.squeal_gate.outputs.fallback == 'true'
+        run: .venv/bin/python -m pytest -q tools/tests
+      - name: stop squeal daemon
+        if: always() && github.event_name == 'pull_request'
+        run: node "$SQUEAL_CLI" stop >/dev/null 2>&1 || true

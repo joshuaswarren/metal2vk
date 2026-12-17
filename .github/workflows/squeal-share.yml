@@ -1,0 +1,67 @@
+name: Squeal CI share
+
+# Publish Squeal test results to refs/squeal/<commit> so pull-request jobs
+# import a baseline (squeal.config.json sets shared.ref: refs/squeal).
+# `ci record` writes per-file parts for Vitest and node:test runs only; for
+# the pytest project it records environment metadata. Impact-scoped
+# selection on PRs comes from `squeal run pytest --base`, which needs no
+# exported parts — exports keep `ci select`/`ci proof` and future runners
+# fed.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "receipts/**"
+      - "bench/**"
+      - "sweep/**"
+      - "cases/**"
+
+permissions:
+  contents: write
+
+env:
+  SQUEAL_PIN_SHA256: b9c87af1d8213b2f979b0847839d53dc83cef2353732d99f71b94004b51fe813
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: unpack pinned squeal
+        run: bash tools/ci/ci-squeal-install.sh
+      - name: install test deps into the project venv
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q pytest
+      - name: keep build dirs out of squeal's change list
+        run: |
+          { echo ".venv/"; echo "squeal-parts/"; echo "squeal-results-*.json.gz"; echo "squeal-run.json"; } >> .git/info/exclude
+      - name: record the tests/ suite
+        # Same invocation as collectors.yml's classic leg, inside the
+        # project venv squeal.config.json declares. The exit code stays
+        # the suite's, so a red main does not publish.
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          node "$SQUEAL_CLI" ci record --out squeal-parts/ -- python -m pytest -q tools/tests
+      - name: export
+        run: |
+          if [ -d squeal-parts ] && [ -n "$(ls -A squeal-parts 2>/dev/null)" ]; then
+            node "$SQUEAL_CLI" ci export --parts squeal-parts/ --out "squeal-results-${GITHUB_SHA::8}.json.gz"
+          else
+            echo "no per-file parts recorded; exporting environment only"
+            node "$SQUEAL_CLI" ci export --parts squeal-parts/ --out "squeal-results-${GITHUB_SHA::8}.json.gz" || true
+          fi
+      - name: publish to refs/squeal
+        run: node "$SQUEAL_CLI" ci publish "squeal-results-${GITHUB_SHA::8}.json.gz"
+      - name: stop squeal daemon
+        if: always()
+        run: node "$SQUEAL_CLI" stop >/dev/null 2>&1 || true
