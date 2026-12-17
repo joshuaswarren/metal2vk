@@ -34,7 +34,7 @@ jobs:
       - name: project venv with test deps
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install -q pytest
+          .venv/bin/pip install -q pytest numpy
       - name: unpack pinned squeal
         if: github.event_name == 'pull_request'
         env:
