@@ -102,7 +102,7 @@ class ValidSpirv(unittest.TestCase):
                     asm = dis_text(p1)
                     p2 = pathlib.Path(td) / "m2.spv"
                     r = subprocess.run([tool("SPIRV_AS", "spirv-as"), "--target-env", "spv1.6",
-                                        "-o", str(p2)], input=asm, capture_output=True, text=True)
+                                        "-o", str(p2), "-"], input=asm, capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     r = subprocess.run([tool("SPIRV_VAL", "spirv-val"), "--target-env", "vulkan1.3", str(p2)],
                                        capture_output=True, text=True)
