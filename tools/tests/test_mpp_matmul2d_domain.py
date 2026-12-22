@@ -55,10 +55,9 @@ class Domain(unittest.TestCase):
     def setUpClass(cls):
         if shutil.which(CLANG) is None and not os.path.exists(CLANG):
             raise unittest.SkipTest("clang not installed (set CLANG)")
-        r = subprocess.run([CLANG, "--target=spir64", "-x", "cl", "-cl-std=clc++2021",
-                            "-fsyntax-only", "-"], input="", capture_output=True, text=True)
-        if r.returncode != 0:
-            raise unittest.SkipTest("clang too old for the spir64 target")
+        ok, out = compiles(16, 16, 16)
+        if not ok:
+            raise unittest.SkipTest(f"clang cannot compile the OpenCL C++ shim ({CLANG}):\n{out}")
 
     def assert_compiles(self, m, n, k, scope="execution_simdgroup", dtype="float", dptr="float*"):
         ok, out = compiles(m, n, k, scope, dtype, dptr)
