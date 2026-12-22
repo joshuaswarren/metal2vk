@@ -37,7 +37,10 @@ s = s.replace(a, a + """  // metal2vk: m2v_matmul2d_f32 -> one 16x16x16 f32 OpCo
 b = "SPIRVID SPIRVProducerPassImpl::M2vGenerateMma(CallInst *Call) {\n"
 assert b in s
 s = s.replace(b, """static bool M2vIsMm2d(const Function *Callee) {
-  return Callee && Callee->getName() == "m2v_matmul2d_f32";
+  // the header splits the entry point by storage class (extern "C" cannot overload on address
+  // space): m2v_matmul2d_f32 for device tensors, m2v_matmul2d_f32_tg for threadgroup ones
+  return Callee && (Callee->getName() == "m2v_matmul2d_f32" ||
+                    Callee->getName() == "m2v_matmul2d_f32_tg");
 }
 
 void SPIRVProducerPassImpl::M2vEmitMm2dCaps(Function &F) {

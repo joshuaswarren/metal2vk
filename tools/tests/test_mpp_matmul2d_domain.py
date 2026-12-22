@@ -95,5 +95,94 @@ class Domain(unittest.TestCase):
         self.assert_rejected(16, 16, 16, dtype="uint4b_format", dptr="uint4b_format*")
 
 
+COOPMAT_FLAGS = FLAGS + ["-DM2V_MPP_COOPMAT"]
+
+COOPMAT_SRC = """#include "metal_stdlib"
+#include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"
+using namespace mpp::tensor_ops;
+kernel void k({params}) {{
+  {tgdecls}
+  dextents<int,2> ea(16, 16), eb(16, 16), ec(16, 16), st(1, 16);
+  {tensors}
+  constexpr auto d = matmul2d_descriptor(16, 16, 16, false, false, false,
+                                       matmul2d_descriptor::mode::multiply);
+  matmul2d<d, execution_simdgroup> op;
+  op.run({args});
+}}
+"""
+
+
+def coopmat_compiles(kind):
+    """Compile one 16x16x16 packed matmul2d under -DM2V_MPP_COOPMAT.
+
+    kind: "device" (global-memory tensors), "tg" (threadgroup tensors),
+    "mixed" (device A/B, threadgroup D), "generic" (tensor<float> views).
+    """
+    if kind == "device":
+        parts = dict(params="device float* a, device float* b, device float* c",
+                     tgdecls="", tensors=("tensor<device float, dextents<int,2>, tensor_inline> "
+                                          "ta(a, ea, st), tb(b, eb, st);\n"
+                                          "  tensor<device float, dextents<int,2>, tensor_inline> "
+                                          "tc(c, ec, st);"), args="ta, tb, tc")
+    elif kind == "tg":
+        parts = dict(params="",
+                     tgdecls="threadgroup float ta_[256], tb_[256], tc_[256];",
+                     tensors=("tensor<threadgroup float, dextents<int,2>, tensor_inline> "
+                              "ta(ta_, ea, st), tb(tb_, eb, st);\n"
+                              "  tensor<threadgroup float, dextents<int,2>, tensor_inline> "
+                              "tc(tc_, ec, st);"), args="ta, tb, tc")
+    elif kind == "mixed":
+        parts = dict(params="device float* a, device float* b, device float* c",
+                     tgdecls="threadgroup float tc_[256];",
+                     tensors=("tensor<device float, dextents<int,2>, tensor_inline> "
+                              "ta(a, ea, st), tb(b, eb, st);\n"
+                              "  tensor<threadgroup float, dextents<int,2>, tensor_inline> "
+                              "tc(tc_, ec, st);"), args="ta, tb, tc")
+    else:
+        parts = dict(params="device float* a, device float* b, device float* c",
+                     tgdecls="", tensors=("tensor<float, dextents<int,2>, tensor_inline> "
+                                          "ta(a, ea, st), tb(b, eb, st);\n"
+                                          "  tensor<float, dextents<int,2>, tensor_inline> "
+                                          "tc(c, ec, st);"), args="ta, tb, tc")
+    src = COOPMAT_SRC.format(**parts)
+    with tempfile.NamedTemporaryFile("w", suffix=".cl", delete=False) as f:
+        f.write(src)
+        path = f.name
+    try:
+        r = subprocess.run([CLANG, *COOPMAT_FLAGS, path], capture_output=True, text=True,
+                           timeout=120)
+        return r.returncode == 0, r.stderr + r.stdout
+    finally:
+        os.unlink(path)
+
+
+class CoopmatCompile(unittest.TestCase):
+    """The M2V_MPP_COOPMAT entry points must parse and bind for every tensor
+    storage class the lowering claims: two extern "C" declarations cannot share
+    one name across address spaces, so device and threadgroup tensors take
+    separate symbols and mixed or generic tensors fall back to the emulated
+    path instead of failing to compile."""
+
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which(CLANG) is None and not os.path.exists(CLANG):
+            raise unittest.SkipTest("clang not installed (set CLANG)")
+        ok, out = coopmat_compiles("device")
+        if not ok:
+            raise unittest.SkipTest(f"clang cannot compile the OpenCL C++ shim ({CLANG}):\n{out}")
+
+    def test_device_and_threadgroup_entries_compile(self):
+        for kind in ("device", "tg"):
+            with self.subTest(kind=kind):
+                ok, out = coopmat_compiles(kind)
+                self.assertTrue(ok, f"{kind} tensors must compile under M2V_MPP_COOPMAT:\n{out}")
+
+    def test_mixed_and_generic_tensors_still_compile(self):
+        for kind in ("mixed", "generic"):
+            with self.subTest(kind=kind):
+                ok, out = coopmat_compiles(kind)
+                self.assertTrue(ok, f"{kind} tensors must compile under M2V_MPP_COOPMAT:\n{out}")
+
+
 if __name__ == "__main__":
     unittest.main()
