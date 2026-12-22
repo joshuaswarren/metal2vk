@@ -254,6 +254,22 @@ struct matmul2d {
               : 0;
       static constexpr int t_band_w = t_rpb ? m2v_n : m2v_n / (t_lanes / M2V_SUBGROUP);
       static constexpr int t_elems = m2v_m * m2v_n / t_lanes;
+      // m2v_loc's fixed fragment decode tiles exactly the domain the cooperative_tensor static_assert
+      // admits; any other M/N/lane count writes out of bounds or drops elements, so refuse it at
+      // compile time instead of corrupting device or threadgroup memory.
+      static_assert(t_lanes % M2V_SUBGROUP == 0,
+                    "matmul2d emulation needs a whole number of simdgroups");
+      static_assert(t_rpb == 0 || t_rpb == 16 || (t_rpb == 32 && t_lanes == M2V_SUBGROUP),
+                    "matmul2d tensor destination covers 16-row and 32-row tiles only");
+      static_assert((t_rpb == 16 || t_rpb == 32) ? (m2v_n % 16) == 0
+                                                : (m2v_m == 8 && m2v_n == t_lanes / 2) ||
+                                                      (m2v_m == 16 && (m2v_n % (t_lanes / 2)) == 0),
+                    "matmul2d tensor destination needs 16-column bands "
+                    "(8xN single-band tiles take N == lanes/2, 16xN take N % lanes/2 == 0)");
+      static_assert((m2v_m * m2v_n) % t_lanes == 0,
+                    "matmul2d tensor destination must divide evenly across lanes");
+      static_assert(!metal::is_same<typename SC::m2v_elem, uint4b_format>::value,
+                    "matmul2d tensor destination cannot store packed uint4b elements");
       const int lane =
           (int)get_sub_group_local_id() +
           ((t_lanes > M2V_SUBGROUP ? (int)get_sub_group_id() & (t_lanes / M2V_SUBGROUP - 1) : 0) << 5);
@@ -268,6 +284,7 @@ struct matmul2d {
       }
       return;
     }
+    if constexpr (detail::m2v_is_coop<SC>::value) {
     static_assert(SC::m2v_rows_per_band == 0 || SC::m2v_rows_per_band == 16 || (SC::m2v_rows_per_band == 32 && m2v_lanes == M2V_SUBGROUP),
                   "matmul2d emulation covers 16-row and 32-row tiles");
     static_assert(!detail::m2v_is_coop<SA>::value || m2v_sn == 1, "cooperative sources are single-simdgroup");
@@ -281,6 +298,7 @@ struct matmul2d {
         acc = ::fma(m2v_a(a, r, k), m2v_b(b, k, col), acc);
       }
       c[i] = (typename SC::m2v_elem)acc;
+    }
     }
   }
 
