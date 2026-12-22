@@ -51,6 +51,7 @@ ALREADY = {
             "no-unique-latch fallback keeps the last non-header block",
         "lib/FixupStructuredCFGPass.cpp": "metal2vk: the helpers below rewrite the CFG"},
     "apply-coopmat-f16.py": {PROD: "M2vGenerateMma m2v_mma_f16"},
+    "apply-coopmat-matmul2d.py": {PROD: "M2vGenerateMma m2v_matmul2d_f32"},
     "apply-coopmat-lowering.py": {
         PROD: "M2vGenerateMma case spv::OpTypeCooperativeMatrixKHR: MemoryModelVulkan M2vModuleUsesMma",
         "lib/Compiler.cpp": "__opencl_c_generic_address_space",
@@ -131,6 +132,34 @@ class ApplyScripts(unittest.TestCase):
         r = run(HERE / "apply-m2v-marker.py", root)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("anchor not found", r.stderr)
+
+    def test_matmul2d_applies_and_is_idempotent(self):
+        # every anchor the script needs, in the shape apply-coopmat-lowering.py leaves them
+        root = tree({PROD:
+                     "  SPIRVID M2vVar[4];\n"
+                     "SPIRVID SPIRVProducerPassImpl::M2vGenerateMma(CallInst *Call) {\n"
+                     "}\n"
+                     "    return M2vGenerateMma(Call);\n"
+                     "      M2vEmitCoopVars(F);\n"})
+        s = HERE / "apply-coopmat-matmul2d.py"
+        r = run(s, root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = (root / PROD).read_text()
+        self.assertIn("m2v_matmul2d_f32", out)
+        self.assertIn("OpCooperativeMatrixMulAddKHR", out)
+        self.assertIn("OpCooperativeMatrixLoadKHR", out)
+        self.assertIn("OpCooperativeMatrixStoreKHR", out)
+        self.assertIn("OpConstantNull", out)
+        self.assertIn("M2vGenerateMma", out)  # coopmat-lowering's code kept
+        r = run(s, root)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("already", r.stdout.lower())
+        self.assertEqual(out, (root / PROD).read_text())
+
+    def test_matmul2d_without_coopmat_lowering_fails_closed(self):
+        root = tree({PROD: "no coopmat code here\n"})
+        r = run(HERE / "apply-coopmat-matmul2d.py", root)
+        self.assertNotEqual(r.returncode, 0)
 
 
 if __name__ == "__main__":
