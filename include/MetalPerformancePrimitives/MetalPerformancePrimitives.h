@@ -238,7 +238,10 @@ struct matmul2d {
           detail::m2v_is_tg_ptr<decltype(a.m2v_p)>::value &&
           detail::m2v_is_tg_ptr<decltype(b.m2v_p)>::value &&
           detail::m2v_is_tg_ptr<decltype(c.m2v_p)>::value;
-      if constexpr (m2v_m == 16 && m2v_k == 16 && (m2v_n % 16) == 0 && m2v_n <= 32 &&
+      // The builtin lowers at subgroup scope: every simdgroup would run the same call against the
+      // same bands, so accumulate races on D. Multi-simdgroup scopes take the emulated path, which
+      // partitions the tile across all lanes.
+      if constexpr (m2v_m == 16 && m2v_k == 16 && (m2v_n % 16) == 0 && m2v_n <= 32 && m2v_sn == 1 &&
                     (m2v_all_dev || m2v_all_tg) &&
                     metal::is_same<typename SA::m2v_elem, float>::value &&
                     metal::is_same<typename SB::m2v_elem, float>::value &&

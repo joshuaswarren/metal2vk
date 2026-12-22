@@ -96,6 +96,35 @@ class Domain(unittest.TestCase):
 
 
 COOPMAT_FLAGS = FLAGS + ["-DM2V_MPP_COOPMAT"]
+IR_FLAGS = [f for f in COOPMAT_FLAGS if f != "-fsyntax-only"] + ["-emit-llvm", "-S"]
+
+IR_SRC = """#include "metal_stdlib"
+#include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"
+using namespace mpp::tensor_ops;
+kernel void k(device float* a, device float* b, device float* c) {{
+  dextents<int,2> ea({k}, {m}), eb({n}, {k}), ec({n}, {m}), st(1, 16);
+  tensor<device float, dextents<int,2>, tensor_inline> ta(a, ea, st), tb(b, eb, st);
+  tensor<device float, dextents<int,2>, tensor_inline> tc(c, ec, st);
+  constexpr auto d = matmul2d_descriptor({m}, {n}, {k}, false, false, false,
+                                       matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d, {scope}> op;
+  op.run(ta, tb, tc);
+}}
+"""
+
+
+def llvm_ir(m, n, k, scope):
+    """Compile one packed accumulate kernel under -DM2V_MPP_COOPMAT and return its LLVM IR."""
+    src = IR_SRC.format(m=m, n=n, k=k, scope=scope)
+    with tempfile.TemporaryDirectory() as td:
+        src_path = pathlib.Path(td) / "k.cl"
+        ll_path = pathlib.Path(td) / "k.ll"
+        src_path.write_text(src)
+        r = subprocess.run([CLANG, *IR_FLAGS, "-o", str(ll_path), str(src_path)],
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            raise AssertionError(f"clang failed:\n{r.stderr}{r.stdout}")
+        return ll_path.read_text()
 
 COOPMAT_SRC = """#include "metal_stdlib"
 #include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"
@@ -182,6 +211,31 @@ class CoopmatCompile(unittest.TestCase):
             with self.subTest(kind=kind):
                 ok, out = coopmat_compiles(kind)
                 self.assertTrue(ok, f"{kind} tensors must compile under M2V_MPP_COOPMAT:\n{out}")
+
+
+class CoopmatScope(unittest.TestCase):
+    """m2v_matmul2d_f32 lowers at subgroup scope: with execution_simdgroups<N> every
+    simdgroup would run the same call against the same destination bands and race on
+    accumulate. The fast path is single-simdgroup only; wider scopes take the emulated
+    per-lane path. Proved on the emitted IR: the builtin symbol must appear for one
+    simdgroup and be absent for two."""
+
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which(CLANG) is None and not os.path.exists(CLANG):
+            raise unittest.SkipTest("clang not installed (set CLANG)")
+        try:
+            llvm_ir(16, 16, 16, "execution_simdgroup")
+        except AssertionError as e:
+            raise unittest.SkipTest(f"clang cannot emit LLVM IR ({CLANG}):\n{e}")
+
+    def test_single_simdgroup_takes_coopmat_entry(self):
+        ir = llvm_ir(16, 32, 16, "execution_simdgroup")
+        self.assertIn("m2v_matmul2d_f32", ir)
+
+    def test_multi_simdgroup_takes_emulated_path(self):
+        ir = llvm_ir(16, 32, 16, "execution_simdgroups<2>")
+        self.assertNotIn("m2v_matmul2d_f32", ir)
 
 
 if __name__ == "__main__":
