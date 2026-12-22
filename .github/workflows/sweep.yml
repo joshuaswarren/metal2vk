@@ -33,6 +33,8 @@ jobs:
         run: python3 -m unittest discover -s sweep/tests -p test_coverage.py -v
       - name: clspv apply-script tests
         run: python3 -m unittest discover -s clspv-patches -p test_apply_scripts.py -v
+      - name: matmul2d cooperative-matrix lowering tests
+        run: python3 -m unittest discover -s tools/tests -p test_coopmat_matmul2d.py -v
       - name: Host tools CPU-only tests
         run: |
           python3 -m unittest discover -s host/tools -p test_corpus_metrics.py -v

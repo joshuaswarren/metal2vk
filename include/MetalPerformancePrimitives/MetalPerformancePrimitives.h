@@ -67,6 +67,18 @@ struct matmul2d_descriptor {
 // ---- tensor_inline: the storage tag every tensor use passes ----
 struct tensor_inline {};
 
+#ifdef M2V_MPP_COOPMAT
+// Lowered by the patched clspv (clspv-patches/apply-coopmat-matmul2d.py) to one 16x16x16 f32
+// OpCooperativeMatrixMulAddKHR (memory-backed OpCooperativeMatrixLoad/StoreKHR). flags must stay a
+// compile-time constant: bit0 = A column-major, bit1 = B column-major, bit2 = accumulate into D; the
+// layout operand has to be a constant instruction, a dynamic one fails spirv-val.
+extern "C" void m2v_matmul2d_f32(const device float* a, uint lda, const device float* b, uint ldb,
+                                 device float* d, uint ldd, uint flags) __attribute__((convergent));
+extern "C" void m2v_matmul2d_f32_tg(const threadgroup float* a, uint lda, const threadgroup float* b,
+                                    uint ldb, threadgroup float* d, uint ldd,
+                                    uint flags) __attribute__((convergent));
+#endif
+
 // ---- dextents<I, R>: rank-R extents, all dynamic, (width, height, ...) ----
 template <typename I, int R> struct dextents {
   I m2v_e[R];
@@ -144,6 +156,10 @@ template <typename S> struct m2v_is_coop {
   template <typename U> static metal::false_type test(long);
   static constexpr bool value = decltype(test<S>(0))::value;
 };
+template <typename P> struct m2v_is_device_ptr : metal::false_type {};
+template <typename T> struct m2v_is_device_ptr<device T*> : metal::true_type {};
+template <typename P> struct m2v_is_tg_ptr : metal::false_type {};
+template <typename T> struct m2v_is_tg_ptr<threadgroup T*> : metal::true_type {};
 }  // namespace detail
 
 template <typename T, int ROWS, int COLS, int LANES>
@@ -255,6 +271,87 @@ struct matmul2d {
   // D = op(A) * op(B) (+ D): every lane computes its own destination elements in fp32.
   template <typename SA, typename SB, typename SC>
   METAL_FUNC void run(const SA& a, const SB& b, SC& c) const {
+    if constexpr (!detail::m2v_is_coop<SC>::value) {
+      // device/threadgroup tensor destination. Element (r, col) of the MxN result sits at
+      // c.m2v_p[col * s0 + r * s1]; packed storage has s0 == 1.
+#ifdef M2V_MPP_COOPMAT
+      constexpr bool m2v_all_dev =
+          detail::m2v_is_device_ptr<decltype(a.m2v_p)>::value &&
+          detail::m2v_is_device_ptr<decltype(b.m2v_p)>::value &&
+          detail::m2v_is_device_ptr<decltype(c.m2v_p)>::value;
+      constexpr bool m2v_all_tg =
+          detail::m2v_is_tg_ptr<decltype(a.m2v_p)>::value &&
+          detail::m2v_is_tg_ptr<decltype(b.m2v_p)>::value &&
+          detail::m2v_is_tg_ptr<decltype(c.m2v_p)>::value;
+      // The builtin lowers at subgroup scope: every simdgroup would run the same call against the
+      // same bands, so accumulate races on D. Multi-simdgroup scopes take the emulated path, which
+      // partitions the tile across all lanes.
+      if constexpr (m2v_m == 16 && m2v_k == 16 && (m2v_n % 16) == 0 && m2v_n <= 32 && m2v_sn == 1 &&
+                    (m2v_all_dev || m2v_all_tg) &&
+                    metal::is_same<typename SA::m2v_elem, float>::value &&
+                    metal::is_same<typename SB::m2v_elem, float>::value &&
+                    metal::is_same<typename SC::m2v_elem, float>::value) {
+        // Cooperative-matrix lowering: the 16x16x16 f32 tile, one call per 16-wide N band. The transpose
+        // flags pick the load's RowMajor/ColumnMajor operand and are constexpr, so flags folds to a
+        // constant (the layout operand must be one). Packed storage only; any other stride runs the
+        // emulated path below rather than compute a silently wrong matrix. Device and threadgroup
+        // tensors take separate entry points: extern "C" cannot overload on address space.
+        const bool packed = a.m2v_s0 == 1 && b.m2v_s0 == 1 && c.m2v_s0 == 1;
+        if (packed) {
+          const uint flags = (m2v_ta ? 1u : 0u) | (m2v_tb ? 2u : 0u) | (m2v_acc ? 4u : 0u);
+          for (int nb = 0; nb < m2v_n / 16; nb++) {
+            const auto bp = b.m2v_p + (m2v_tb ? (long long)nb * 16 * b.m2v_s1 : (long long)nb * 16);
+            const auto dp = c.m2v_p + (long long)nb * 16;
+            if constexpr (m2v_all_tg)
+              m2v_matmul2d_f32_tg(a.m2v_p, (uint)a.m2v_s1, bp, (uint)b.m2v_s1, dp, (uint)c.m2v_s1,
+                                  flags);
+            else
+              m2v_matmul2d_f32(a.m2v_p, (uint)a.m2v_s1, bp, (uint)b.m2v_s1, dp, (uint)c.m2v_s1,
+                               flags);
+          }
+          return;
+        }
+      }
+#endif
+      // Emulated tensor destination: every lane writes the mpp fragment elements m2v_loc assigns it.
+      static constexpr int t_lanes = m2v_lanes;
+      static constexpr int t_rpb =
+          (m2v_m >= 16 * (t_lanes / M2V_SUBGROUP) && m2v_m % (t_lanes / M2V_SUBGROUP) == 0)
+              ? m2v_m / (t_lanes / M2V_SUBGROUP)
+              : 0;
+      static constexpr int t_band_w = t_rpb ? m2v_n : m2v_n / (t_lanes / M2V_SUBGROUP);
+      static constexpr int t_elems = m2v_m * m2v_n / t_lanes;
+      // m2v_loc's fixed fragment decode tiles exactly the domain the cooperative_tensor static_assert
+      // admits; any other M/N/lane count writes out of bounds or drops elements, so refuse it at
+      // compile time instead of corrupting device or threadgroup memory.
+      static_assert(t_lanes % M2V_SUBGROUP == 0,
+                    "matmul2d emulation needs a whole number of simdgroups");
+      static_assert(t_rpb == 0 || t_rpb == 16 || (t_rpb == 32 && t_lanes == M2V_SUBGROUP),
+                    "matmul2d tensor destination covers 16-row and 32-row tiles only");
+      static_assert((t_rpb == 16 || t_rpb == 32) ? (m2v_n % 16) == 0
+                                                : (m2v_m == 8 && m2v_n == t_lanes / 2) ||
+                                                      (m2v_m == 16 && (m2v_n % (t_lanes / 2)) == 0),
+                    "matmul2d tensor destination needs 16-column bands "
+                    "(8xN single-band tiles take N == lanes/2, 16xN take N % lanes/2 == 0)");
+      static_assert((m2v_m * m2v_n) % t_lanes == 0,
+                    "matmul2d tensor destination must divide evenly across lanes");
+      static_assert(!metal::is_same<typename SC::m2v_elem, uint4b_format>::value,
+                    "matmul2d tensor destination cannot store packed uint4b elements");
+      const int lane =
+          (int)get_sub_group_local_id() +
+          ((t_lanes > M2V_SUBGROUP ? (int)get_sub_group_id() & (t_lanes / M2V_SUBGROUP - 1) : 0) << 5);
+      for (int i = 0; i < t_elems; i++) {
+        int r, col;
+        detail::m2v_loc(i, lane, t_band_w, t_rpb, r, col);
+        float acc = m2v_acc ? (float)c.m2v_at(col, r) : 0.0f;
+        for (int k = 0; k < m2v_k; k++) {
+          acc = ::fma(m2v_a(a, r, k), m2v_b(b, k, col), acc);
+        }
+        c.m2v_p[col * c.m2v_s0 + r * c.m2v_s1] = (typename SC::m2v_elem)acc;
+      }
+      return;
+    }
+    if constexpr (detail::m2v_is_coop<SC>::value) {
     static_assert(SC::m2v_rows_per_band == 0 || SC::m2v_rows_per_band == 16 || (SC::m2v_rows_per_band == 32 && m2v_lanes == M2V_SUBGROUP),
                   "matmul2d emulation covers 16-row and 32-row tiles");
     static_assert(!detail::m2v_is_coop<SA>::value || m2v_sn == 1, "cooperative sources are single-simdgroup");
@@ -268,6 +365,7 @@ struct matmul2d {
         acc = ::fma(m2v_a(a, r, k), m2v_b(b, k, col), acc);
       }
       c[i] = (typename SC::m2v_elem)acc;
+    }
     }
   }
 

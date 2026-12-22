@@ -42,3 +42,22 @@ Same ticket on the other two chips (1024^3, 8x8x8 f16/f16/f32 against f32 inputs
 
 Half inputs are not faster on any of the three chips.
 
+
+## matmul2d (mpp::tensor_ops) lowering
+
+`include/MetalPerformancePrimitives/MetalPerformancePrimitives.h` gains a real lowering under
+`-DM2V_MPP_COOPMAT` (clspv-patches/apply-coopmat-matmul2d.py): `matmul2d::run` on device or threadgroup
+`tensors` calls `m2v_matmul2d_f32` / `m2v_matmul2d_f32_tg` (one `extern "C"` entry point per storage
+class — C linkage cannot overload on address space), lowered to
+`OpCooperativeMatrixLoad/MulAdd/StoreKHR` on the 16x16x16 f32 tile above. A 16x32x16 descriptor (the
+MLX/TensorFold packing) lowers as two 16-wide bands. The transpose flags select the
+RowMajor/ColumnMajor layout operand — a constant instruction, so the flags word must fold at compile
+time — strides pass through (dynamic ids validate). Accumulate mode loads C from the destination;
+multiply mode feeds OpConstantNull. Only packed storage (innermost extent stride 1) takes the builtin;
+other strides keep the per-lane fp32 emulation. A `matmul2d::run` destination tensor now writes through
+the mpp fragment layout, the same elements the cooperative-tensor path would scatter.
+
+tools/m2v_coopmat.py emits the same instruction pattern as a standalone module;
+tools/tests/test_coopmat_matmul2d.py runs spirv-val (vulkan1.3) and spirv-dis/spirv-as round-trips over
+the eight flag/shape combinations. spirv-val cleanness is compiler-side evidence; no device run is
+claimed for the lowered path.
