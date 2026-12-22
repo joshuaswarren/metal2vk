@@ -23,6 +23,11 @@ namespace metal {
 struct execution_simdgroup {};
 template <int N> struct execution_simdgroups {};
 
+// extents sentinel (metal_tensor): a dimension whose size is known only at run time.
+// cholesky_mpp passes int(dynamic_extent) as matmul2d K; that cast is -1, and the
+// descriptor packs it as the 12-bit all-ones K field rather than sign-extending.
+constexpr unsigned long dynamic_extent = ~0ul;
+
 }  // namespace metal
 
 namespace mpp {
@@ -45,8 +50,13 @@ struct matmul2d_descriptor {
   int m2v_m, m2v_n, m2v_k;
   bool m2v_ta, m2v_tb, m2v_relaxed;
   mode m2v_mode;
-  METAL_FUNC constexpr matmul2d_descriptor(int m, int n, int k, bool ta, bool tb, bool relaxed, mode md)
-      : m2v_m(m), m2v_n(n), m2v_k(k), m2v_ta(ta), m2v_tb(tb), m2v_relaxed(relaxed), m2v_mode(md) {}
+  // mode defaults to multiply: cholesky_mpp (and other callers) omit it.
+  // A negative K is int(dynamic_extent); pack it as the 12-bit sentinel so the
+  // conversion does not sign-extend over M/N. 0xFFF is not a real tile K.
+  METAL_FUNC constexpr matmul2d_descriptor(int m, int n, int k, bool ta, bool tb, bool relaxed,
+                                          mode md = mode::multiply)
+      : m2v_m(m), m2v_n(n), m2v_k(k < 0 ? 0xFFF : k), m2v_ta(ta), m2v_tb(tb), m2v_relaxed(relaxed),
+        m2v_mode(md) {}
   METAL_FUNC constexpr operator long long() const {
     return (long long)m2v_m | ((long long)m2v_n << 12) | ((long long)m2v_k << 24) | ((long long)m2v_ta << 36) |
            ((long long)m2v_tb << 37) | ((long long)m2v_relaxed << 38) |
@@ -167,6 +177,41 @@ struct cooperative_tensor {
     ids[1] = r;
     return ids;
   }
+
+  // Apple's cooperative_tensor::get_capacity is uint16_t. cholesky_mpp compares it with ushort.
+  METAL_FUNC ushort get_capacity() const { return (ushort)m2v_elems; }
+
+  // False for a lane slot whose (row, column) falls outside the tile. cholesky_mpp
+  // skips those when subtracting the panel product into the trailing triangle.
+  METAL_FUNC bool is_valid_element(int i) const {
+    if (i < 0 || i >= m2v_elems) return false;
+    int r, c;
+    detail::m2v_loc(i, m2v_lane(), m2v_band_w, m2v_rows_per_band, r, c);
+    return r >= 0 && c >= 0 && r < m2v_rows && c < m2v_cols;
+  }
+
+  // Cooperative load/store of a tensor view. cholesky_mpp loads the destination tile,
+  // updates valid elements, and stores it back. One argument: the tensor slice.
+  template <typename Src>
+  METAL_FUNC void load(const Src& src) {
+    const int lane = m2v_lane();
+    for (int i = 0; i < m2v_elems; i++) {
+      if (!is_valid_element(i)) continue;
+      int r, c;
+      detail::m2v_loc(i, lane, m2v_band_w, m2v_rows_per_band, r, c);
+      m2v_v[i] = (m2v_elem)src.m2v_at(c, r);
+    }
+  }
+  template <typename Dst>
+  METAL_FUNC void store(Dst dst) const {
+    const int lane = m2v_lane();
+    for (int i = 0; i < m2v_elems; i++) {
+      if (!is_valid_element(i)) continue;
+      int r, c;
+      detail::m2v_loc(i, lane, m2v_band_w, m2v_rows_per_band, r, c);
+      dst.m2v_p[c * dst.m2v_s0 + r * dst.m2v_s1] = (typename Dst::m2v_elem)m2v_v[i];
+    }
+  }
 };
 
 // ---- the matmul2d op ----
@@ -257,3 +302,12 @@ struct matmul2d {
 
 }  // namespace tensor_ops
 }  // namespace mpp
+
+// Apple declares these in metal (metal_tensor), not under mpp. cholesky_mpp finds them
+// through `using namespace metal`. The definitions stay in mpp::tensor_ops; these are
+// the same entities, so a file that also opens tensor_ops does not get an ambiguous lookup.
+namespace metal {
+using mpp::tensor_ops::tensor_inline;
+using mpp::tensor_ops::dextents;
+using mpp::tensor_ops::tensor;
+}
