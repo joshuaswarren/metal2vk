@@ -173,8 +173,9 @@ def main():
     # the retype also covers arg structs whose pointer members are all dead
     params = set()
     for i, line in enumerate(lines):
-        if line.startswith("define "):
-            params |= set(arg_names(SIG.match(line).group(2)))
+        sig = SIG.match(line)  # None for a lambda, whose name is quoted; only a kernel takes argument structs
+        if sig:
+            params |= set(arg_names(sig.group(2)))
     for line in lines:
         m = GEP_STRUCT.match(line)
         if m and m.group(5) in params:

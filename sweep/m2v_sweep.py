@@ -329,6 +329,31 @@ def identity_deduction(text):
     return IDENTITY_DEDUC.sub(r"thread \1* \2, const typename metal::no_deduce<\1>::type \3\4", text)
 
 
+WRAPPED_DEDUC = re.compile(r"(\bdevice \w+<(\w+)>\s*\*\s*\w+\s*,\s*)thread \2\s*\*")
+
+
+def wrapped_deduction(text):
+    """`device mlx_atomic<T>* object, thread T* expected` (MLX's atomic.h): the same conflict as in identity_deduction, but here the first
+    parameter gives the plain T, so the thread pointer is the one that must not take part."""
+    return WRAPPED_DEDUC.sub(r"\1thread typename metal::no_deduce<\2>::type*", text)
+
+
+VEC_PAREN_DECL = re.compile(r"(?m)^([ \t]*(?:const )?)((?:bool|u?char|u?short|u?int|u?long|half|bfloat|float)[234]) (\w+)(\((?:[^();]|\([^();]*\))*\));")
+# `a * b` could be either; it counts as a product unless `a` is a type OpenCL knows
+DECLARED_PARAMETER = re.compile(r"(?:const|thread|device|constant|threadgroup|(?:bool|u?char|u?short|u?int|u?long|half|bfloat|float)\d*)\b(?!\s*\().*|\w+(?:<[\w, ]+>)?\s+\w+.*")
+
+
+def vec_declarations(text):
+    """`short2 offset(a, b);` -> `short2 offset = short2(a, b);`. OpenCL's vectors have no constructor to call, so clang reads the list as
+    the initializer of one scalar. A function declaration (`float2 f(float x);`) stays."""
+    def rewrite(m):
+        args = re.split(r",(?![^()]*\))", m[4][1:-1])
+        if not m[4][1:-1].strip() or any(DECLARED_PARAMETER.fullmatch(a.strip()) for a in args):
+            return m[0]
+        return f"{m[1]}{m[2]} {m[3]} = {m[2]}{m[4]};"
+    return VEC_PAREN_DECL.sub(rewrite, text)
+
+
 PROGRAM_CONST_CLASS = re.compile(r"(?m)^constant constexpr ([A-Za-z_]\w*) ([A-Za-z_]\w*) = (\{.*?\});")
 BUILTIN_TYPES = {"char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "float", "half", "bfloat", "bool",
                  "size_t", "ptrdiff_t"}
@@ -852,6 +877,17 @@ def hoist_threadgroup(text, entry):
     return members, edits
 
 
+def local_constants_in(dims, before):
+    """Array dimensions with the names of `constexpr int n = ...;` locals declared in `before` replaced by their values: the hoisted
+    declaration stands above them (MLX's col_reduce_small sizes its threadgroup array this way)."""
+    consts = dict(re.findall(r"\bconstexpr (?:const )?(?:u?int|u?short|size_t|uint\d+_t|int\d+_t) (\w+) = ([^;{}]+);", before))
+    for _ in range(len(consts)):
+        dims, n = re.subn(r"(?<!\.)\b(%s)\b" % "|".join(map(re.escape, consts)), lambda m: f"({consts[m[1]]})", dims)
+        if not n:
+            break
+    return dims
+
+
 def hoist_threadgroups_inplace(body, taken):
     """Nested-scope threadgroup declarations in a generated kernel body -> declarations at the top of the kernel scope (OpenCL
     allows __local variables only in the outermost scope of a kernel; Metal allows them in any scope, one declaration being one
@@ -871,7 +907,7 @@ def hoist_threadgroups_inplace(body, taken):
                 k += 1
                 unm = f"{nm}__{k}"
             used.add(unm)
-            hoisted.append(f"threadgroup {ty} {unm}{dm};")
+            hoisted.append(f"threadgroup {ty} {unm}{local_constants_in(dm, blanked[:s])};")
             if unm != nm:
                 repl.append(f"auto& {nm} = {unm};")
         edits.append((s, e, " ".join(repl)))
@@ -1497,6 +1533,13 @@ def bool_constant_storage(ir):
     return re.sub(r"^(@\S+ = [^\n]*\bconstant )i1 (false|true)\b", lambda m: m[1] + ("i8 1" if m[2] == "true" else "i8 0"), ir, flags=re.M)
 
 
+def calls_itself(ir):
+    """Whether a function of the module calls itself, which SPIR-V does not allow (clspv crashes on it). MLX's LoopedElemToLoc::next ends in
+    such a call, and LLVM's tailcallelim makes that a loop."""
+    return any(re.search(r"\bcall [^\n]*" + re.escape(m[1]) + r"\(", m[2])
+               for m in re.finditer(r"(?ms)^define [^\n]*?(@(?:\"[^\"\n]+\"|[\w.$]+))\((.*?)^\}", ir))
+
+
 def missing_host_symbols(errs):
     """Identifiers the compiler reports as missing that the TensorFold host preambles provide -> group names to inject."""
     seen = set()
@@ -1593,9 +1636,10 @@ def process(job):
             break
         defs += [f"-D{n}={TF_DEFAULTS.get(n, 'bfloat' if undecl[n] == 'type' else MACRO_DEFAULT)}" for n in new]
         syms += add_syms
-    if row["spv"] == "FAIL" and "crash" in row["error"] and FE_OPT != ALT_FE_OPT:
-        # clspv died without a diagnostic on the typed-GEP route: retry the same entry through the fully inlining
-        # route, whose argument uses the descriptor pass can infer (uzu Gemm_v1). Whichever run gets further wins.
+    if re.search(r"crash|pointer-typed data|ConvertPtrToU", row["error"]) and row["val"] != "ok" and FE_OPT != ALT_FE_OPT:
+        # clspv died without a diagnostic on the typed-GEP route, or a pointer was still in private memory: retry the same entry
+        # through the fully inlining route, whose argument uses the descriptor pass can infer (uzu Gemm_v1). Whichever run gets
+        # further wins.
         alt, _, _, _ = process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dirs, use_spv, defs, syms, ALT_FE_OPT)
         rank = lambda r: (r["val"] == "ok", r["spv"] == "ok", r["ir"] == "ok")
         if rank(alt) > rank(row):
@@ -1711,9 +1755,10 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     pre += "".join(HOST_SYMBOL_TEXT[g] for g in syms)
     if mentions_mpp(src_path, include_dirs):
         pre += '#include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"\n'
-    cl.write_text(pre + VEC_ALIASES + class_conditional_operands(program_const_values(identity_deduction(vec_ctor_calls(
-        uzu_compat(builtin_collisions(function_constant_defaults(mlx_elementwise_spellings(float_literals(norm_decls(strip_annotate(src))))))))))) +
-        '\n#line 1 "m2v-wrapper"\n' + wsrc)
+    for rewrite in (strip_annotate, norm_decls, float_literals, mlx_elementwise_spellings, function_constant_defaults, builtin_collisions, uzu_compat,
+                    vec_declarations, vec_ctor_calls, wrapped_deduction, identity_deduction, program_const_values, class_conditional_operands):
+        src = rewrite(src)
+    cl.write_text(pre + VEC_ALIASES + src + '\n#line 1 "m2v-wrapper"\n' + wsrc)
     ll = d / "ll" / (tag + ".ll")
     ll.parent.mkdir(parents=True, exist_ok=True)
     cmd = [CLANG, "--target=" + ("spir64" if psb_case(tag) else "spir"), "-x", "cl", "-cl-std=clc++2021", "-Xclang", "-finclude-default-header",
@@ -1737,7 +1782,10 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     if "-O0" in (fe_opt if fe_opt is not None else FE_OPT):
         # clang marks every -O0 function noinline; drop that, then inline and SROA with LLVM's own passes
         ll.write_text(re.sub(r"\bnoinline\b", "", txt))
-        rc, out, _ = sh([OPT, "-passes=cgscc(inline),function(sroa,early-cse,simplifycfg)", "-inline-threshold=100000", "-S", str(ll), "-o", str(ll) + ".opt"])
+        passes = "cgscc(inline),function(sroa,early-cse,simplifycfg)"
+        if calls_itself(txt):
+            passes = "function(sroa,early-cse,simplifycfg,tailcallelim)," + passes  # the call is last only after the first three
+        rc, out, _ = sh([OPT, "-passes=" + passes, "-inline-threshold=100000", "-S", str(ll), "-o", str(ll) + ".opt"])
         if rc != 0 or not pathlib.Path(str(ll) + ".opt").exists():
             row["ir"] = "FAIL"
             row["error"] = ([x for x in out.splitlines() if x.strip() and "failed to create target machine" not in x] or [f"opt exit {rc}"])[0][:140]
