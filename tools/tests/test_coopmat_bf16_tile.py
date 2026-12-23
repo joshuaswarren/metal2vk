@@ -246,13 +246,16 @@ class EndToEnd(unittest.TestCase):
                 self.assertRegex(body, r"OpLoad %float %\S+ MakePointerVisible\|NonPrivatePointer %uint_3\n")
 
     def test_a_metal_4_guarded_kernel_compiles_through_the_cli(self):
-        env = dict(os.environ, M2V_DEFS="-D__METAL_VERSION__=400 -DM2V_MPP_COOPMAT", M2V_CACHE_DIR="")
+        env = dict(os.environ, M2V_DEFS="-D__METAL_VERSION__=400 -DM2V_MPP_COOPMAT")
         for var, name in (("CLANG", "clang"), ("OPT", "opt"), ("CLSPV", "clspv"), ("SPIRV_VAL", "spirv-val")):
             env[var] = harness.tool(var, name)
         with tempfile.TemporaryDirectory() as td:
-            src, out = pathlib.Path(td) / "guarded.metal", pathlib.Path(td) / "out"
+            # m2v-compile reads every file under the kernel's directory and its parent: keep both inside td, not /tmp itself
+            src, out = pathlib.Path(td) / "tree/kernels/guarded.metal", pathlib.Path(td) / "out"
+            src.parent.mkdir(parents=True)
             src.write_text(GUARDED)
-            r = subprocess.run([sys.executable, str(harness.ROOT / "tools/m2v-compile"), "--msl", str(src), "--out", str(out)],
+            r = subprocess.run([sys.executable, str(harness.ROOT / "tools/m2v-compile"), "--msl", str(src), "--out", str(out),
+                                "--cache", str(pathlib.Path(td) / "cache")],
                                env=env, capture_output=True, text=True, timeout=300, check=False)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             spv = next(out.rglob("*.spv"))
