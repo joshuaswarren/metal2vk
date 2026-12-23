@@ -52,6 +52,7 @@ ALREADY = {
         "lib/FixupStructuredCFGPass.cpp": "metal2vk: the helpers below rewrite the CFG"},
     "apply-coopmat-f16.py": {PROD: "M2vGenerateMma m2v_mma_f16"},
     "apply-coopmat-matmul2d.py": {PROD: "M2vGenerateMma m2v_matmul2d_f32"},
+    "apply-coopmat-epilogue.py": {PROD: "M2vGenerateMatmul2d M2vGenerateCm16"},
     "apply-coopmat-lowering.py": {
         PROD: "M2vGenerateMma case spv::OpTypeCooperativeMatrixKHR: MemoryModelVulkan M2vModuleUsesMma",
         "lib/Compiler.cpp": "__opencl_c_generic_address_space",
@@ -169,6 +170,20 @@ class ApplyScripts(unittest.TestCase):
         r = run(s, root)
         self.assertEqual(r.returncode, 0)
         self.assertIn("already", r.stdout.lower())
+        self.assertEqual(out, (root / PROD).read_text())
+
+    def test_epilogue_applies_after_matmul2d_and_is_idempotent(self):
+        root = tree(COOPMAT_TREE)
+        s = HERE / "apply-coopmat-epilogue.py"
+        self.assertNotEqual(run(s, root).returncode, 0)  # needs matmul2d first
+        self.assertEqual(run(HERE / "apply-coopmat-matmul2d.py", root).returncode, 0)
+        r = run(s, root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = (root / PROD).read_text()
+        for op in ("zero", "load", "mma", "bias", "length", "get", "set", "store"):
+            self.assertIn(f'Op == "{op}"', out)
+        self.assertIn("case spv::OpCooperativeMatrixLengthKHR:", out)
+        self.assertEqual(run(s, root).returncode, 0)
         self.assertEqual(out, (root / PROD).read_text())
 
     def test_every_script_is_in_the_ci_patch_list(self):
