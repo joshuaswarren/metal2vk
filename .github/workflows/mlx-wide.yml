@@ -1,0 +1,72 @@
+name: mlx-wide
+
+# Every entry of MLX's kernel library at MLX_SHA, in shards, for one commit. Runs only when a sweep/** branch is pushed.
+# clspv is capped at 60 s per stage, so an entry reported as a timeout is slow, not proven broken.
+on:
+  push:
+    branches: ['sweep/**']
+
+env:
+  MLX_SHA: 1f8e74e3f12f31365464a6867c6579f0e9b29d85
+  CLSPV_CACHE: |
+    clspv/build/bin/clspv
+    clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+    clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+
+jobs:
+  wide:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        tree: ['b6c1f6ecf49baa0fb01232c264bde3b209bc7e15']
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      CLANG: clang-23
+      OPT: opt-23
+      CLSPV: ${{ github.workspace }}/clspv/build/bin/clspv
+      SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+      SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+      M2V_DEFS: -DM2V_MLX_TREE
+      M2V_CLSPV_TIMEOUT: 60
+      M2V_CACHE_DIR: ${{ github.workspace }}/m2v-cache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.tree }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CLSPV_CACHE }}
+          key: clspv-${{ hashFiles('clspv-patches/**') }}-f2b01dd6
+          fail-on-cache-miss: true
+      - name: Toolchain
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm23.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-23 llvm-23 g++ python3 python3-numpy
+      - name: Kernel sources
+        run: git clone -q --filter=blob:none https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout -q "$MLX_SHA"
+      - name: Pick this shard's entries
+        run: |
+          python3 - <<'E'
+          import pathlib, sys
+          sys.path.insert(0, "sweep/mlx-core")
+          import mlx_core_run as r
+          w = pathlib.Path("shard-work"); w.mkdir()
+          rows = r.expand(pathlib.Path("mlx").resolve(), w)[0]
+          mine = rows[${{ matrix.shard }}::8]
+          pathlib.Path("shard.txt").write_text("".join(r.floor_key(x) + "\n" for x in mine))
+          print(len(rows), "entries,", len(mine), "in this shard")
+          E
+      - name: Compile
+        run: |
+          python3 sweep/mlx-core/mlx_core_run.py --mlx "$GITHUB_WORKSPACE/mlx" --work mlx-work --out mlx-out --jobs "$(nproc)" --floor shard.txt
+          cp mlx-out/ci.json "ci-${{ matrix.shard }}.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wide-${{ matrix.tree }}-${{ matrix.shard }}
+          path: ci-${{ matrix.shard }}.json
+          retention-days: 14
