@@ -69,6 +69,28 @@ host/         a host layer that gives Metal-style host code (buffers, queues, pi
 | `constant T&` | `__constant T&` |
 | `thread` | nothing (private by default) |
 
+#### A struct copied out of `constant` memory
+
+Metal copies a struct out of any address space. A kernel reads its arguments through `constant Args& args` and passes them to a helper that takes `Args` by value, or keeps one record of a table: `const Slot s = slots[i];` with `constant Slot* slots`.
+
+C++ for OpenCL has no such copy. The implicit copy constructor and the implicit assignment take a reference to private memory, and a reference to `__constant` memory does not convert to it. The struct cannot be given a constructor that does: with one it is no longer an aggregate, and `Slot s = {1, 2};` stops compiling.
+
+So the driver asks clang where the copies are. When a compile fails on one, it compiles again with `-fdiagnostics-print-source-range-info`, which prints the source range of each expression that could not be copied. `sweep/constant_copy.py` wraps each of them in the shim's `m2v_constant_value()`, which reads the object's bytes (`__builtin_bit_cast`), and the driver compiles the text again.
+
+| the kernel writes | the driver compiles |
+|---|---|
+| `helper(args, x)` | `helper(m2v_constant_value(args), x)` |
+| `const Slot s = slots[i];` | `const Slot s = m2v_constant_value(slots[i]);` |
+| `return slots[i];` | `return m2v_constant_value(slots[i]);` |
+| `s = slots[i];` | `s = m2v_constant_value(slots[i]);` |
+| `Slot s{slots[i]};` | `Slot s{m2v_constant_value(slots[i])};` |
+
+clang reports one failed copy per call, so a call with two such arguments takes two rounds; the driver stops after 8.
+
+The pass acts only on this diagnostic, and only where clang locates it in the kernel's own text. A lambda that captures such an object by copy is left as the error it is: the range clang gives is the capture, which is not an expression. If a round brings a new error to an expression it wrapped, the round is undone and the entry fails with the error it had. That is what happens to a struct with a copy constructor of its own, which `__builtin_bit_cast` refuses.
+
+`cases/constant_struct_copy.metal` has the copies, and `tools/tests/test_constant_struct_copy.py` checks it.
+
 ### simdgroup_matrix
 
 The type `simdgroup_matrix<T,8,8>` keeps Apple's per-lane fragment layout. It has two elements per lane. The row is `(lane>>4&1)*4 + (lane>>1&3)` and the first column is `(lane>>3&1)*4 + (lane&1)*2`. uzu reads and writes `thread_elements()` directly, so the layout has to match. The 8x8 `VK_KHR_cooperative_matrix` fragment of Honeykrisp has the same layout for the accumulator, A and B uses. The script `probes/layout-run.py` checks all 32 lanes. So `simdgroup_multiply_accumulate` lowers to one `OpCooperativeMatrixMulAddKHR` with no data movement beyond element access. Without cooperative matrix, define `M2V_NO_COOPMAT`. The shim then emulates the multiply with subgroup shuffles. On the 8x8 tile matmul that is 27x slower: 0.81 TFLOP/s with the cooperative matrix path, 0.03 TFLOP/s with shuffle emulation ([measurements.md](measurements.md)). The first README had stated about 30x a day before that table landed (2026-10-09, commit 1d71a7e).

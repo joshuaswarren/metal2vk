@@ -30,6 +30,10 @@ compiles the entries of b.metal from the text the host puts before it plus b.met
 naming the chain; the joined text is in OUTDIR/joined. A file that some host embeds from its first line is compiled alone, as before.
 --no-join compiles every file alone.
 
+Struct copies out of `constant` memory: Metal copies `constant Args& a` into a by-value parameter or a local; C++ for OpenCL has no copy
+constructor for that. When clang reports such a copy, the generated text is compiled again with the expression wrapped in the shim's
+m2v_constant_value() (constant_copy.py).
+
 Usage: m2v_sweep.py OUTDIR [--set uzu|tf|all] [--dir PATH]... [--jobs N] [--limit N] [--only SUBSTR] [--no-spv] [--no-join] [--tag NAME]
 env:   UZU_ROOT (uzu checkout), TF_ROOT (TensorFold checkout), CLANG (default clang-19), CLSPV (patched clspv; spv/val skipped if absent),
        OPT (the LLVM opt of CLANG's version), M2V_OPT (clang optimisation flags; default is the typed-GEP route of compile.sh),
@@ -56,6 +60,7 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))   # host_join and spv_coherent sit beside this file, whichever way this module was loaded
+import constant_copy
 import host_join
 import spv_coherent
 
@@ -1764,7 +1769,8 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     cmd = [CLANG, "--target=" + ("spir64" if psb_case(tag) else "spir"), "-x", "cl", "-cl-std=clc++2021", "-Xclang", "-finclude-default-header",
            "-cl-ext=-__opencl_c_generic_address_space", *(fe_opt if fe_opt is not None else FE_OPT), "-fno-strict-return", "-cl-kernel-arg-info", "-w", "-ferror-limit=100",
            *M2V_DEFS, *defs, f"-I{INC}", *[f"-I{x}" for x in include_dirs], "-S", "-emit-llvm", str(cl), "-o", str(ll)]
-    rc, out, _ = sh(cmd)
+    # a struct copied out of `constant` memory compiles once the copies clang reports are wrapped (sweep/constant_copy.py)
+    rc, out, _ = constant_copy.compile(cl, lambda flags: sh([*cmd, *flags])[:2])
     errs = [ln for ln in out.splitlines() if " error: " in ln or "fatal error" in ln]
     if rc != 0 or not ll.exists() or ll.stat().st_size == 0:
         row["parse"] = "FAIL"
