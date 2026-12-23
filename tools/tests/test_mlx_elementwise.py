@@ -116,9 +116,17 @@ def widen(bits):
 
 
 def narrow(x):
-    """float32 to the nearest bfloat, ties to even."""
-    u = np.ascontiguousarray(x, np.float32).view(np.uint32)
-    return np.where(np.isnan(x), 0x7FC0, (u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+    """float32 to the nearest bfloat, ties to even. By arithmetic in float64, not by the bit formula of the code under test: a
+    bfloat has 8 significant bits and float32's exponents, so its values near x are the multiples of 2^(e - 7), 2^e <= |x|."""
+    x = np.ascontiguousarray(x, np.float32)
+    fin = np.where(np.isfinite(x), x, 0).astype(np.float64)
+    step = np.ldexp(1.0, np.maximum(np.frexp(fin)[1] - 1, -126) - 7)
+    with np.errstate(over="ignore", invalid="ignore"):
+        near = np.copysign(np.rint(fin / step) * step, x).astype(np.float32)  # past the largest bfloat this is infinity
+    bits = np.where(np.isfinite(x), near, x).astype(np.float32).view(np.uint32)
+    if (bits[np.isfinite(x)] & 0xFFFF).any():
+        raise AssertionError("the reference is not a bfloat")
+    return np.where(np.isnan(x), 0x7FC0, bits >> 16).astype(np.uint16)
 
 
 def values(t, seed, n=6000):
@@ -224,6 +232,7 @@ class Rewrites(unittest.TestCase):
         # unnamed parameters bind nothing; without the guard `typename = void` would replace every `typename`
         self.assertEqual(bind("typename T, typename = void, bool = true", "half"), {"T": "half"})
         self.assertEqual(bind("typename T", "half"), {"T": "half"})
+        self.assertEqual(bind("typename T, typename = void, int N = 1", "half, void, 5"), {"T": "half", "N": "5"})
 
     def test_metal_spellings(self):
         f = m2v_sweep.mlx_elementwise_spellings

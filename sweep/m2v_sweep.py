@@ -572,10 +572,11 @@ def bind_targs(inner, targs):
     the parameters before it filled in: MLX instantiates `template <..., int N = 1, typename IdxT = int64_t>` kernels with
     three arguments. An unnamed parameter (`typename = void`) binds nothing."""
     args = split_top(targs)
-    vals = dict(zip(tparam_names(inner), args))
+    unnamed = BUILTIN_TYPES | {"typename", "class"}  # tparam_names has nothing better to call these
+    vals = {n: a for n, a in zip(tparam_names(inner), args) if n not in unnamed}
     for p in split_top(inner)[len(args):]:
         m = TPARAM_DEFAULT.match(p.strip())
-        if not m or m.group(2) in BUILTIN_TYPES:
+        if not m or m.group(2) in unnamed:
             continue
         value = subst(m.group(3).strip(), vals)
         is_type = re.search(r"\b(typename|class)$", m.group(1))
