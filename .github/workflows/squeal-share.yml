@@ -41,7 +41,7 @@ jobs:
       - name: install test deps into the project venv
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install -q pytest
+          .venv/bin/pip install -q pytest numpy
       - name: keep build dirs out of squeal's change list
         run: |
           { echo ".venv/"; echo "squeal-parts/"; echo "squeal-results-*.json.gz"; echo "squeal-run.json"; } >> .git/info/exclude
