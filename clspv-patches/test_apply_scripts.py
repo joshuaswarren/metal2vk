@@ -53,6 +53,7 @@ ALREADY = {
     "apply-coopmat-f16.py": {PROD: "M2vGenerateMma m2v_mma_f16"},
     "apply-coopmat-matmul2d.py": {PROD: "M2vGenerateMma m2v_matmul2d_f32"},
     "apply-coopmat-epilogue.py": {PROD: "M2vGenerateMatmul2d M2vGenerateCm16"},
+    "apply-coopmat-conv2d.py": {PROD: "m2v_matmul2d_f32 m2v_conv2d_f32"},
     "apply-coopmat-lowering.py": {
         PROD: "M2vGenerateMma case spv::OpTypeCooperativeMatrixKHR: MemoryModelVulkan M2vModuleUsesMma",
         "lib/Compiler.cpp": "__opencl_c_generic_address_space",
@@ -195,6 +196,30 @@ class ApplyScripts(unittest.TestCase):
     def test_matmul2d_without_coopmat_lowering_fails_closed(self):
         root = tree({PROD: "no coopmat code here\n"})
         r = run(HERE / "apply-coopmat-matmul2d.py", root)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_conv2d_applies_and_is_idempotent(self):
+        root = tree({PROD:
+                     "  bool M2vMm2dReady = false;\n"
+                     "m2v_matmul2d_f32\n"
+                     "SPIRVID SPIRVProducerPassImpl::M2vGenerateMatmul2d(CallInst *Call) {\n"
+                     "}\n"
+                     "    return M2vGenerateMatmul2d(Call);\n"
+                     "      M2vEmitMm2dCaps(F);\n"})
+        s = HERE / "apply-coopmat-conv2d.py"
+        r = run(s, root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = (root / PROD).read_text()
+        self.assertIn("m2v_conv2d_f32", out)
+        self.assertIn("M2vGenerateConv2d", out)
+        r = run(s, root)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("already", r.stdout.lower())
+        self.assertEqual(out, (root / PROD).read_text())
+
+    def test_conv2d_without_matmul2d_fails_closed(self):
+        root = tree({PROD: "no matmul2d code here\n"})
+        r = run(HERE / "apply-coopmat-conv2d.py", root)
         self.assertNotEqual(r.returncode, 0)
 
 

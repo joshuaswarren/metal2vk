@@ -95,3 +95,19 @@ TensorFold's Qwen4 `bf16_nax.metal` uses all three (bfloat operands), so as writ
 tools/tests/test_coopmat_epilogue.py validates every emitted combination, executes the modules in a small
 interpreter, runs both shim paths on the CPU against a reference, and compiles `cases/coopmat_epilogue.cl`
 through the patched clspv. No device run and no speed claim.
+
+## convolution2d (1x1) lowering
+
+`convolution2d` is the next Metal 4 NAX op after `matmul2d`. A 1x1, stride-1, dilation-1, groups-1
+f32 convolution is the same 16x16x16 tile: 16 spatial rows of Cin (NHWC, C innermost) times
+Cin x Cout weights (HWIO, H = W = 1) into 16 spatial rows of Cout. `tools/m2v_conv2d.py` emits that
+module. Cin and Cout of 32 are a K band and an N band: each extra 16 input channels is another
+`OpCooperativeMatrixMulAddKHR` into the running accumulator, and each extra 16 output channels is
+another store. Later K bands accumulate the previous band's result, so a multiply-mode descriptor
+does not reload D on the second K band.
+
+`SPV_KHR_cooperative_matrix` has no element insert, so a gathered im2col tile (Kh or Kw other than 1)
+is not this module. The shim keeps those descriptors on the scalar path, which itself only writes
+the 1x1 case. `clspv-patches/apply-coopmat-conv2d.py` lowers `m2v_conv2d_f32` to the same pattern;
+flags bit0 is the accumulate load, and the layout operand is the constant RowMajor. No device run
+is claimed.
