@@ -63,7 +63,8 @@ Class 1 construct table (entries whose sources reach each construct, over all 60
 | `get_destination_cooperative_tensor` + per-element `operator[]` | 77 | shim: implemented |
 | `execution_simdgroup` scope | 41 | shim: implemented |
 | `execution_simdgroups<2>` scope (column bands; 32-row tiles row-banded, incl. one 32-lane group covering a 32-row tile) | 36 | shim: implemented |
-| `get_multidimensional_index` (ids[0] = column, ids[1] = row) | 36 | shim: implemented |
+| `get_multidimensional_index` (ids[0] = column, ids[1] = row) | 36 | shim: implemented; tools/tests/test_multidimensional_index.py checks it against `run` on every tile shape |
+| `run` with an `int32_t` destination (`int8 x int8`, `uint8 x uint8`, `uint8 x uint4b`), exact 32-bit accumulate | not counted | shim: implemented; opt-in cooperative-matrix tiles, see [coopmat-shapes.md](coopmat-shapes.md) |
 | `get_left/right_input_cooperative_tensor`, the left one also initialized from another op's tensor | 16 | shim: implemented |
 | `metal::remove_addrspace_t` | 48 | metal_stdlib: implemented |
 | nax.h frag family + `mma_16x32` | 48 | closed on cov-vec: the deducible `vec<T, N>` alias lets every nax.h template (frag_get/frag_get_in/frag_put, `mma_16x32`) deduce its element type from the source, so the entries compile from their own nax.h; of the 47 entries the alias had blocked, 11 are valid, 34 continue on the spirv-val loop-structure class, and 2 carry named deeper errors (qmm6 preamble mma overload, uzu select); the injected qmm6 preamble stays only for the files that carry no nax.h (qmm6_nax_b) |
@@ -101,6 +102,10 @@ The aggregate-selection fixture produces valid but numerically wrong SPIR-V with
 ## Packed three-word storage
 
 `cases/packed_uint3_stride12.metal` compiles and validates with 12-byte size and 4-byte alignment. The included kernel reads two adjacent triples starting at byte offset 4 and writes six words plus size/alignment. An external hardware harness reported all eight uint32 outputs matching on Apple M1 / Honeykrisp Mesa 26.2.5 with validation enabled. That harness and its captures are retained outside this repository, so the hardware result is not reproducible from this repository alone; the included automated checks compile and inspect the kernel. The base shim rejects the missing type. Storage and indexing only; packed-vector arithmetic is outside this change. No full-corpus coverage count is claimed.
+
+## 1-bit Hadamard scan
+
+`cases/h1_scan.metal` is the shortlist stage of a two-stage output head: rows and queries are reduced to the signs of their Hadamard transforms, and a row's score is `dims - 2 * popcount(row ^ query)`. The kernel was written for this corpus from that description. It needed `metal::popcount`, which the shim lacked (only the unqualified name compiled). tools/tests/test_h1_scan.py runs it on the CPU against sign inner products from 32 to 2048 dimensions and a Hadamard shortlist, and compiles it through `tools/m2v-compile` to a `spirv-val` clean module. No device run is claimed.
 
 ## Scalar precise-rsqrt compatibility
 

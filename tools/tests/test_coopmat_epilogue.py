@@ -283,8 +283,8 @@ int main(int argc, char** argv) {
 """
 
 
-def build_shim(td, kernels, driver):
-    """Compile kernels (SHIM_HEAD + kernel source) with and without the cooperative-matrix path; {path: executable}."""
+def build_shim(td, kernels, driver, coopmat="-DM2V_MPP_COOPMAT"):
+    """Compile kernels (SHIM_HEAD + kernel source) with and without the coopmat define; {path: executable}."""
     clang, cxx = tool("CLANG", "clang"), tool("CXX", "c++")
     (td / "k.cl").write_text(SHIM_HEAD + kernels)
     (td / "driver.cpp").write_text(driver)
@@ -296,7 +296,7 @@ def build_shim(td, kernels, driver):
     if r.returncode and not os.environ.get("M2V_REQUIRE_E2E"):
         raise unittest.SkipTest(f"{clang} cannot parse the shim:\n{r.stderr[-1000:]}")
     built = {}
-    for path, defs in (("coopmat", ["-DM2V_MPP_COOPMAT"]), ("emulated", [])):
+    for path, defs in (("coopmat", [coopmat]), ("emulated", [])):
         obj, exe = td / f"{path}.o", td / path
         r = subprocess.run([clang, *flags, *defs, "-c", str(td / "k.cl"), "-o", str(obj)],
                            capture_output=True, text=True, timeout=300)
@@ -310,11 +310,11 @@ def build_shim(td, kernels, driver):
     return built
 
 
-def compile_case(td, case):
+def compile_case(td, case, defs="-DM2V_MPP_COOPMAT"):
     """clang -> patched clspv -> spirv-val on cases/<case>.cl with the cooperative-matrix path on; the disassembly."""
     clang, opt, clspv = tool("CLANG", "clang"), tool("OPT", "opt"), tool("CLSPV", "clspv")
     val, dis = tool("SPIRV_VAL", "spirv-val"), tool("SPIRV_DIS", "spirv-dis")
-    env = dict(os.environ, CLANG=clang, OPT=opt, CLSPV=clspv, M2V_DEFS="-DM2V_MPP_COOPMAT",
+    env = dict(os.environ, CLANG=clang, OPT=opt, CLSPV=clspv, M2V_DEFS=defs,
                UZU_ROOT=os.environ.get("UZU_ROOT", td),  # compile.sh insists on it; these cases do not use uzu
                PATH=os.pathsep.join([str(pathlib.Path(val).parent), os.environ["PATH"]]))
     log = subprocess.run(["bash", str(ROOT / "compile.sh"), td, case], env=env, capture_output=True, text=True, timeout=600)

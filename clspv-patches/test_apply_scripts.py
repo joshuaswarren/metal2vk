@@ -54,6 +54,7 @@ ALREADY = {
     "apply-coopmat-matmul2d.py": {PROD: "M2vGenerateMma m2v_matmul2d_f32"},
     "apply-coopmat-epilogue.py": {PROD: "M2vGenerateMatmul2d M2vGenerateCm16"},
     "apply-coopmat-bf16-tile.py": {PROD: "M2vGenerateCm16 M2vEmitCm16Bf16"},
+    "apply-coopmat-int8.py": {PROD: "M2vGenerateCm16 M2vGenerateCm16i"},
     "apply-coopmat-lowering.py": {
         PROD: "M2vGenerateMma case spv::OpTypeCooperativeMatrixKHR: MemoryModelVulkan M2vModuleUsesMma",
         "lib/Compiler.cpp": "__opencl_c_generic_address_space",
@@ -186,6 +187,24 @@ class ApplyScripts(unittest.TestCase):
         self.assertIn("case spv::OpCooperativeMatrixLengthKHR:", out)
         self.assertEqual(run(s, root).returncode, 0)
         self.assertEqual(out, (root / PROD).read_text())
+
+    def test_int8_applies_after_the_epilogue_and_is_idempotent(self):
+        root = tree(COOPMAT_TREE)
+        s = HERE / "apply-coopmat-int8.py"
+        self.assertEqual(run(HERE / "apply-coopmat-matmul2d.py", root).returncode, 0)
+        self.assertNotEqual(run(s, root).returncode, 0)  # needs the epilogue first
+        self.assertEqual(run(HERE / "apply-coopmat-epilogue.py", root).returncode, 0)
+        r = run(s, root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out, types = (root / PROD).read_text(), (root / "lib/Types.cpp").read_text()
+        for op in ("zero", "load", "store"):
+            self.assertIn(f'Op == "{op}"', out)
+        self.assertIn('if (Op == "mma_s8" || Op == "mma_u8")', out)
+        self.assertIn("CooperativeMatrixOperandsMatrixASignedComponentsKHRMask", out)
+        self.assertNotIn("SaturatingAccumulationKHRMask", out)
+        self.assertIn('starts_with("m2v_cm16i_mma") ? 8 : 32', types)
+        self.assertEqual(run(s, root).returncode, 0)
+        self.assertEqual((out, types), ((root / PROD).read_text(), (root / "lib/Types.cpp").read_text()))
 
     def test_every_script_is_in_the_ci_patch_list(self):
         # an unlisted script is never built: tools/apply-clspv-patches.sh reads the same line

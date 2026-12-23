@@ -3,6 +3,7 @@
 
     python3 tools/m2v_coopmat.py --out FILE.spv [--n 16|32] [--ta] [--tb] [--multiply]
                                  [--bias] [--activation relu|silu|sigmoid]
+    python3 tools/m2v_coopmat.py --out FILE.spv --int8 s8|u8 [--n 16|32] [--k 16..] [--ta] [--tb] [--multiply]
 
 The module is a GLCompute kernel (LocalSize 32, one simdgroup) computing D = A*B (+D) for a matmul2d
 descriptor through SPV_KHR_cooperative_matrix (Vulkan VK_KHR_cooperative_matrix), exactly the instruction
@@ -30,6 +31,10 @@ The layout operand must be a 32-bit integer constant (spirv-val rejects a dynami
 id. The memory model is Logical Vulkan with the VulkanMemoryModel capability, required once
 CooperativeMatrixKHR is declared. Scope is Subgroup: every lane of the 32-lane group must execute the op,
 matching the mpp::tensor_ops cooperative contract.
+
+--int8 is int8 x int8 or uint8 x uint8 into int32 (emit_int8), the pattern of the m2v_cm16i_* builtins
+(clspv-patches/apply-coopmat-int8.py). K may be any multiple of 16: the tile stays in one matrix across the K blocks. The
+integer types carry no sign, so OpCooperativeMatrixMulAddKHR names the signed operands.
 
 A, B and D are three storage buffers, row-major dense (A MxK, B KxN, D MxN); transpose flags select the
 ColumnMajor layout operand. The 16x16x16 f32 tile is the shape docs/coopmat-shapes.md lists for every
@@ -63,7 +68,10 @@ OpCooperativeMatrixStoreKHR = 4458
 OpCooperativeMatrixMulAddKHR = 4459
 OpCooperativeMatrixLengthKHR = 4460
 
-CAPABILITY = {"Shader": 1, "VulkanMemoryModel": 5345, "CooperativeMatrixKHR": 6022}
+CAPABILITY = {"Shader": 1, "VulkanMemoryModel": 5345, "CooperativeMatrixKHR": 6022, "Int8": 39,
+              "StorageBuffer8BitAccess": 4448}
+# Cooperative Matrix Operands of OpCooperativeMatrixMulAddKHR
+SIGNED_A, SIGNED_B, SIGNED_C, SIGNED_RESULT, SATURATING = 1, 2, 4, 8, 16
 SCOPE_SUBGROUP = 3
 ROW_MAJOR, COLUMN_MAJOR = 0, 1
 USE_A, USE_B, USE_C = 0, 1, 2
@@ -254,6 +262,91 @@ def emit(m=16, n=16, k=16, transpose_a=False, transpose_b=False, accumulate=True
     return struct.pack("<%dI" % (len(header) + len(words)), *header, *words)
 
 
+def emit_int8(n=16, k=16, signed=True, transpose_a=False, transpose_b=False, accumulate=True):
+    """A complete SPIR-V module as bytes: GLCompute D = A*B (+D), A 16xK and B KxN in 8-bit integers, D 16xN in int32.
+
+    signed is int8 x int8, otherwise uint8 x uint8: the two 8-bit pairs Metal's matmul2d takes. D is int32_t in both, so the
+    accumulator and the result are always signed operands. Nothing saturates: the sum wraps modulo 2^32.
+    """
+    if n not in (16, 32) or k <= 0 or k % 16:
+        raise ValueError("the m2v int8 lowering covers 16x16x16 tiles; N must be 16 or 32 and K a multiple of 16")
+    ids = iter(range(1, 1 << 20))
+
+    def nxt():
+        return next(ids)
+
+    void, fnty, u8, u32, main_fn, label = (nxt() for _ in range(6))
+    va, vb, vd = nxt(), nxt(), nxt()
+    decorations, types, consts, known = [], [], [], {}
+
+    def const(value):
+        if value not in known:
+            known[value] = nxt()
+            consts.extend(inst(OpConstant, u32, known[value], value))
+        return known[value]
+
+    pointer = {}
+    for scalar, size in ((u8, 1), (u32, 4)):
+        arr, buf, pbuf, pointer[scalar] = (nxt() for _ in range(4))
+        decorations += inst(OpDecorate, arr, 6, size)          # ArrayStride
+        decorations += inst(OpDecorate, buf, 2)                # Block
+        decorations += inst(OpMemberDecorate, buf, 0, 35, 0)   # Offset 0
+        types += inst(OpTypeRuntimeArray, arr, scalar)
+        types += inst(OpTypeStruct, buf, arr)
+        types += inst(OpTypePointer, pbuf, 12, buf)            # StorageBuffer
+        types += inst(OpTypePointer, pointer[scalar], 12, scalar)
+        for v in ((va, vb) if scalar == u8 else (vd,)):
+            types += inst(OpVariable, pbuf, v, 12)
+    for i, v in enumerate((va, vb, vd)):
+        decorations += inst(OpDecorate, v, 34, 0)              # DescriptorSet 0
+        decorations += inst(OpDecorate, v, 33, i)              # Binding i
+    cm = [nxt() for _ in range(3)]
+    for use, scalar in ((USE_A, u8), (USE_B, u8), (USE_C, u32)):
+        shape = [const(x) for x in (SCOPE_SUBGROUP, 16, 16, use)]
+        consts += inst(OpTypeCooperativeMatrixKHR, cm[use], scalar, *shape)
+    null = nxt()
+    consts += inst(OpConstantNull, cm[USE_C], null)
+
+    body = []
+
+    def load(use, var, at, column_major, stride):
+        scalar = u32 if use == USE_C else u8
+        ptr, r = nxt(), nxt()
+        body.extend(inst(OpAccessChain, pointer[scalar], ptr, var, const(0), const(at)))
+        body.extend(inst(OpCooperativeMatrixLoadKHR, cm[use], r, ptr,
+                         const(COLUMN_MAJOR if column_major else ROW_MAJOR), const(stride)))
+        return r
+
+    operands = SIGNED_C | SIGNED_RESULT | (SIGNED_A | SIGNED_B if signed else 0)
+    for col in range(0, n, 16):
+        acc = load(USE_C, vd, col, False, n) if accumulate else null
+        for i in range(0, k, 16):
+            a = load(USE_A, va, i * 16 if transpose_a else i, transpose_a, 16 if transpose_a else k)
+            b = load(USE_B, vb, col * k + i if transpose_b else i * n + col, transpose_b, k if transpose_b else n)
+            r = nxt()
+            body += inst(OpCooperativeMatrixMulAddKHR, cm[USE_C], r, a, b, acc, operands)
+            acc = r
+        ptr = nxt()
+        body += inst(OpAccessChain, pointer[u32], ptr, vd, const(0), const(col))
+        body += inst(OpCooperativeMatrixStoreKHR, ptr, acc, const(ROW_MAJOR), const(n))
+
+    words = []
+    for cap in ("Shader", "Int8", "StorageBuffer8BitAccess", "CooperativeMatrixKHR", "VulkanMemoryModel"):
+        words += inst(OpCapability, CAPABILITY[cap])
+    words += inst(OpExtension, *enc_str("SPV_KHR_cooperative_matrix"))
+    words += inst(OpMemoryModel, 0, 3)  # Logical, Vulkan
+    words += inst(OpEntryPoint, 5, main_fn, *enc_str("main"), va, vb, vd)
+    words += inst(OpExecutionMode, main_fn, 17, 32, 1, 1)  # LocalSize
+    words += decorations
+    words += inst(OpTypeVoid, void) + inst(OpTypeFunction, fnty, void)
+    words += inst(OpTypeInt, u8, 8, 0) + inst(OpTypeInt, u32, 32, 0)
+    words += types + consts
+    words += inst(OpFunction, void, main_fn, 0, fnty) + inst(OpLabel, label) + body
+    words += [1 << 16 | OpReturn, 1 << 16 | OpFunctionEnd]
+    header = [0x07230203, 0x00010600, 0, next(ids), 0]
+    return struct.pack("<%dI" % (len(header) + len(words)), *header, *words)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True)
@@ -263,9 +356,19 @@ def main():
     ap.add_argument("--multiply", action="store_true", help="D = A*B (no accumulate load)")
     ap.add_argument("--bias", action="store_true", help="add a fourth buffer of N values, one per column")
     ap.add_argument("--activation", choices=ACTIVATIONS, help="apply this to every element before the store")
+    ap.add_argument("--int8", choices=("s8", "u8"), help="8-bit A and B, both signed or both unsigned, into int32")
+    ap.add_argument("--k", type=int, default=16, help="with --int8: the inner dimension, a multiple of 16")
     a = ap.parse_args()
-    blob = emit(n=a.n, transpose_a=a.ta, transpose_b=a.tb, accumulate=not a.multiply, bias=a.bias,
-                activation=a.activation)
+    if a.int8:
+        if a.bias or a.activation:
+            ap.error("--int8 has no epilogue")
+        blob = emit_int8(n=a.n, k=a.k, signed=a.int8 == "s8", transpose_a=a.ta, transpose_b=a.tb,
+                         accumulate=not a.multiply)
+    elif a.k != 16:
+        ap.error("--k needs --int8")
+    else:
+        blob = emit(n=a.n, transpose_a=a.ta, transpose_b=a.tb, accumulate=not a.multiply, bias=a.bias,
+                    activation=a.activation)
     with open(a.out, "wb") as f:
         f.write(blob)
     print(a.out, len(blob), "bytes")

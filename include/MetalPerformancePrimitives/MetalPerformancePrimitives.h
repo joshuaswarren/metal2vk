@@ -15,6 +15,10 @@
 // exactly); cooperative-tensor sources are read with subgroup shuffles, so they are supported at
 // execution_simdgroup scope only and with 16 rows (all uses). The relaxed-precision flag is
 // accepted: the emulation always accumulates in fp32.
+//
+// An int32 destination accumulates in 32-bit integers instead, modulo 2^32: fp32 is exact only up to 2^24.
+// As in MPPTensorOpsMatMul2d.h the sources are then both signed or both unsigned: int8 x int8, uint8 x uint8
+// or uint8 x uint4b. Every other integer combination is a compile error here, as it is in Metal.
 #include "metal_stdlib"
 
 namespace metal {
@@ -108,6 +112,26 @@ extern "C" void m2v_cm16_store(device float* p, uint stride) __attribute__((conv
 extern "C" void m2v_cm16_store_tg(threadgroup float* p, uint stride) __attribute__((convergent));
 #endif
 
+#ifdef M2V_MPP_COOPMAT_I8
+// 8-bit tiles (clspv-patches/apply-coopmat-int8.py): one 16x16 i32 accumulator tile, fed by 16x16x16 multiplies of two
+// signed (_s8) or two unsigned (_u8) operands. The signedness is in the name because SPIR-V puts it on the multiply, not
+// on the matrix type. flags of mma: bit0/bit1 = A/B column-major, constant. A switch of its own: a device that has the f32
+// tile need not have this one (docs/coopmat-shapes.md lists no 8-bit shape on any chip measured so far).
+extern "C" void m2v_cm16i_zero() __attribute__((convergent));
+extern "C" void m2v_cm16i_load(const device int* p, uint stride) __attribute__((convergent));
+extern "C" void m2v_cm16i_load_tg(const threadgroup int* p, uint stride) __attribute__((convergent));
+extern "C" void m2v_cm16i_mma_s8(const device char* a, uint lda, const device char* b, uint ldb,
+                                 uint flags) __attribute__((convergent));
+extern "C" void m2v_cm16i_mma_s8_tg(const threadgroup char* a, uint lda, const threadgroup char* b, uint ldb,
+                                    uint flags) __attribute__((convergent));
+extern "C" void m2v_cm16i_mma_u8(const device uchar* a, uint lda, const device uchar* b, uint ldb,
+                                 uint flags) __attribute__((convergent));
+extern "C" void m2v_cm16i_mma_u8_tg(const threadgroup uchar* a, uint lda, const threadgroup uchar* b, uint ldb,
+                                    uint flags) __attribute__((convergent));
+extern "C" void m2v_cm16i_store(device int* p, uint stride) __attribute__((convergent));
+extern "C" void m2v_cm16i_store_tg(threadgroup int* p, uint stride) __attribute__((convergent));
+#endif
+
 // ---- epilogues for matmul2d::m2v_run_epilogue (a metal2vk extension, not an Apple API) ----
 // An activation is any functor float -> float that does not depend on the element's position.
 // silu and sigmoid use the exp(-|x|) form of the Qwen4 and Llama kernels, which does not overflow.
@@ -183,12 +207,12 @@ struct tensor {
     return r;
   }
 
-  METAL_FUNC float m2v_at(long long x, long long y) const {
+  template <typename N = float> METAL_FUNC N m2v_at(long long x, long long y) const {
     if constexpr (m2v_q4) {
       const long long e = x * m2v_s0 + y * m2v_s1;
-      return (float)(((unsigned char*)m2v_p)[e >> 1] >> ((e & 1) * 4));
+      return (N)((((unsigned char*)m2v_p)[e >> 1] >> ((e & 1) * 4)) & 0xF);
     } else {
-      return (float)m2v_p[x * m2v_s0 + y * m2v_s1];
+      return (N)m2v_p[x * m2v_s0 + y * m2v_s1];
     }
   }
 };
@@ -241,6 +265,26 @@ METAL_FUNC void m2v_mma(const device bfloat* a, uint la, const device bfloat* b,
 }
 METAL_FUNC void m2v_mma(const threadgroup bfloat* a, uint la, const threadgroup bfloat* b, uint lb, uint flags) {
   m2v_cm16_mma_bf16_tg((const threadgroup ushort*)a, la, (const threadgroup ushort*)b, lb, flags);
+}
+#endif
+// integer matmul2d sources: 1 = signed, 2 = unsigned, 0 = not an integer source. 4-bit elements are right operands only.
+template <typename T> struct m2v_int_src { static constexpr int v = 0; static constexpr bool left = false; };
+template <> struct m2v_int_src<char> { static constexpr int v = 1; static constexpr bool left = true; };
+template <> struct m2v_int_src<signed char> { static constexpr int v = 1; static constexpr bool left = true; };
+template <> struct m2v_int_src<unsigned char> { static constexpr int v = 2; static constexpr bool left = true; };
+template <> struct m2v_int_src<uint4b_format> { static constexpr int v = 2; static constexpr bool left = false; };
+#ifdef M2V_MPP_COOPMAT_I8
+template <uint FLAGS> METAL_FUNC void m2v_mma_i8(const device char* a, uint la, const device char* b, uint lb) {
+  m2v_cm16i_mma_s8(a, la, b, lb, FLAGS);
+}
+template <uint FLAGS> METAL_FUNC void m2v_mma_i8(const threadgroup char* a, uint la, const threadgroup char* b, uint lb) {
+  m2v_cm16i_mma_s8_tg(a, la, b, lb, FLAGS);
+}
+template <uint FLAGS> METAL_FUNC void m2v_mma_i8(const device uchar* a, uint la, const device uchar* b, uint lb) {
+  m2v_cm16i_mma_u8(a, la, b, lb, FLAGS);
+}
+template <uint FLAGS> METAL_FUNC void m2v_mma_i8(const threadgroup uchar* a, uint la, const threadgroup uchar* b, uint lb) {
+  m2v_cm16i_mma_u8_tg(a, la, b, lb, FLAGS);
 }
 #endif
 }  // namespace detail
@@ -351,13 +395,26 @@ struct matmul2d {
     return {};
   }
 
-  // D = op(A) * op(B) (+ D): every lane computes its own destination elements in fp32.
+  // D = op(A) * op(B) (+ D): every lane computes its own destination elements, in fp32 or, for an int32 destination,
+  // in 32-bit integers.
   template <typename SA, typename SB, typename SC>
   METAL_FUNC void run(const SA& a, const SB& b, SC& c) const {
+    typedef detail::m2v_int_src<typename SA::m2v_elem> m2v_ia;
+    typedef detail::m2v_int_src<typename SB::m2v_elem> m2v_ib;
+    static_assert(!__is_integral(typename SC::m2v_elem) || metal::is_same<typename SC::m2v_elem, int>::value,
+                  "matmul2d integer destinations are int32_t only");
+    static_assert(!metal::is_same<typename SC::m2v_elem, int>::value || (m2v_ia::left && m2v_ia::v == m2v_ib::v),
+                  "matmul2d to int32_t takes int8_t x int8_t, uint8_t x uint8_t or uint8_t x uint4b_format");
+#ifdef M2V_MPP_COOPMAT_I8
+    if constexpr (metal::is_same<typename SC::m2v_elem, int>::value) {
+      if (m2v_int_tiles(a, b, c)) return;
+    }
+#endif
     if constexpr (!detail::m2v_is_coop<SC>::value) {
       // device/threadgroup tensor destination. Element (r, col) of the MxN result sits at
       // c.m2v_p[col * s0 + r * s1]; packed storage has s0 == 1.
 #ifdef M2V_MPP_COOPMAT
+      if constexpr (!detail::m2v_is_coop<SA>::value && !detail::m2v_is_coop<SB>::value) {  // those have no pointer
       constexpr bool m2v_all_dev =
           detail::m2v_is_device_ptr<decltype(a.m2v_p)>::value &&
           detail::m2v_is_device_ptr<decltype(b.m2v_p)>::value &&
@@ -395,6 +452,7 @@ struct matmul2d {
           return;
         }
       }
+      }
 #endif
       m2v_emulate(a, b, c, m2v_epilogue::no_bias{}, m2v_epilogue::identity{});
       return;
@@ -416,11 +474,15 @@ struct matmul2d {
     for (int i = 0; i < SC::m2v_elems; i++) {
       int r, col;
       detail::m2v_loc(i, lane, SC::m2v_band_w, SC::m2v_rows_per_band, r, col);
-      float acc = m2v_acc ? (float)c[i] : 0.0f;
-      for (int k = 0; k < kn; k++) {
-        acc = ::fma(m2v_a(a, r, k), m2v_b(b, k, col), acc);
+      if constexpr (metal::is_same<typename SC::m2v_elem, int>::value) {
+        c[i] = m2v_int_sum(a, b, r, col, m2v_acc ? c[i] : 0);
+      } else {
+        float acc = m2v_acc ? (float)c[i] : 0.0f;
+        for (int k = 0; k < kn; k++) {
+          acc = ::fma(m2v_a(a, r, k), m2v_b(b, k, col), acc);
+        }
+        c[i] = (typename SC::m2v_elem)acc;
       }
-      c[i] = (typename SC::m2v_elem)acc;
     }
     }
   }
@@ -434,6 +496,7 @@ struct matmul2d {
   METAL_FUNC void m2v_run_epilogue(const SA& a, const SB& b, SC& c, BIAS bias, POST post) const {
     static_assert(!detail::m2v_is_coop<SA>::value && !detail::m2v_is_coop<SB>::value && !detail::m2v_is_coop<SC>::value,
                   "m2v_run_epilogue takes tensor operands and a tensor destination");
+    static_assert(!__is_integral(typename SC::m2v_elem), "m2v_run_epilogue computes in fp32: the destination must be floating point");
 #ifdef M2V_MPP_COOPMAT
     constexpr bool has_bias = !metal::is_same<BIAS, m2v_epilogue::no_bias>::value;
     constexpr bool all_dev = detail::m2v_is_device_ptr<decltype(a.m2v_p)>::value &&
@@ -577,6 +640,71 @@ struct matmul2d {
   }
 #endif
 
+  // One element of an int32 product. Unsigned arithmetic because signed overflow is undefined; the bits are the same, and
+  // they are what a cooperative matrix without SaturatingAccumulation keeps.
+  template <typename SA, typename SB>
+  METAL_FUNC int m2v_int_sum(const SA& a, const SB& b, int r, int col, int start) const {
+    const int kn = m2v_klen(a, b);
+    uint acc = (uint)start;
+    for (int k = 0; k < kn; k++) acc += (uint)(m2v_a<int>(a, r, k) * m2v_b<int>(b, k, col));
+    return (int)acc;
+  }
+#ifdef M2V_MPP_COOPMAT_I8
+  // The int8 cooperative-matrix path: true when it computed D. It takes 8-bit tensors, all device or all threadgroup, with
+  // innermost stride 1 and M, N and K in multiples of 16; each tile stays in one matrix from the first multiply to the store.
+  template <typename SA, typename SB, typename SC>
+  METAL_FUNC bool m2v_int_tiles(const SA& a, const SB& b, SC& c) const {
+    typedef typename SA::m2v_elem ea;
+    if constexpr (detail::m2v_is_coop<SA>::value || detail::m2v_is_coop<SB>::value || detail::m2v_is_coop<SC>::value) {
+      return false;
+    } else {
+      constexpr bool all_dev = detail::m2v_is_device_ptr<decltype(a.m2v_p)>::value &&
+                               detail::m2v_is_device_ptr<decltype(b.m2v_p)>::value &&
+                               detail::m2v_is_device_ptr<decltype(c.m2v_p)>::value;
+      constexpr bool all_tg = detail::m2v_is_tg_ptr<decltype(a.m2v_p)>::value &&
+                              detail::m2v_is_tg_ptr<decltype(b.m2v_p)>::value &&
+                              detail::m2v_is_tg_ptr<decltype(c.m2v_p)>::value;
+      constexpr bool bytes = metal::is_same<ea, typename SB::m2v_elem>::value &&
+                             (metal::is_same<ea, char>::value || metal::is_same<ea, uchar>::value);
+      // whole tiles per simdgroup, split as in m2v_run_epilogue
+      constexpr bool by_rows = m2v_m % (16 * m2v_sn) == 0;
+      constexpr bool by_cols = !by_rows && m2v_n % (16 * m2v_sn) == 0;
+      if constexpr (m2v_m % 16 == 0 && m2v_n % 16 == 0 && m2v_k % 16 == 0 && (by_rows || by_cols) && (all_dev || all_tg) &&
+                    bytes && (m2v_sn & (m2v_sn - 1)) == 0) {
+        if (a.m2v_s0 != 1 || b.m2v_s0 != 1 || c.m2v_s0 != 1) return false;
+        constexpr uint flags = (m2v_ta ? 1u : 0u) | (m2v_tb ? 2u : 0u);
+        constexpr int rows = by_rows ? m2v_m / m2v_sn : m2v_m;
+        constexpr int cols = by_rows ? m2v_n : m2v_n / m2v_sn;
+        const int sg = m2v_sn > 1 ? (int)get_sub_group_id() & (m2v_sn - 1) : 0;
+        const int r0 = by_rows ? sg * rows : 0;
+        const int c0 = by_rows ? 0 : sg * cols;
+        for (int r = r0; r < r0 + rows; r += 16) {
+          for (int n = c0; n < c0 + cols; n += 16) {
+            const auto d = c.m2v_p + (r * c.m2v_s1 + n);
+            if constexpr (!m2v_acc)
+              m2v_cm16i_zero();
+            else if constexpr (all_tg)
+              m2v_cm16i_load_tg(d, (uint)c.m2v_s1);
+            else
+              m2v_cm16i_load(d, (uint)c.m2v_s1);
+            for (int k = 0; k < m2v_k; k += 16) {
+              const auto pa = a.m2v_p + (m2v_ta ? k * a.m2v_s1 + r : r * a.m2v_s1 + k);
+              const auto pb = b.m2v_p + (m2v_tb ? n * b.m2v_s1 + k : k * b.m2v_s1 + n);
+              detail::m2v_mma_i8<flags>(pa, (uint)a.m2v_s1, pb, (uint)b.m2v_s1);
+            }
+            if constexpr (all_tg)
+              m2v_cm16i_store_tg(d, (uint)c.m2v_s1);
+            else
+              m2v_cm16i_store(d, (uint)c.m2v_s1);
+          }
+        }
+        return true;
+      } else {
+        return false;
+      }
+    }
+  }
+#endif
   // Tensor destination, emulated: every lane computes and writes the mpp fragment elements m2v_loc assigns it.
   template <typename SA, typename SB, typename SC, typename BIAS, typename POST>
   METAL_FUNC void m2v_emulate(const SA& a, const SB& b, SC& c, BIAS bias, POST post) const {
@@ -613,38 +741,43 @@ struct matmul2d {
       for (int i = 0; i < t_elems; i++) {
         int r, col;
         detail::m2v_loc(i, lane, t_band_w, t_rpb, r, col);
-        float acc = m2v_acc ? (float)c.m2v_at(col, r) : 0.0f;
-        for (int k = 0; k < kn; k++) {
-          acc = ::fma(m2v_a(a, r, k), m2v_b(b, k, col), acc);
+        if constexpr (metal::is_same<typename SC::m2v_elem, int>::value) {
+          const auto d = c.m2v_p + (col * c.m2v_s0 + r * c.m2v_s1);
+          *d = m2v_int_sum(a, b, r, col, m2v_acc ? *d : 0);
+        } else {
+          float acc = m2v_acc ? (float)c.m2v_at(col, r) : 0.0f;
+          for (int k = 0; k < kn; k++) {
+            acc = ::fma(m2v_a(a, r, k), m2v_b(b, k, col), acc);
+          }
+          if constexpr (!metal::is_same<BIAS, m2v_epilogue::no_bias>::value) acc += (float)bias[col];
+          c.m2v_p[col * c.m2v_s0 + r * c.m2v_s1] = (typename SC::m2v_elem)post(acc);
         }
-        if constexpr (!metal::is_same<BIAS, m2v_epilogue::no_bias>::value) acc += (float)bias[col];
-        c.m2v_p[col * c.m2v_s0 + r * c.m2v_s1] = (typename SC::m2v_elem)post(acc);
       }
   }
   // source reads: (r, k) from the left operand, (k, c) from the right one; tensor views read
   // memory (the transpose flags pick the stored orientation), cooperative tensors read the
   // owning lane's element through a subgroup shuffle
-  template <typename S>
-  METAL_FUNC float m2v_a(const S& a, int r, int k) const {
+  template <typename N = float, typename S>
+  METAL_FUNC N m2v_a(const S& a, int r, int k) const {
     if constexpr (detail::m2v_is_coop<S>::value) {
       static_assert(S::m2v_rows == 16, "cooperative left source needs 16 rows");
       const int ar = m2v_ta ? k : r, ac = m2v_ta ? r : k;
       int i, l;
       l = detail::m2v_owner(ar, ac, S::m2v_band_w, i);
-      return sub_group_shuffle((float)a.m2v_v[i], (uint)l);
+      return sub_group_shuffle((N)a.m2v_v[i], (uint)l);
     } else {
-      return a.m2v_at(m2v_ta ? r : k, m2v_ta ? k : r);
+      return a.template m2v_at<N>(m2v_ta ? r : k, m2v_ta ? k : r);
     }
   }
-  template <typename S>
-  METAL_FUNC float m2v_b(const S& b, int k, int c) const {
+  template <typename N = float, typename S>
+  METAL_FUNC N m2v_b(const S& b, int k, int c) const {
     if constexpr (detail::m2v_is_coop<S>::value) {
       const int br = m2v_tb ? c : k, bc = m2v_tb ? k : c;
       int i, l;
       l = detail::m2v_owner(br, bc, S::m2v_band_w, i);
-      return sub_group_shuffle((float)b.m2v_v[i], (uint)l);
+      return sub_group_shuffle((N)b.m2v_v[i], (uint)l);
     } else {
-      return b.m2v_at(m2v_tb ? k : c, m2v_tb ? c : k);
+      return b.template m2v_at<N>(m2v_tb ? k : c, m2v_tb ? c : k);
     }
   }
 };

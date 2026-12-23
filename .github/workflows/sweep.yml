@@ -46,6 +46,11 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_coopmat_bf16_tile.py -v
       - name: convolution2d cooperative-matrix lowering tests
         run: python3 -m unittest discover -s tools/tests -p test_coopmat_conv2d.py -v
+      - name: int8 matmul2d, cooperative-tensor index and h1_scan tests (the shim layers skip without a capable clang)
+        run: |
+          python3 -m unittest discover -s tools/tests -p test_coopmat_int8.py -v
+          python3 -m unittest discover -s tools/tests -p test_multidimensional_index.py -v
+          python3 -m unittest discover -s tools/tests -p test_h1_scan.py -v
       - name: Host tools CPU-only tests
         run: |
           python3 -m unittest discover -s host/tools -p test_corpus_metrics.py -v
@@ -79,8 +84,8 @@ jobs:
           cd clspv
           git checkout -q "$CLSPV_SHA"
           python3 utils/fetch_sources.py --shallow
-          # order matters: the f16 and matmul2d scripts need the lowering, the epilogue needs matmul2d; list a new patch here
-          for p in apply-coopmat-lowering.py apply-coopmat-f16.py apply-coopmat-matmul2d.py apply-coopmat-epilogue.py apply-coopmat-bf16-tile.py apply-m2v-marker.py apply-spec-constants.py apply-undef-pointer-type.py apply-simplify-ptr-bitcast-converge.py apply-untyped-gep-predicate.py apply-untyped-capability-gate.py apply-implicit-casts-converge.py apply-implicit-casts-hash-break.py apply-simplify-iteration-hash-break.py apply-simplify-no-exit.py apply-continue-latch.py apply-producer-private-ptr-access-chain.py apply-implicit-casts-lossless-merge.py apply-isolate-continue-exits.py apply-spb-converge.py apply-structured-merge-continue.py apply-bool-vector-bitcast.py apply-ptr-convert-route.py apply-pointer-type-fatal.py apply-producer-ptr-select.py; do python3 "$GITHUB_WORKSPACE/clspv-patches/$p" .; done
+          # order matters: the f16 and matmul2d scripts need the lowering, the epilogue needs matmul2d, bf16-tile and int8 need the epilogue; list a new patch here
+          for p in apply-coopmat-lowering.py apply-coopmat-f16.py apply-coopmat-matmul2d.py apply-coopmat-epilogue.py apply-coopmat-bf16-tile.py apply-coopmat-int8.py apply-m2v-marker.py apply-spec-constants.py apply-undef-pointer-type.py apply-simplify-ptr-bitcast-converge.py apply-untyped-gep-predicate.py apply-untyped-capability-gate.py apply-implicit-casts-converge.py apply-implicit-casts-hash-break.py apply-simplify-iteration-hash-break.py apply-simplify-no-exit.py apply-continue-latch.py apply-producer-private-ptr-access-chain.py apply-implicit-casts-lossless-merge.py apply-isolate-continue-exits.py apply-spb-converge.py apply-structured-merge-continue.py apply-bool-vector-bitcast.py apply-ptr-convert-route.py apply-pointer-type-fatal.py apply-producer-ptr-select.py; do python3 "$GITHUB_WORKSPACE/clspv-patches/$p" .; done
           cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCLSPV_BUILD_TESTS=OFF -B build
           ninja -C build clspv spirv-val spirv-dis
 
@@ -119,7 +124,7 @@ jobs:
             spirv-val --target-env vulkan1.3 "out/$c.spv" || { echo "::error::$c: spirv-val failed"; fail=1; }
           done
           exit $fail
-      - name: Compile the matmul2d and convolution2d cooperative-matrix paths
+      - name: Compile the matmul2d and convolution2d cooperative-matrix paths and h1_scan
         env:
           M2V_REQUIRE_E2E: 1  # a missing tool fails here instead of skipping
           SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
@@ -128,6 +133,9 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_coopmat_epilogue.py -v
           python3 -m unittest discover -s tools/tests -p test_coopmat_bf16_tile.py -v
           python3 -m unittest discover -s tools/tests -p test_coopmat_conv2d.py -v
+          python3 -m unittest discover -s tools/tests -p test_coopmat_int8.py -v
+          python3 -m unittest discover -s tools/tests -p test_multidimensional_index.py -v
+          python3 -m unittest discover -s tools/tests -p test_h1_scan.py -v
 
   sweep:
     needs: clspv
