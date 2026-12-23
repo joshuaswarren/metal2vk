@@ -294,16 +294,17 @@ METAL_FUNC bool isnan(bfloat x) { return ::isnan((float)x); }
 METAL_FUNC bool isinf(bfloat x) { return ::isinf((float)x); }
 // Metal's math on bfloat returns bfloat. Compute in float and narrow round-to-nearest-even; the OpenCL
 // builtins under the templates above have no bfloat overload, so ::N(bfloat) is ambiguous.
-// An MLX-tree TU (sweep/mlx-core, -DM2V_MLX_TREE) gets concrete bfloat16_t definitions of every one of
-// these from the real bf16_math.h, where bfloat16_t is this same bfloat — defining them here too is a
-// redefinition, not an overload. M2V_MLX_TREE opts the corpus out, as it does for mlx_prelude.h.
+// Apple's library has none of these overloads, so kernels define their own in namespace metal (MLX's custom
+// kernels do). They are templates here, with a parameter nobody passes, because a plain function would make
+// that a redefinition; against a template the kernel's own plain function is a better match and wins.
+// An MLX-tree TU (sweep/mlx-core, -DM2V_MLX_TREE) brings all of them in its bf16_math.h and opts out.
 #ifndef M2V_MLX_TREE
-#define M2V_MATH1_BF(N) METAL_FUNC bfloat N(bfloat x) { return (bfloat)::N((float)x); }
+#define M2V_MATH1_BF(N) template <int = 0> METAL_FUNC bfloat N(bfloat x) { return (bfloat)::N((float)x); }
 M2V_MATH1_BF(exp) M2V_MATH1_BF(exp2) M2V_MATH1_BF(log) M2V_MATH1_BF(log2) M2V_MATH1_BF(sqrt) M2V_MATH1_BF(rsqrt)
 M2V_MATH1_BF(tanh) M2V_MATH1_BF(sin) M2V_MATH1_BF(cos) M2V_MATH1_BF(floor) M2V_MATH1_BF(ceil) M2V_MATH1_BF(round)
 M2V_MATH1_BF(trunc) M2V_MATH1_BF(fabs)
 #undef M2V_MATH1_BF
-METAL_FUNC bfloat pow(bfloat x, bfloat y) { return (bfloat)::pow((float)x, (float)y); }
+template <int = 0> METAL_FUNC bfloat pow(bfloat x, bfloat y) { return (bfloat)::pow((float)x, (float)y); }
 #endif
 
 namespace fast {
