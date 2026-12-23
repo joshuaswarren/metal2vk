@@ -1,0 +1,29 @@
+name: clspv-bin
+
+# Uploads the cached patched clspv, for debugging on another machine. Runs only when a sweep/** branch is pushed.
+on:
+  push:
+    branches: ['sweep/**']
+
+jobs:
+  bin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            clspv/build/bin/clspv
+            clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+            clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+          key: clspv-${{ hashFiles('clspv-patches/**') }}-f2b01dd6
+          fail-on-cache-miss: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clspv-bin
+          path: |
+            clspv/build/bin/clspv
+            clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+            clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+          retention-days: 1
