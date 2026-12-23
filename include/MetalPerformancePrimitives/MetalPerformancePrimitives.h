@@ -147,11 +147,14 @@ struct tensor {
   static constexpr bool m2v_q4 = metal::is_same<m2v_elem, uint4b_format>::value;
   T* m2v_p;
   long long m2v_s0, m2v_s1;
+  long long m2v_n0;  // extent[0]: the length of a row, which a padded view's stride[1] is not
 
   METAL_FUNC tensor() = default;
-  template <typename P> METAL_FUNC tensor(P p, Ex ex) : m2v_p((T*)p), m2v_s0(1), m2v_s1((long long)ex[0]) {}
+  template <typename P>
+  METAL_FUNC tensor(P p, Ex ex) : m2v_p((T*)p), m2v_s0(1), m2v_s1((long long)ex[0]), m2v_n0((long long)ex[0]) {}
   template <typename P, typename S>
-  METAL_FUNC tensor(P p, Ex ex, S st) : m2v_p((T*)p), m2v_s0((long long)st[0]), m2v_s1((long long)st[1]) {}
+  METAL_FUNC tensor(P p, Ex ex, S st)
+      : m2v_p((T*)p), m2v_s0((long long)st[0]), m2v_s1((long long)st[1]), m2v_n0((long long)ex[0]) {}
 
   METAL_FUNC tensor slice(long long ox, long long oy) const {
     tensor r;
@@ -163,6 +166,7 @@ struct tensor {
     }
     r.m2v_s0 = m2v_s0;
     r.m2v_s1 = m2v_s1;
+    r.m2v_n0 = m2v_n0 - ox;
     return r;
   }
 
@@ -538,7 +542,8 @@ struct matmul2d {
 // cooperative-matrix path can load without a gather, calls m2v_conv2d_f32. Kh or Kw other than 1
 // stays on the scalar loop: SPV_KHR_cooperative_matrix has no element insert, so an im2col gather
 // cannot be built into a cooperative matrix. The tensors are the GEMM views: activation is
-// spatial x Cin, weights are (Kh*Kw*Cin) x Cout, destination is spatial x Cout, innermost stride 1.
+// spatial x Cin, weights are (Kh*Kw*Cin) x Cout, destination is spatial x Cout. run() covers 16 spatial
+// rows. Cin and Cout are the row lengths (extent[0]) of the activation and the destination.
 struct convolution2d_descriptor {
   enum class mode { multiply = 0, multiply_accumulate = 1 };
   enum class activation_layout { nhwc };
@@ -563,6 +568,8 @@ struct convolution2d {
     const int kh = m2v_desc.m2v_kh, kw = m2v_desc.m2v_kw;
     const bool contract = kh == 1 && kw == 1 && m2v_desc.m2v_sy == 1 && m2v_desc.m2v_sx == 1 &&
                           m2v_desc.m2v_dy == 1 && m2v_desc.m2v_dx == 1 && m2v_desc.m2v_groups == 1;
+    const bool acc = m2v_desc.m2v_mode == convolution2d_descriptor::mode::multiply_accumulate;
+    const int cin = (int)act.m2v_n0, cout = (int)dst.m2v_n0;
 #ifdef M2V_MPP_COOPMAT
     constexpr bool all_dev = detail::m2v_is_device_ptr<decltype(act.m2v_p)>::value &&
                              detail::m2v_is_device_ptr<decltype(w.m2v_p)>::value &&
@@ -576,21 +583,23 @@ struct convolution2d {
       // The builtin is one 16-wide K band by one 16-wide N band. The shim walks both. Packed
       // innermost stride only; any other stride takes the scalar loop below.
       const bool packed = act.m2v_s0 == 1 && w.m2v_s0 == 1 && dst.m2v_s0 == 1;
-      const int cin = (int)w.m2v_s1; // 1x1 HWIO: the weight row stride is Cout, the row count is Cin
-      const int cout = (int)dst.m2v_s1;
       if (contract && packed && (cin == 16 || cin == 32) && (cout == 16 || cout == 32) &&
           m2v_scope_lanes<SCOPE>::n == 1) {
-        const uint base = m2v_desc.m2v_mode == convolution2d_descriptor::mode::multiply_accumulate ? 1u : 0u;
         for (int kb = 0; kb < cin / 16; kb++) {
-          const uint flags = base | (kb ? 1u : 0u); // later K bands accumulate the previous band
           const auto ap = act.m2v_p + (long long)kb * 16;
           for (int nb = 0; nb < cout / 16; nb++) {
             const auto wp = w.m2v_p + (long long)kb * 16 * w.m2v_s1 + (long long)nb * 16;
             const auto dp = dst.m2v_p + (long long)nb * 16;
-            if constexpr (all_tg)
-              m2v_conv2d_f32_tg(ap, (uint)act.m2v_s1, wp, (uint)w.m2v_s1, dp, (uint)dst.m2v_s1, flags);
-            else
-              m2v_conv2d_f32(ap, (uint)act.m2v_s1, wp, (uint)w.m2v_s1, dp, (uint)dst.m2v_s1, flags);
+            // Later K bands accumulate the previous band. flags must be a constant for clspv, and neither the
+            // mode nor kb has to be one here: branch on them rather than compute flags.
+            const uint la = (uint)act.m2v_s1, lw = (uint)w.m2v_s1, ld = (uint)dst.m2v_s1;
+            if constexpr (all_tg) {
+              if (acc || kb) m2v_conv2d_f32_tg(ap, la, wp, lw, dp, ld, 1u);
+              else m2v_conv2d_f32_tg(ap, la, wp, lw, dp, ld, 0u);
+            } else {
+              if (acc || kb) m2v_conv2d_f32(ap, la, wp, lw, dp, ld, 1u);
+              else m2v_conv2d_f32(ap, la, wp, lw, dp, ld, 0u);
+            }
           }
         }
         return;
@@ -601,15 +610,14 @@ struct convolution2d {
     // sizes are not this path (no im2col gather). A non-1x1 descriptor does not write.
     if (!contract) return;
     const int rows = 16; // the cooperative tile the lowering and the scalar path both cover
-    const int cols = 16;
-    const int lane = (int)get_sub_group_local_id();
-    const int lanes = M2V_SUBGROUP;
-    const bool acc = m2v_desc.m2v_mode == convolution2d_descriptor::mode::multiply_accumulate;
-    for (int i = lane; i < rows * cols; i += lanes) {
-      const int r = i / cols, c = i % cols;
+    // every lane of every simdgroup in the scope has its own outputs, so an accumulate adds once
+    const int lanes = m2v_scope_lanes<SCOPE>::v;
+    const int lane = (int)get_sub_group_local_id() +
+                     M2V_SUBGROUP * ((int)get_sub_group_id() % m2v_scope_lanes<SCOPE>::n);
+    for (int i = lane; i < rows * cout; i += lanes) {
+      const int r = i / cout, c = i % cout;
       float sum = acc ? (float)dst.m2v_at(c, r) : 0.0f;
-      const int cin = (int)w.m2v_s1;
-      for (int k = 0; k < cin && k < 32; k++) sum = ::fma(act.m2v_at(k, r), w.m2v_at(c, k), sum);
+      for (int k = 0; k < cin; k++) sum = ::fma(act.m2v_at(k, r), w.m2v_at(c, k), sum);
       dst.m2v_p[c * dst.m2v_s0 + r * dst.m2v_s1] = (typename Dst::m2v_elem)sum;
     }
   }

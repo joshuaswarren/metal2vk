@@ -15,7 +15,7 @@ import sys
 root = pathlib.Path(sys.argv[1])
 prod = root / "lib/SPIRVProducerPass.cpp"
 s = prod.read_text()
-assert "m2v_matmul2d_f32" in s, "run apply-coopmat-matmul2d.py first"
+assert "M2vFloatPtr" in s, "run apply-coopmat-matmul2d.py first"
 if "m2v_conv2d_f32" in s:
     print("conv2d already patched")
     sys.exit(0)
@@ -80,23 +80,26 @@ SPIRVID SPIRVProducerPassImpl::M2vGenerateConv2d(CallInst *Call) {
   }
   const uint64_t fl = FC->getZExtValue();
   SPIRVID lay = getSPIRVInt32Constant(0);
+  SPIRVID pa = M2vFloatPtr(Call->getArgOperand(0));
+  SPIRVID pw = M2vFloatPtr(Call->getArgOperand(2));
+  SPIRVID pd = M2vFloatPtr(Call->getArgOperand(4));
   SPIRVOperandVec LA;
-  LA << M2vMm2dCm[0] << Call->getArgOperand(0) << lay << Call->getArgOperand(1);
+  LA << M2vMm2dCm[0] << pa << lay << Call->getArgOperand(1);
   SPIRVID ma = addSPIRVInst(spv::OpCooperativeMatrixLoadKHR, LA);
   SPIRVOperandVec LB;
-  LB << M2vMm2dCm[1] << Call->getArgOperand(2) << lay << Call->getArgOperand(3);
+  LB << M2vMm2dCm[1] << pw << lay << Call->getArgOperand(3);
   SPIRVID mb = addSPIRVInst(spv::OpCooperativeMatrixLoadKHR, LB);
   SPIRVID c = M2vMm2dNull;
   if (fl & 1) {
     SPIRVOperandVec LC;
-    LC << M2vMm2dCm[2] << Call->getArgOperand(4) << lay << Call->getArgOperand(5);
+    LC << M2vMm2dCm[2] << pd << lay << Call->getArgOperand(5);
     c = addSPIRVInst(spv::OpCooperativeMatrixLoadKHR, LC);
   }
   SPIRVOperandVec MA;
   MA << M2vMm2dCm[2] << ma << mb << c;
   SPIRVID r = addSPIRVInst(spv::OpCooperativeMatrixMulAddKHR, MA);
   SPIRVOperandVec ST;
-  ST << Call->getArgOperand(4) << r << lay << Call->getArgOperand(5);
+  ST << pd << r << lay << Call->getArgOperand(5);
   addSPIRVInst(spv::OpCooperativeMatrixStoreKHR, ST);
   return SPIRVID();
 }

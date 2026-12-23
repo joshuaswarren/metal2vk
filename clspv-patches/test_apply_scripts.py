@@ -53,7 +53,7 @@ ALREADY = {
     "apply-coopmat-f16.py": {PROD: "M2vGenerateMma m2v_mma_f16"},
     "apply-coopmat-matmul2d.py": {PROD: "M2vGenerateMma m2v_matmul2d_f32"},
     "apply-coopmat-epilogue.py": {PROD: "M2vGenerateMatmul2d M2vGenerateCm16"},
-    "apply-coopmat-conv2d.py": {PROD: "m2v_matmul2d_f32 m2v_conv2d_f32"},
+    "apply-coopmat-conv2d.py": {PROD: "M2vFloatPtr m2v_conv2d_f32"},
     "apply-coopmat-lowering.py": {
         PROD: "M2vGenerateMma case spv::OpTypeCooperativeMatrixKHR: MemoryModelVulkan M2vModuleUsesMma",
         "lib/Compiler.cpp": "__opencl_c_generic_address_space",
@@ -199,13 +199,10 @@ class ApplyScripts(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
 
     def test_conv2d_applies_and_is_idempotent(self):
-        root = tree({PROD:
-                     "  bool M2vMm2dReady = false;\n"
-                     "m2v_matmul2d_f32\n"
-                     "SPIRVID SPIRVProducerPassImpl::M2vGenerateMatmul2d(CallInst *Call) {\n"
-                     "}\n"
-                     "    return M2vGenerateMatmul2d(Call);\n"
-                     "      M2vEmitMm2dCaps(F);\n"})
+        # on what the CI order leaves behind: matmul2d, then the epilogue
+        root = tree(COOPMAT_TREE)
+        for before in ("apply-coopmat-matmul2d.py", "apply-coopmat-epilogue.py"):
+            self.assertEqual(run(HERE / before, root).returncode, 0)
         s = HERE / "apply-coopmat-conv2d.py"
         r = run(s, root)
         self.assertEqual(r.returncode, 0, r.stderr)
