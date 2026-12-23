@@ -53,6 +53,7 @@ ALREADY = {
     "apply-coopmat-f16.py": {PROD: "M2vGenerateMma m2v_mma_f16"},
     "apply-coopmat-matmul2d.py": {PROD: "M2vGenerateMma m2v_matmul2d_f32"},
     "apply-coopmat-epilogue.py": {PROD: "M2vGenerateMatmul2d M2vGenerateCm16"},
+    "apply-coopmat-bf16-tile.py": {PROD: "M2vGenerateCm16 M2vEmitCm16Bf16"},
     "apply-coopmat-lowering.py": {
         PROD: "M2vGenerateMma case spv::OpTypeCooperativeMatrixKHR: MemoryModelVulkan M2vModuleUsesMma",
         "lib/Compiler.cpp": "__opencl_c_generic_address_space",
