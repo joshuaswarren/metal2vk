@@ -88,8 +88,9 @@ template <typename I, int R> struct dextents {
 };
 
 // ---- tensor<T, dextents<I, R>, Tag>: a strided view over device/threadgroup memory.
-// element (x, y) sits at element offset x * stride[0] + y * stride[1], default strides
-// {extent[0], 1}; uint4b_format packs two elements per byte. ----
+// element (x, y) sits at element offset x * stride[0] + y * stride[1]. Default strides are packed,
+// {1, extent[0]}: x is the contiguous axis, as in Apple's array<int, 2>{1, ld} example (MPP guide 1.2);
+// uint4b_format packs two elements per byte. ----
 template <typename T, typename Ex, typename Tag>
 struct tensor {
   using m2v_elem = metal::remove_addrspace_t<T>;
@@ -98,7 +99,7 @@ struct tensor {
   long long m2v_s0, m2v_s1;
 
   METAL_FUNC tensor() = default;
-  template <typename P> METAL_FUNC tensor(P p, Ex ex) : m2v_p((T*)p), m2v_s0((long long)ex[0]), m2v_s1(1) {}
+  template <typename P> METAL_FUNC tensor(P p, Ex ex) : m2v_p((T*)p), m2v_s0(1), m2v_s1((long long)ex[0]) {}
   template <typename P, typename S>
   METAL_FUNC tensor(P p, Ex ex, S st) : m2v_p((T*)p), m2v_s0((long long)st[0]), m2v_s1((long long)st[1]) {}
 
