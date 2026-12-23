@@ -125,6 +125,33 @@ class Shim(unittest.TestCase):
         self.assertEqual(got, want)
         self.assertEqual(set(want), {0, 3, 12, 15, 48, 51, 60, 63})
 
+    def syntax(self, text):
+        """Exit status and errors of clang on a kernel source."""
+        cl = pathlib.Path(self.dir.name) / "probe.cl"
+        cl.write_text("#include <metal_stdlib>\nusing namespace metal;\n" + text)
+        r = subprocess.run([self.clang, *HOST_FLAGS, "-fsyntax-only", str(cl)], capture_output=True, text=True, timeout=300, check=False)
+        return r.returncode, [ln for ln in r.stderr.splitlines() if " error: " in ln]
+
+    def test_the_shim_takes_a_float_a_half_or_a_bfloat_and_nothing_else(self):
+        # a vector has no single sign and an integer no sign bit to read: neither converts into one of the three
+        for call, error in (("metal::signbit(float4(1.0f))", "no matching function for call to 'signbit'"),
+                            ("metal::signbit(1)", "call to 'signbit' is ambiguous"),
+                            ("metal::signbit(1.0)", "call to 'signbit' is ambiguous"),
+                            ("signbit(1)", "call to 'signbit' is ambiguous")):
+            with self.subTest(call):
+                rc, errors = self.syntax(f"kernel void k(device uint* out) {{ out[0] = {call} ? 1u : 0u; }}\n")
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(error, errors[0])
+
+    def test_a_kernel_with_a_signbit_template_of_its_own_compiles(self):
+        rc, errors = self.syntax("""template <typename T> static bool signbit(T v) { return v < T(0); }
+kernel void k(device const float* x, device const half* h, device const bfloat* b, device uint* out) {
+  out[0] = (signbit(x[0]) ? 1u : 0u) + (signbit(h[0]) ? 2u : 0u) + (signbit(b[0]) ? 4u : 0u);
+}
+""")
+        self.assertEqual((rc, errors), (0, []))
+
     def test_the_unqualified_calls_on_float_and_half_are_the_builtin(self):
         # two builtin calls per element; the bfloat call and the three qualified ones are the shim's
         floats, halves, bfloats = inputs()
