@@ -194,6 +194,11 @@ class Parameter(unittest.TestCase):
     def test_group_coherence_is_read_as_what_it_is(self):
         self.assertEqual(self.classify("coherent(group) device float* sums").tags.get("coherent"), ["group"])
 
+    def test_a_qualifier_written_twice_leaves_the_declaration_whole(self):
+        p = self.classify("coherent(device) const coherent(device) device float* sums")
+        self.assertEqual((p.name, p.tags.get("coherent")), ("sums", ["device"]))
+        self.assertNotIn("coherent", p.kernel_decl)
+
     def test_no_qualifier_no_tag(self):
         p = self.classify("device float* coherent_sums [[buffer(1)]]")
         self.assertEqual((p.name, "coherent" in p.tags), ("coherent_sums", False))
@@ -370,9 +375,9 @@ class Shim(unittest.TestCase):
         r = subprocess.run([str(self.exe), "scopes"], capture_output=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr.decode()[-500:])
         words = list(struct.unpack(f"<{len(r.stdout) // 4}I", r.stdout))
-        self.assertEqual(words[0], 5)       # the kernel ran to its end
+        self.assertEqual(words[0], 6)       # the kernel ran to its end
         # no fence for thread_scope_thread; then threadgroup memory against the simdgroup, both memories against the
-        # threadgroup, and device memory against the device where the scope is left out
+        # threadgroup, and device memory against the device where the scope is left out; no fence for mem_none
         self.assertEqual([hex(w) for w in words[1:]], ["0x111", "0x1112", "0x1013"])
 
     def test_the_sums_are_exact(self):
@@ -462,7 +467,8 @@ class FrontDoor(unittest.TestCase):
         self.assertEqual(self.text.count("OpControlBarrier"), 2)
 
     def test_each_scope_is_its_scope_in_the_module(self):
-        # thread_scope_thread leaves no instruction; then the simdgroup, the threadgroup, and the device by default
+        # thread_scope_thread and mem_none leave no instruction; between them the simdgroup, the threadgroup, and the
+        # device by default
         self.assertEqual(self.barriers(self.scopes), [
             (self.SUBGROUP, self.ACQUIRE_RELEASE | self.WORKGROUP_MEMORY),
             (self.WORKGROUP, self.ACQUIRE_RELEASE | self.UNIFORM_MEMORY | self.WORKGROUP_MEMORY),
@@ -499,6 +505,15 @@ class FrontDoor(unittest.TestCase):
           stamp[0] = v;
         }""")
         self.assertEqual(row["coherent"], {"args": ["stamp"], "module": "not expressed: coherent(system) has no counterpart in a Vulkan module"})
+
+    def test_device_and_system_coherence_in_one_kernel(self):
+        # the device-coherent buffer is decorated all the same, and the system one is named apart
+        row = self.row_of("""kernel void k(coherent(system) device uint* stamp [[buffer(0)]],
+            coherent(device) device uint* out [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+          out[tid] = tid; stamp[0] = 1u;
+        }""")
+        self.assertEqual(row["coherent"], {"args": ["out"], "module": "Coherent", "system": {
+            "args": ["stamp"], "module": "not expressed: coherent(system) has no counterpart in a Vulkan module"}})
 
     def test_group_coherence_is_the_default_and_marks_nothing(self):
         row = self.row_of("""kernel void k(coherent(group) device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {

@@ -134,6 +134,9 @@ def fingerprint(include_dirs, native_builtins, skip=()):
             "clspv_sha256": hashlib.sha256(pathlib.Path(m2v_sweep.CLSPV).read_bytes()).hexdigest(),
             "include_sha256": tree_hash(m2v_sweep.INC),
             "clspv_patches_sha256": tree_hash(REPO / "clspv-patches"),
+            # the passes the pipeline runs on a module (sweep/*.py): a changed pass is another toolchain
+            "pipeline_sha256": hashlib.sha256(b"".join(hashlib.sha256(p.read_bytes()).digest()
+                                                        for p in sorted((REPO / "sweep").glob("*.py")))).hexdigest(),
             "native_builtins": native_builtins,
             "sources_sha256": h.hexdigest()}
 
@@ -219,7 +222,8 @@ def main(argv=None):
     m2v_sweep.CLSPV_TIMEOUT = args.timeout
     include_dirs = [msl.parent, msl.parent.parent]
     fp = fingerprint(include_dirs, native, skip=[out, cache])
-    key = cache_key(msl.read_bytes(), args.name, fp, include_dirs, {"fe": m2v_sweep.FE_OPT, "defs": m2v_sweep.M2V_DEFS})
+    key = cache_key(msl.read_bytes(), args.name, fp, include_dirs, {"fe": m2v_sweep.FE_OPT, "defs": m2v_sweep.M2V_DEFS,
+                                                                   "no_coherent": bool(os.environ.get("M2V_NO_COHERENT"))})
     entry = cache / "keys" / key
 
     def copy_out(name):

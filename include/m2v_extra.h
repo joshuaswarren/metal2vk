@@ -17,12 +17,13 @@ constexpr mem_flags operator&(mem_flags a, mem_flags b) { return (mem_flags)((in
 // A fence orders this thread's accesses to the memory `f` names against the threads in `scope`. It does not wait for another thread,
 // so it is OpenCL's atomic_work_item_fence (SPIR-V OpMemoryBarrier), not barrier(): a kernel may take a fence in one thread only
 // (`if (last) atomic_thread_fence(...)`), and a control barrier that part of a threadgroup never reaches is undefined.
-// A fence against the thread itself orders nothing.
+// A fence against the thread itself orders nothing, and neither does one that names no memory.
 enum thread_scope { thread_scope_thread = 0, thread_scope_simdgroup = 1, thread_scope_threadgroup = 2, thread_scope_device = 3 };
 METAL_FUNC void atomic_thread_fence(mem_flags f, memory_order order, thread_scope scope = thread_scope_device) {
   if (scope == thread_scope_thread) return;
   const cl_mem_fence_flags flags = (((int)f & mem_device) ? CLK_GLOBAL_MEM_FENCE : 0) |
                                    (((int)f & (mem_threadgroup | mem_threadgroup_imageblock)) ? CLK_LOCAL_MEM_FENCE : 0);
+  if (flags == 0) return;
   atomic_work_item_fence(flags, order, scope == thread_scope_device ? memory_scope_device
                                        : scope == thread_scope_threadgroup ? memory_scope_work_group : memory_scope_sub_group);
 }

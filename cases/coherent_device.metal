@@ -68,8 +68,8 @@ kernel void coherent_handoff(
   }
 }
 
-// A fence of each scope, one after another. The first orders the thread against itself, which is nothing. The last
-// leaves the scope out: the default is the device.
+// A fence of each scope, one after another. The first orders the thread against itself, which is nothing. The fourth
+// leaves the scope out: the default is the device. The last names no memory, which is nothing again.
 kernel void fence_scopes(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
   out[tid] = 1u;
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_thread);
@@ -79,5 +79,7 @@ kernel void fence_scopes(device uint* out [[buffer(0)]], uint tid [[thread_posit
   atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
   out[tid] += 1u;
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst);
+  out[tid] += 1u;
+  atomic_thread_fence(mem_flags::mem_none, memory_order_seq_cst, thread_scope_device);
   out[tid] += 1u;
 }

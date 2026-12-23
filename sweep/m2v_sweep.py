@@ -437,10 +437,10 @@ def classify(raw, tg_counter, grp_counter, thr_counter, ax_counter):
     tags = atags
     # Metal 3.2 `coherent(device)`: part of no OpenCL type, so it leaves the declaration here and comes back as a
     # decoration of the buffer in the module (process_once, spv_coherent.py)
-    coherent = re.search(r"\bcoherent\s*\(\s*(\w+)\s*\)", decl)
+    coherent = re.findall(r"\bcoherent\s*\(\s*(\w+)\s*\)", decl)
     if coherent:
-        decl = (decl[:coherent.start()] + " " + decl[coherent.end():]).strip()
-        tags = dict(tags, coherent=[coherent.group(1)])
+        decl = re.sub(r"\bcoherent\s*\(\s*\w+\s*\)", " ", decl).strip()
+        tags = dict(tags, coherent=sorted(set(coherent)))
     p.raw, p.attrs, p.tags = raw, attrs, tags
     p.type, p.name, p.dims = split_decl(decl)
     p.decl = decl
@@ -1879,10 +1879,7 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     kernel_args = [p for p in params if p.kernel_decl]
     device_coherent = [n for n, p in enumerate(kernel_args) if p.tags.get("coherent") == ["device"]]
     system_coherent = [p.name for p in kernel_args if p.tags.get("coherent") == ["system"]]
-    if system_coherent:
-        # coherent with the CPU as well: a Vulkan module has no scope above the device
-        row["coherent"] = {"args": system_coherent, "module": "not expressed: coherent(system) has no counterpart in a Vulkan module"}
-    elif device_coherent:
+    if device_coherent:
         # the row says what became of the qualifier: a module that cannot carry it stays a module, and is not called coherent
         row["coherent"] = {"args": [kernel_args[n].name for n in device_coherent]}
         try:
@@ -1895,6 +1892,14 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
                 row["coherent"]["unused"] = [kernel_args[n].name for n in absent]
         except spv_coherent.NotCoherent as e:
             row["coherent"]["module"] = f"not expressed: {e}"
+    if system_coherent:
+        # coherent with the CPU as well: a Vulkan module has no scope above the device. Beside device-coherent arguments
+        # the row names these apart, so that "Coherent" is never read as covering them.
+        note = "not expressed: coherent(system) has no counterpart in a Vulkan module"
+        if device_coherent:
+            row["coherent"]["system"] = {"args": system_coherent, "module": note}
+        else:
+            row["coherent"] = {"args": system_coherent, "module": note}
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"
