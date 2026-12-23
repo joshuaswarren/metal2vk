@@ -93,7 +93,8 @@ class Index(unittest.TestCase):
         names = [k[0] for k in KERNELS]
         cls.exe = harness.build_shim(pathlib.Path(cls.dir.name), source, DRIVER.replace(
             "@DECLS@", "\n".join(f"void {n}(float*, float*, float*, int*);" for n in names)).replace(
-            "@CALLS@", "\n".join(f'      if (!strcmp(argv[1], "{n}")) {n}(a, b, d, seen);' for n in names)))["emulated"]
+            "@CALLS@", "\n".join(f'      if (!strcmp(argv[1], "{n}")) {n}(a, b, d, seen);' for n in names)),
+            coopmat="-DM2V_MPP_COOPMAT_I8")["emulated"]  # float kernels: the 8-bit define leaves them per lane
 
     def test_every_element_is_named_once_and_holds_its_product(self):
         for name, m, n, k, sg in KERNELS:
