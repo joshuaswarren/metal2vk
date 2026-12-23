@@ -46,6 +46,17 @@ files, compiled with `M2V_DEFS="-D__METAL_VERSION__=400 -DM2V_MPP_COOPMAT"`, cla
 | with the SIMD-group votes (`simd_any`, `simd_all`, `simd_ballot`, `simd_active_threads_mask`, `simd_is_first`, `simd_vote`) | 180 of 371 (48.5%) |
 | with `tensor.slice<E0, E1>(x, y)`, the slice with static extents | 192 of 371 (51.8%) |
 | with the sources joined as the host joins them (`sweep/host_join.py`) | 212 of 393 (53.9%) |
+| main 6493408, which has the MLX elementwise work of #162 | 214 of 393 (54.5%) |
+| main e77a867 (#166), where `signbit(v)` is ambiguous | 193 of 393 (49.1%) |
+| main 95ad138 (#168) with `signbit` a template | 215 of 393 (54.7%) |
+
+Three of these rows are other work passing through this set. #162 made two entries valid (`qwen3_5/fused.metal::qwen35_argmax` and
+`qwen4/qsa_splitk_adapt.metal::qwen4_qsa_splitk_merge`: invalid at cd880ea, valid at b6c1f6e), and #168 one
+(`qwen4/qsa_batch.metal::qwen4_attn_batch_p16`). #166 gave the shim a `metal::signbit` for float and half as plain functions. OpenCL has a
+`signbit` of its own for both, so the unqualified `signbit(v)` that TensorFold's kernels write became ambiguous, and 21 entries of
+`deepseek_v41/fused.metal` stopped compiling. The sweep's gate could not see it: no file of the pinned TensorFold commit calls `signbit`,
+and 16 files of TensorFold main do. Across those 16 files 176 of 406 entries were valid at 95ad138, and 208 are with `signbit` a
+template; all 32 that came back had failed on the ambiguous call. `tools/tests/test_signbit.py` compiles and runs both spellings.
 
 `simd_any` was the first error of 40 entries: these kernels vote on a NaN or an out-of-range value before they take a quantized fast path. With
 the votes in the shim (`include/m2v_extra.h`) 29 of the 40 are valid and no entry is lost. Each vote is its subgroup instruction
@@ -84,7 +95,7 @@ No entry becomes valid by that alone: all 41 stop at a later error, which the ta
 largest class below. In the opt-in 64-bit mode (`M2V_PSB_CASES=qwen4_moe_exl3`) 34 of the 36 give valid SPIR-V, but a module of that mode
 has no buffer variable to decorate, so it does not state the coherence the kernels rely on.
 
-The other 181 entries, by first error:
+The other 181 entries of the 212 row, by first error (the later rows have not been counted this way):
 
 | entries | first error | where the fix is |
 |---|---|---|
