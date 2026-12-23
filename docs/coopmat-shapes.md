@@ -134,6 +134,45 @@ tools/tests/test_coopmat_bf16_tile.py runs both paths on the CPU against a refer
 `cases/coopmat_bf16_tile.cl`, which has the structure of the Qwen4 kernel, through the patched clspv. No device run and
 no speed claim.
 
+## int8 and uint8 matmul2d into int32
+
+MPPTensorOpsMatMul2d.h lists three combinations of 8-bit or narrower integers this shim has types for: `int8 x int8`,
+`uint8 x uint8` and `uint8 x uint4b`, all into `int32_t`. For an `int32_t` destination `matmul2d::run` accumulates in 32-bit
+integers, modulo 2^32. It used to accumulate in fp32, which is exact only up to 2^24: K = 1024 products of -128 x -128 reach
+that, and an accumulator loaded from D can start above it. Any other integer combination (mixed signs, a `uint` or 8-bit
+destination, a float source into `int32_t`) is a compile error, as in Metal.
+
+That holds on every device. `-DM2V_MPP_COOPMAT_I8` adds a cooperative-matrix path, the `m2v_cm16i_*` tile builtins
+(clspv-patches/apply-coopmat-int8.py): 16x16x16 tiles with 8-bit A and B and an i32 accumulator.
+
+| step | SPIR-V |
+|---|---|
+| start | `OpConstantNull`, or `OpCooperativeMatrixLoadKHR` from D when accumulating |
+| each 16-wide K block | two loads and `OpCooperativeMatrixMulAddKHR` with the signedness operands |
+| end | `OpCooperativeMatrixStoreKHR` |
+
+clspv's integer types carry no sign, so the multiply names the signed operands: A, B, C and the result for `int8`, C and the
+result for `uint8`. `spirv-val` accepts any combination of these bits, and a missing one reads -1 as 255. The tests therefore
+check the bits and execute the emitted modules. `SaturatingAccumulation` is not set.
+
+**This path has its own switch because no chip in the tables above lists an 8-bit shape.** A pipeline that uses it needs a device
+whose `vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR` reports 16x16x16 SINT8/SINT8/SINT32 (or UINT8/UINT8/SINT32) at subgroup
+scope (`probes/coopmat-props.c` prints them), with `shaderInt8` and `storageBuffer8BitAccess` enabled.
+
+The path takes 8-bit tensors, all device or all threadgroup, with innermost stride 1 and M, N and K in multiples of 16. K
+has to be in the descriptor; a K known only at run time takes the per-lane integer path.
+`uint4b_format` operands (there is no 4-bit component type), cooperative tensors and other shapes take the per-lane integer path.
+
+`cooperative_tensor::get_multidimensional_index(i)` returns (column, row) of a thread's i-th element, computed from the lane
+number. A cooperative matrix has no equivalent: the extension leaves the order of its components to the implementation. A kernel
+that needs positions must therefore use a cooperative-tensor destination. For f32 and bfloat operands the tiles of such a
+destination can still be multiplied as matrices, because they reach the lanes through memory (previous section). For 8-bit
+operands it stays per lane.
+
+tools/tests/test_coopmat_int8.py validates and executes every emitted combination, runs both shim paths on the CPU against exact
+integers, checks which type combinations compile, and compiles `cases/coopmat_int8.cl` through the patched clspv.
+tools/tests/test_multidimensional_index.py checks the index on every tile shape. No device run and no speed claim.
+
 ## convolution2d (1x1) lowering
 
 `convolution2d` is the next Metal 4 NAX op after `matmul2d`. A 1x1, stride-1, dilation-1, groups-1

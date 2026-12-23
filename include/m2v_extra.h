@@ -35,6 +35,8 @@ template <typename T> METAL_FUNC T insert_bits(T base, T insert, uint offset, ui
   const T mask = bits >= sizeof(T) * 8u ? (T)~(T)0 : (T)(((T)1 << bits) - (T)1);
   return (T)((base & (T)~(mask << offset)) | ((insert & mask) << offset));
 }
+// OpenCL has popcount as a global function; Metal code may also write metal::popcount. Same type in and out in both.
+template <typename T> METAL_FUNC T popcount(T x) { return ::popcount(x); }
 METAL_FUNC uint reverse_bits(uint x) {
   x = ((x >> 1) & 0x55555555u) | ((x & 0x55555555u) << 1);
   x = ((x >> 2) & 0x33333333u) | ((x & 0x33333333u) << 2);

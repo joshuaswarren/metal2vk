@@ -20,6 +20,10 @@ Upstream status column key:
 |---|---|---|---|
 | 1 | `apply-coopmat-lowering.py` | Adds the `m2v_mma_f32(float2,float2,float2)->float2` builtin, lowered to `OpCooperativeMatrixMulAddKHR` (8x8x8 f32, subgroup scope, Apple/Honeykrisp lane layout); also drops `llvm.trap` fall-off-the-end paths. | m2v-specific |
 | 2 | `apply-coopmat-f16.py` | Adds `m2v_mma_f16` on top of the f32 lowering — half A/B operands into the same 8x8 coopmat path with f32 accumulate (the 8x8x8 f16/f16/f32 shape Honeykrisp advertises). Requires #1 first. | m2v-specific |
+| 2a | `apply-coopmat-matmul2d.py` | Adds `m2v_matmul2d_f32` (and `_tg`): one memory-backed 16x16x16 f32 tile for `mpp::tensor_ops::matmul2d`. Requires #1 first. | m2v-specific |
+| 2b | `apply-coopmat-epilogue.py` | Adds the `m2v_cm16_*` builtins: the f32 accumulator tile stays in a cooperative matrix through a bias and an activation. Requires 2a first. | m2v-specific |
+| 2c | `apply-coopmat-bf16-tile.py` | Adds bfloat operands to the f32 tile (`m2v_cm16_mma_bf16`, and `_tg`) and `m2v_cm16_share`/`m2v_cm16_shared`, which hand a tile to the lanes through a Workgroup array. Requires 2b first. | m2v-specific |
+| 2d | `apply-coopmat-int8.py` | Adds the `m2v_cm16i_*` builtins: 8-bit A and B into an i32 accumulator tile, with the signedness operands on the multiply. Requires 2b first. | m2v-specific |
 | 3 | `apply-m2v-marker.py` | Adds a no-op `--m2v-spec-constants` cl option so the toolchain can prove the clspv binary carries the spec-constant patch (an unpatched clspv rejects the flag and the build falls back safely). | m2v-specific |
 | 4 | `apply-spec-constants.py` | Teaches the producer the m2v function-constant protocol: `constant volatile <ty> __m2v_spec_<idx>` globals become `OpSpecConstant` (SpecId 1000+idx) and loads of them resolve to the spec value, so Vulkan pipeline specialization drives the dependent branches. | m2v-specific |
 | 5 | `apply-undef-pointer-type.py` | Fixes `SPIRVProducerPass` OpPhi pointer-type mismatches: a per-SPIR-V-type `UndefValue` cache plus a `getSPIRVValue` re-route so VMap pointer-undef hits go through the constant producer with a TyHint. | local fix |
