@@ -50,9 +50,21 @@ pub const short = @embedFile("k/s.metal") ++ @embedFile("k/o.metal");
 pub const long = @embedFile("k/a.metal") ++ @embedFile("k/b.metal") ++ @embedFile("k/o.metal");
 pub const blank = "\n" ++ @embedFile("k/p.metal");
 pub const picked = if (std.debug.runtime_safety) source else three;
+pub const multi = \\#define M 1
+    \\#define N 2
+    ++ "\n" ++ @embedFile("k/u.metal");
+pub const either = if (std.debug.runtime_safety) @embedFile("k/a.metal") ++ @embedFile("k/v.metal") else @embedFile("k/s.metal") ++ @embedFile("k/w.metal");
+pub const always = @embedFile("k/a.metal") ++ @embedFile("k/b.metal") ++ @embedFile("k/x.metal");
+pub fn pick(kind: Kind) []const u8 {
+    return switch (kind) {
+        .small => @embedFile("k/s.metal") ++ @embedFile("k/x.metal"),
+        else => "",
+    };
+}
+pub const padded = std.fmt.comptimePrint("#define TOP {d:0>2}\n", .{top}) ++ @embedFile("k/a.metal") ++ @embedFile("k/y.metal");
 '''
 
-REST = "efghijlmnopst"
+REST = "efghijlmnopstuvwxy"
 
 
 def rest(name):
@@ -152,6 +164,22 @@ class Chains(unittest.TestCase):
 
     def test_blank_text_before_the_first_file_leaves_it_alone(self):
         self.assertIsNone(self.before("p"))
+
+    def test_a_multiline_literal_that_starts_after_the_equals_sign(self):
+        self.assertEqual(self.before("u"), ("host.zig:multi", "#define M 1\n#define N 2\n", []))
+
+    def test_a_chain_in_a_branch_is_used_and_named_as_one(self):
+        for name, text, member in (("v", A, "a.metal"), ("w", rest("s"), "s.metal")):
+            label, got, members = self.before(name)
+            self.assertRegex(label, r"^host\.zig:token \d+ \(a branch of a condition\)$")
+            self.assertEqual((got, members), (text, [member]))
+
+    def test_an_unconditional_chain_wins_over_a_branch_with_less_text(self):
+        self.assertLess(len(rest("s")), len(A + B))
+        self.assertEqual(self.before("x"), ("host.zig:always", A + B, ["a.metal", "b.metal"]))
+
+    def test_a_placeholder_this_does_not_format_leaves_the_text_unknown(self):
+        self.assertEqual(self.before("y"), ("host.zig:padded (without the text of std.fmt.comptimePrint)", A, ["a.metal"]))
 
     def test_a_comment_is_not_a_chain(self):
         self.assertNotIn(self.k / "ghost.metal", self.joins.before)

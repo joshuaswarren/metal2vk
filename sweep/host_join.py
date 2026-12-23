@@ -15,6 +15,9 @@ the same file imports, and `std.fmt.comptimePrint(format, .{...})` whose argumen
 (`"#define Q4_MOE_TOP {d}\n"` with a number). Any other call is a term whose text is not known: the chain keeps its
 files, the join leaves that text out, and the label says so. A chain with any other term is left out.
 
+Conditions are not evaluated. A chain in a branch of an `if` or a `switch` is one the host builds in some
+configuration; it is used only for a file that no unconditional chain holds, and the label says so.
+
 Usage: host_join.py ROOT [FILE]...   prints the chain picked for each FILE, or every joined file under ROOT.
 """
 import os
@@ -24,7 +27,7 @@ import sys
 
 TOKEN = re.compile(r"""
       (?P<comment>//[^\n]*)
-    | (?P<mstr>(?:^[ \t]*\\\\[^\n]*\n?)+)
+    | (?P<mstr>\\\\[^\n]*(?:\n[ \t]*\\\\[^\n]*)*)
     | (?P<str>"(?:[^"\\\n]|\\.)*")
     | (?P<char>'(?:[^'\\\n]|\\.)+')
     | (?P<embed>@embedFile\b)
@@ -100,7 +103,8 @@ class ZigFile:
         if kind == "str":
             return [("text", unquote(s))], i + 1
         if kind == "mstr":
-            lines = [ln.lstrip()[2:] for ln in s.splitlines()]
+            # a multiline literal: each line is the text after its `\\`, joined by newlines, none after the last
+            lines = [ln.lstrip()[2:] for ln in s.split("\n")]
             return [("text", "\n".join(lines))], i + 1
         if kind == "embed":
             if i + 1 >= len(t) or t[i + 1][1] != "(":
@@ -168,8 +172,8 @@ class ZigFile:
         if j + 1 >= len(t) or t[j + 1][1] != ")":
             return None
         parts = re.split(r"(\{\{|\}\}|\{[ds]?\})", fmt)
-        if sum(p in ("{}", "{d}", "{s}") for p in parts) != len(args) or re.search(r"\{[^{}]*\}", "".join(p for p in parts if p not in ("{}", "{d}", "{s}", "{{", "}}"))):
-            return None             # a placeholder this does not format, or the wrong number of arguments
+        if sum(p in ("{}", "{d}", "{s}") for p in parts) != len(args):
+            return None             # a placeholder this does not format (`{d:0>2}`) takes an argument too, so the counts differ
         args.reverse()
         text = "".join(args.pop() if p in ("{}", "{d}", "{s}") else p[0] if p in ("{{", "}}") else p for p in parts)
         return [("text", text)], j + 2
@@ -205,8 +209,27 @@ class ZigFile:
         self.values[name] = value
         return value
 
+    def conditional(self, i):
+        """Whether the expression that starts at token i is a branch: after `else`, after `=>`, or after `if (...)`."""
+        t = self.toks
+        if i == 0:
+            return False
+        if t[i - 1][1] == "else" or (i > 1 and t[i - 2][1] == "=" and t[i - 1][1] == ">"):
+            return True
+        if t[i - 1][1] != ")":
+            return False
+        depth, j = 0, i - 1
+        while j >= 0:
+            depth += t[j][1] == ")"
+            depth -= t[j][1] == "("
+            if depth == 0:
+                return j > 0 and t[j - 1][1] == "if"
+            j -= 1
+        return False
+
     def chains(self):
-        """Every chain that embeds a file -> (label, value). A chain that is the value of a constant is labelled with its name."""
+        """Every chain that embeds a file -> (label, value, in a branch). A chain that is the value of a constant is labelled
+        with its name."""
         t = self.toks
         named = {start: name for name, start in self.decl.items()}
         out = []
@@ -220,7 +243,8 @@ class ZigFile:
                 continue
             value, j = self.chain(i)
             if value is not None and j - i > 1 and any(k == "file" for k, _ in value):
-                out.append((named.get(i, f"token {i}"), value))     # j - i == 1 is one name: a use of a chain, not a chain
+                # j - i == 1 is one name: a use of a chain, not a chain
+                out.append((named.get(i, f"token {i}"), value, self.conditional(i)))
             i = max(j, i + 1)
         return out
 
@@ -240,12 +264,12 @@ class Joins:
             except OSError:
                 continue
             zf = self.load(z)
-            for label, value in zf.chains():
+            for label, value, branch in zf.chains():
                 led = False     # something is before this point: a file, a call or text that is not blank
                 for n, (kind, v) in enumerate(value):
                     if kind == "file":
                         if led:
-                            self.before.setdefault(v, []).append((f"{z.relative_to(self.root)}:{label}", value[:n], len(value)))
+                            self.before.setdefault(v, []).append((f"{z.relative_to(self.root)}:{label}", value[:n], len(value), branch))
                         else:
                             self.alone.add(v)
                     led = led or kind != "text" or bool(v.strip())
@@ -258,13 +282,13 @@ class Joins:
 
     def prefix(self, path):
         """The text the host joins before `path` -> (label, text, member files) or None when a host compiles the file from its
-        first line (or no chain holds it). Of several chains, one whose text is all known, then the one with the least text
-        before the file, then the shortest chain."""
+        first line (or no chain holds it). Of several chains: one whose text is all known, then one that is not a branch of
+        a condition, then the one with the least text before the file, then the shortest chain."""
         path = pathlib.Path(path).resolve()
         if path in self.alone or path not in self.before:
             return None
         best = None
-        for label, segs, length in self.before[path]:
+        for label, segs, length, branch in self.before[path]:
             try:
                 text = "".join(v if kind == "text" else "" if kind == "call" else v.read_text(errors="replace") for kind, v in segs)
             except OSError:
@@ -272,7 +296,9 @@ class Joins:
             calls = sorted({v for kind, v in segs if kind == "call"})
             if calls:
                 label += " (without the text of " + ", ".join(calls) + ")"
-            key = (bool(calls), len(text), length, label)
+            if branch:
+                label += " (a branch of a condition)"
+            key = (bool(calls), branch, len(text), length, label)
             if best is None or key < best[0]:
                 best = (key, label, text, [v for kind, v in segs if kind == "file"])
         return best[1:] if best else None
@@ -300,7 +326,8 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     joins = Joins(sys.argv[1])
-    files = [pathlib.Path(a).resolve() for a in sys.argv[2:]] or sorted(joins.before)
+    # a FILE that is not a path from here is taken as a path from ROOT
+    files = [pathlib.Path(a).resolve() if pathlib.Path(a).exists() else (joins.root / a).resolve() for a in sys.argv[2:]] or sorted(joins.before)
     for f in files:
         got = joins.prefix(f)
         if got:
