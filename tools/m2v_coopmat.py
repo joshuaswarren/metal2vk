@@ -2,6 +2,7 @@
 """m2v-coopmat: emit the SPIR-V lowering contract for Metal 4 mpp::tensor_ops::matmul2d.
 
     python3 tools/m2v_coopmat.py --out FILE.spv [--n 16|32] [--ta] [--tb] [--multiply]
+                                 [--bias] [--activation relu|silu|sigmoid]
 
 The module is a GLCompute kernel (LocalSize 32, one simdgroup) computing D = A*B (+D) for a matmul2d
 descriptor through SPV_KHR_cooperative_matrix (Vulkan VK_KHR_cooperative_matrix), exactly the instruction
@@ -13,6 +14,17 @@ pattern the patched clspv emits for the m2v_matmul2d_f32 builtin (clspv-patches/
   OpCooperativeMatrixLoadKHR   C when accumulating, else OpConstantNull
   OpCooperativeMatrixMulAddKHR per band
   OpCooperativeMatrixStoreKHR  D band, RowMajor stride N
+
+With --bias or --activation the band's result goes through an epilogue before the store, the sequence the patched clspv
+emits for the m2v_cm16_* builtins (clspv-patches/apply-coopmat-epilogue.py):
+
+  OpCooperativeMatrixLoadKHR   bias, RowMajor with stride 0: one value per column, broadcast down the rows
+  OpFAdd                       result + bias
+  OpStore / loop / OpLoad      the activation on each component of a Function variable, up to
+                               OpCooperativeMatrixLengthKHR (KHR matrices take no compare, select or ExtInst)
+
+The bias is added as a matrix because which (row, column) a component index names is implementation-defined. bias is a
+fourth storage buffer (binding 3, N values).
 
 The layout operand must be a 32-bit integer constant (spirv-val rejects a dynamic id); strides may be any
 id. The memory model is Logical Vulkan with the VulkanMemoryModel capability, required once
@@ -39,16 +51,23 @@ OpTypeRuntimeArray, OpTypeStruct, OpTypePointer, OpTypeFunction = 29, 30, 32, 33
 OpConstant, OpConstantNull, OpVariable = 43, 46, 59
 OpAccessChain, OpLoad, OpStore, OpFunction, OpLabel = 65, 61, 62, 54, 248
 OpReturn, OpFunctionEnd = 253, 56
+OpExtInstImport, OpExtInst, OpTypeBool = 11, 12, 20
+OpFNegate, OpIAdd, OpFAdd, OpFMul, OpFDiv = 127, 128, 129, 133, 136
+OpSelect, OpULessThan, OpFOrdLessThan = 169, 176, 184
+OpPhi, OpLoopMerge, OpBranch, OpBranchConditional = 245, 246, 249, 250
+GLSL_FABS, GLSL_EXP, GLSL_FMAX = 4, 27, 40
 # SPV_KHR_cooperative_matrix (opcode reservation 4430-4469).
 OpTypeCooperativeMatrixKHR = 4456
 OpCooperativeMatrixLoadKHR = 4457
 OpCooperativeMatrixStoreKHR = 4458
 OpCooperativeMatrixMulAddKHR = 4459
+OpCooperativeMatrixLengthKHR = 4460
 
 CAPABILITY = {"Shader": 1, "VulkanMemoryModel": 5345, "CooperativeMatrixKHR": 6022}
 SCOPE_SUBGROUP = 3
 ROW_MAJOR, COLUMN_MAJOR = 0, 1
 USE_A, USE_B, USE_C = 0, 1, 2
+ACTIVATIONS = ("relu", "silu", "sigmoid")
 
 
 def enc_str(s):
@@ -62,14 +81,39 @@ def inst(op, *ops):
     return [len(ops) + 1 << 16 | op, *ops]
 
 
-def emit(m=16, n=16, k=16, transpose_a=False, transpose_b=False, accumulate=True):
+def activation_words(kind, x, nxt, f32, boolean, glsl, f0, f1):
+    """(instructions, result id) for one component, in the shim's m2v_epilogue form (exp(-|x|) does not overflow)."""
+    if kind == "relu":
+        r = nxt()
+        return inst(OpExtInst, f32, r, glsl, GLSL_FMAX, x, f0), r
+    ab, neg, e, lt, den, r = (nxt() for _ in range(6))
+    w = inst(OpExtInst, f32, ab, glsl, GLSL_FABS, x)
+    w += inst(OpFNegate, f32, neg, ab)
+    w += inst(OpExtInst, f32, e, glsl, GLSL_EXP, neg)
+    w += inst(OpFOrdLessThan, boolean, lt, x, f0)
+    num = nxt()
+    if kind == "silu":
+        xe = nxt()
+        w += inst(OpFMul, f32, xe, x, e)
+        w += inst(OpSelect, f32, num, lt, xe, x)
+    else:
+        w += inst(OpSelect, f32, num, lt, e, f1)
+    w += inst(OpFAdd, f32, den, f1, e)
+    w += inst(OpFDiv, f32, r, num, den)
+    return w, r
+
+
+def emit(m=16, n=16, k=16, transpose_a=False, transpose_b=False, accumulate=True, bias=False, activation=None):
     """A complete SPIR-V module as bytes: GLCompute D = A*B (+D) through cooperative matrices.
 
     The tile is 16x16x16 f32; n must be 16 or 32 (each extra 16 columns are one more MulAdd band, the
     decomposition the shim's execution_simdgroup band loop emits). transpose_* select the ColumnMajorKHR
     layout operand (matmul2d's transpose flags describe the stored orientation); accumulate chooses a C
-    load from D (multiply_accumulate) or OpConstantNull (multiply).
+    load from D (multiply_accumulate) or OpConstantNull (multiply). bias adds a fourth buffer of N values, one per
+    column, to the product; activation (one of ACTIVATIONS) then runs on every component before the store.
     """
+    if activation is not None and activation not in ACTIVATIONS:
+        raise ValueError(f"unknown activation {activation!r}; known: {', '.join(ACTIVATIONS)}")
     if not (m == 16 and k == 16 and n in (16, 32)):
         raise ValueError("the m2v coopmat lowering covers the 16x16x16 tile; N must be 16 or 32")
     bands = n // 16
@@ -95,19 +139,27 @@ def emit(m=16, n=16, k=16, transpose_a=False, transpose_b=False, accumulate=True
     la = nxt()
     band = [(nxt(), nxt(), nxt(), nxt(), nxt(), nxt(), nxt()) for _ in range(bands)]  # pb, lb, pc, lc, r, od, pd
     offc = [nxt() for _ in range(bands)]  # B band column-offset constants
+    buffers = [va, vb, vd]
+    if bias:
+        vbias = nxt()
+        buffers.append(vbias)
+    if activation:
+        glsl, boolean, u1, f0, f1, pcm, pfn, tile = (nxt() for _ in range(8))
 
     words = []
     for cap in ("Shader", "CooperativeMatrixKHR", "VulkanMemoryModel"):
         words += inst(OpCapability, CAPABILITY[cap])
     words += inst(OpExtension, *enc_str("SPV_KHR_cooperative_matrix"))
+    if activation:
+        words += inst(OpExtInstImport, glsl, *enc_str("GLSL.std.450"))
     words += inst(OpMemoryModel, 0, 3)  # Logical, Vulkan
-    ep = inst(OpEntryPoint, 5, main, *enc_str("main"), va, vb, vd)
+    ep = inst(OpEntryPoint, 5, main, *enc_str("main"), *buffers)
     words += ep
     words += inst(OpExecutionMode, main, 17, 32, 1, 1)  # LocalSize
     words += inst(OpDecorate, buf, 2)                    # Block
     words += inst(OpDecorate, arr, 6, 4)                 # ArrayStride
     words += inst(OpMemberDecorate, buf, 0, 35, 0)       # Offset 0
-    for i, v in enumerate((va, vb, vd)):
+    for i, v in enumerate(buffers):
         words += inst(OpDecorate, v, 34, 0)              # DescriptorSet 0
         words += inst(OpDecorate, v, 33, i)              # Binding i
     words += inst(OpTypeVoid, void)
@@ -118,7 +170,7 @@ def emit(m=16, n=16, k=16, transpose_a=False, transpose_b=False, accumulate=True
     words += inst(OpTypeStruct, buf, arr)
     words += inst(OpTypePointer, pbuf, 12, buf)  # StorageBuffer
     words += inst(OpTypePointer, pf, 12, f32)
-    for v in (va, vb, vd):
+    for v in buffers:
         words += inst(OpVariable, pbuf, v, 12)
     words += inst(OpConstant, u32, u0, 0)
     words += inst(OpConstant, u32, u3, 3)
@@ -139,8 +191,17 @@ def emit(m=16, n=16, k=16, transpose_a=False, transpose_b=False, accumulate=True
         words += inst(OpConstant, u32, offc[i], i * 16 if not transpose_b else i * 16 * k)
     for i in range(bands):
         words += inst(OpConstant, u32, band[i][5], i * 16)
+    if activation:
+        words += inst(OpTypeBool, boolean)
+        words += inst(OpConstant, u32, u1, 1)
+        words += inst(OpConstant, f32, f0, 0)
+        words += inst(OpConstant, f32, f1, 0x3F800000)
+        words += inst(OpTypePointer, pcm, 7, cm[USE_C])  # Function
+        words += inst(OpTypePointer, pfn, 7, f32)
     words += inst(OpFunction, void, main, 0, fnty)
     words += inst(OpLabel, lbl)
+    if activation:
+        words += inst(OpVariable, pcm, tile, 7)
     words += inst(OpAccessChain, pf, pa, va, u0, u0)
     words += inst(OpCooperativeMatrixLoadKHR, cm[USE_A], la, pa, lay_cm if transpose_a else lay_rm, s_a)
     for i, (pb, lb, pc, lc, r, od, pd) in enumerate(band):
@@ -152,6 +213,38 @@ def emit(m=16, n=16, k=16, transpose_a=False, transpose_b=False, accumulate=True
             words += inst(OpCooperativeMatrixLoadKHR, cm[USE_C], lc, pc, lay_rm, s_d)
             csrc = lc
         words += inst(OpCooperativeMatrixMulAddKHR, cm[USE_C], r, la, lb, csrc)
+        if bias:
+            pbias, lbias, biased = nxt(), nxt(), nxt()
+            words += inst(OpAccessChain, pf, pbias, vbias, u0, od)
+            words += inst(OpCooperativeMatrixLoadKHR, cm[USE_C], lbias, pbias, lay_rm, u0)  # stride 0: broadcast
+            words += inst(OpFAdd, cm[USE_C], biased, r, lbias)
+            r = biased
+        if activation:
+            head, test, body, cont, done = (nxt() for _ in range(5))
+            length, idx, more, following, comp, x, result = (nxt() for _ in range(7))
+            words += inst(OpStore, tile, r)
+            words += inst(OpCooperativeMatrixLengthKHR, u32, length, cm[USE_C])
+            words += inst(OpBranch, head)
+            words += inst(OpLabel, head)
+            words += inst(OpPhi, u32, idx, u0, lbl, following, cont)
+            words += inst(OpLoopMerge, done, cont, 0)
+            words += inst(OpBranch, test)
+            words += inst(OpLabel, test)
+            words += inst(OpULessThan, boolean, more, idx, length)
+            words += inst(OpBranchConditional, more, body, done)
+            words += inst(OpLabel, body)
+            words += inst(OpAccessChain, pfn, comp, tile, idx)
+            words += inst(OpLoad, f32, x, comp)
+            act, y = activation_words(activation, x, nxt, f32, boolean, glsl, f0, f1)
+            words += act
+            words += inst(OpStore, comp, y)
+            words += inst(OpBranch, cont)
+            words += inst(OpLabel, cont)
+            words += inst(OpIAdd, u32, following, idx, u1)
+            words += inst(OpBranch, head)
+            words += inst(OpLabel, done)
+            words += inst(OpLoad, cm[USE_C], result, tile)
+            r, lbl = result, done  # the next band's loop is entered from this block
         words += inst(OpAccessChain, pf, pd, vd, u0, od)
         words += inst(OpCooperativeMatrixStoreKHR, pd, r, lay_rm, s_d)
     words += [1 << 16 | OpReturn, 1 << 16 | OpFunctionEnd]
@@ -168,8 +261,11 @@ def main():
     ap.add_argument("--ta", action="store_true", help="A stored transposed (ColumnMajor load)")
     ap.add_argument("--tb", action="store_true", help="B stored transposed (ColumnMajor load)")
     ap.add_argument("--multiply", action="store_true", help="D = A*B (no accumulate load)")
+    ap.add_argument("--bias", action="store_true", help="add a fourth buffer of N values, one per column")
+    ap.add_argument("--activation", choices=ACTIVATIONS, help="apply this to every element before the store")
     a = ap.parse_args()
-    blob = emit(n=a.n, transpose_a=a.ta, transpose_b=a.tb, accumulate=not a.multiply)
+    blob = emit(n=a.n, transpose_a=a.ta, transpose_b=a.tb, accumulate=not a.multiply, bias=a.bias,
+                activation=a.activation)
     with open(a.out, "wb") as f:
         f.write(blob)
     print(a.out, len(blob), "bytes")

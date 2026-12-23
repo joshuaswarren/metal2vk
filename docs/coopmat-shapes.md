@@ -61,3 +61,37 @@ tools/m2v_coopmat.py emits the same instruction pattern as a standalone module;
 tools/tests/test_coopmat_matmul2d.py runs spirv-val (vulkan1.3) and spirv-dis/spirv-as round-trips over
 the eight flag/shape combinations. spirv-val cleanness is compiler-side evidence; no device run is
 claimed for the lowered path.
+
+## matmul2d with a bias/activation epilogue
+
+`matmul2d::m2v_run_epilogue(a, b, d, bias, post)` computes `D = post(op(A) * op(B) (+ D) + bias)`. It is a
+metal2vk extension, not an Apple API: a kernel has to call it. `bias` points to N values, one per column, or
+is `m2v_epilogue::no_bias{}`. `post` is any `float -> float` functor; `identity`, `relu`, `silu` and `sigmoid`
+are provided, the last two in the `exp(-|x|)` form the Qwen4 and Llama kernels use.
+
+Under `-DM2V_MPP_COOPMAT` it lowers to the `m2v_cm16_*` tile builtins
+(clspv-patches/apply-coopmat-epilogue.py). Each 16x16 tile stays in one cooperative matrix from the first
+multiply to the store:
+
+| step | SPIR-V |
+|---|---|
+| start | `OpConstantNull`, or `OpCooperativeMatrixLoadKHR` from D when accumulating |
+| each 16-wide K block | two loads and `OpCooperativeMatrixMulAddKHR` |
+| bias | `OpCooperativeMatrixLoadKHR`, RowMajor with stride 0, then `OpFAdd` |
+| activation | a loop to `OpCooperativeMatrixLengthKHR` over the components of a Function variable |
+| end | `OpCooperativeMatrixStoreKHR` |
+
+The bias is added as a matrix because which (row, column) a component index names is implementation-defined.
+The activation can run per component because it does not depend on the position.
+
+The path takes f32 operands, all device or all threadgroup, with innermost stride 1 and M, N and K in
+multiples of 16. With `execution_simdgroups<N>` each simdgroup owns whole tiles: 16-row slabs when M has one
+per simdgroup, 16-column bands otherwise. Anything else runs the per-lane emulation, in the same order:
+accumulate over K, add the bias, apply `post`.
+
+Not covered: half and bfloat operands, a K known only at run time, and cooperative-tensor destinations.
+TensorFold's Qwen4 `bf16_nax.metal` uses all three (bfloat operands), so as written it does not take this path.
+
+tools/tests/test_coopmat_epilogue.py validates every emitted combination, executes the modules in a small
+interpreter, runs both shim paths on the CPU against a reference, and compiles `cases/coopmat_epilogue.cl`
+through the patched clspv. No device run and no speed claim.
