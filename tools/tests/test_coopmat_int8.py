@@ -156,7 +156,8 @@ class Emitted(unittest.TestCase):
                 mc.emit_int8(**bad)
 
 
-# (name, M, N, K, transposeA, transposeB, accumulate, element, simdgroups, takes the tiles)
+# (name, M, N, K, transposeA, transposeB, accumulate, element, simdgroups, takes the tiles); the descriptor of an rt_ kernel
+# leaves K dynamic, so it comes from the tensors and the kernel is emulated
 KERNELS = [
     ("s8_plain", 16, 16, 16, 0, 0, 0, "char", 1, True),
     ("s8_group128_acc", 16, 32, 128, 0, 1, 1, "char", 1, True),
@@ -167,6 +168,9 @@ KERNELS = [
     ("u8_rows2", 32, 16, 32, 0, 0, 0, "uchar", 2, True),
     ("u8_bands2_tatb", 16, 64, 16, 1, 1, 1, "uchar", 2, True),
     ("u8_u4", 16, 32, 64, 0, 1, 1, "uint4b_format", 1, False),  # uint8 x uint4b: no 4-bit component type, emulated
+    ("rt_s8_acc", 16, 32, 48, 0, 1, 1, "char", 1, False),
+    ("rt_u8_ta", 32, 16, 40, 1, 0, 0, "uchar", 2, False),
+    ("rt_u8_u4", 16, 16, 32, 0, 1, 0, "uint4b_format", 1, False),
 ]
 
 KERNEL = """
@@ -174,7 +178,7 @@ kernel void {name}(device {a}* a, device uchar* b, device int* d) {{
   tensor<device {a}, dextents<int, 2>, tensor_inline> ta(a, dextents<int, 2>({ax}, {ay}));
   tensor<device {b}, dextents<int, 2>, tensor_inline> tb((device {b}*)b, dextents<int, 2>({bx}, {by}));
   tensor<device int, dextents<int, 2>, tensor_inline> td(d, dextents<int, 2>({n}, {m}));
-  constexpr auto desc = matmul2d_descriptor({m}, {n}, {k}, {ta}, {tb}, false, matmul2d_descriptor::mode::{mode});
+  constexpr auto desc = matmul2d_descriptor({m}, {n}, {dk}, {ta}, {tb}, false, matmul2d_descriptor::mode::{mode});
   matmul2d<desc, {scope}> op;
   op.run(ta, tb, td);
 }}
@@ -238,7 +242,8 @@ kernel void f32_u4(device uchar* a, device uchar* b, device int* d) {
 
 def kernel_source():
     return NIBBLES + "".join(KERNEL.format(
-        name=name, m=m, n=n, k=k, a="uchar" if e == "uint4b_format" else e, b=e, ta="true" if ta else "false",
+        name=name, m=m, n=n, dk="dynamic_length_v<int>" if name.startswith("rt_") else k,
+        a="uchar" if e == "uint4b_format" else e, b=e, ta="true" if ta else "false",
         tb="true" if tb else "false", ax=m if ta else k, ay=k if ta else m, bx=k if tb else n, by=n if tb else k,
         mode="multiply_accumulate" if acc else "multiply",
         scope="execution_simdgroup" if sg == 1 else f"execution_simdgroups<{sg}>")

@@ -5,9 +5,10 @@ The kernels run on this machine, one call per lane, and check two things for eve
 lanes each element of the tile is named exactly once, and the value matmul2d::run left in c[i] is the product at the place the
 index names. A kernel that applies a bias, a scale or a mask through the index depends on both.
 
-SPIR-V side: cases/coopmat_int8.cl compiles i8_scale_index, which uses the index, through the patched clspv
-(test_coopmat_int8.py). SPV_KHR_cooperative_matrix leaves the order of a matrix's components to the implementation, so the
-index is only defined for the per-lane path; that kernel must not contain a cooperative matrix.
+SPIR-V side: SPV_KHR_cooperative_matrix leaves the order of a matrix's components to the implementation, so an index never names
+a matrix component. With 8-bit operands a kernel that uses it stays per lane: cases/coopmat_int8.cl compiles i8_scale_index
+through the patched clspv, and it must not contain a cooperative matrix (test_coopmat_int8.py). With f32 or bfloat operands
+the tile may be multiplied as a matrix and handed to the lanes through memory (test_coopmat_bf16_tile.py).
 
 None of this is a GPU run. Needs CLANG and a C++ compiler.
 """

@@ -1,4 +1,4 @@
-// Case 9 (int8 matmul2d): 8-bit operands into int32 through mpp::tensor_ops, compiled with M2V_DEFS=-DM2V_MPP_COOPMAT_I8 so
+// Case 10 (int8 matmul2d): 8-bit operands into int32 through mpp::tensor_ops, compiled with M2V_DEFS=-DM2V_MPP_COOPMAT_I8 so
 // each 16x16 tile stays in one cooperative matrix (docs/coopmat-shapes.md). The first three kernels take that path.
 //   i8_group128_acc  int8, one simdgroup, 16x32 tile, K = 128 (one weight-quantization group), B stored [N, K], accumulate
 //   u8_rows_x2       uint8, 32x16 over two simdgroups, one 16-row slab each
