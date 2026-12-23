@@ -325,9 +325,11 @@ METAL_FUNC bool isnan(bfloat x) { return ::isnan((float)x); }
 METAL_FUNC bool isinf(bfloat x) { return ::isinf((float)x); }
 METAL_FUNC bool isfinite(bfloat x) { return ::isfinite((float)x); }
 // Read from the bits, so that -0.0 and a negative NaN count and no fast-math pass can fold the test.
-METAL_FUNC bool signbit(float x) { return (as_uint(x) >> 31) != 0u; }
-METAL_FUNC bool signbit(half x) { return signbit((float)x); }
-METAL_FUNC bool signbit(bfloat x) { return signbit((float)x); }
+// A template, like isnan above: OpenCL has a signbit of its own for float and half, and a plain function here would
+// make the unqualified call ambiguous (`signbit(v)` in TensorFold's kernels). Against a template the builtin is the
+// better match and wins; `metal::signbit(v)` (MLX's fp4.h) names this one, and so does any call on a bfloat, for
+// which OpenCL has none.
+template <typename T> METAL_FUNC bool signbit(T x) { return (as_uint((float)x) >> 31) != 0u; }
 // Metal's math on bfloat returns bfloat. Compute in float and narrow round-to-nearest-even; the OpenCL
 // builtins under the templates above have no bfloat overload, so ::N(bfloat) is ambiguous.
 // Apple's library has none of these overloads, so kernels define their own in namespace metal (MLX's custom
