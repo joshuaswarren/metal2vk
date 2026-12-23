@@ -182,6 +182,10 @@ jobs:
         env:
           M2V_REQUIRE_E2E: 1  # a missing tool fails here instead of skipping
         run: python3 -m unittest discover -s tools/tests -p test_mlx_elementwise.py -v
+      - name: NAX kernels against NumPy, whole threadgroups, bit for bit (on the CPU, not a GPU)
+        env:
+          M2V_REQUIRE_E2E: 1
+        run: python3 -m unittest discover -s tools/tests -p test_mlx_nax.py -v
       - name: Compile the entries of the MLX floor
         env:
           M2V_DEFS: -DM2V_MLX_TREE

@@ -74,6 +74,7 @@ extern "C" void run(unsigned nx, unsigned ny, unsigned nz, void** a) {
 
 class Kernel:
     """One kernel of a .metal file: a valid module, and the IR clspv made it from as a library for this machine."""
+    runtime = RUNTIME
 
     def __init__(self, msl, name, td):
         row, paths = m2v_sweep.compile_entry(msl, name=name, outdir=td, include_dirs=[])
@@ -87,7 +88,7 @@ class Kernel:
         base = pathlib.Path(td) / f"host_{name}"
         base.with_suffix(".ll").write_text(ir)
         n = len(self.args)
-        base.with_suffix(".cpp").write_text(RUNTIME.replace("@NAME@", name).replace("@PARAMS@", ", ".join(["void*"] * n)).replace(
+        base.with_suffix(".cpp").write_text(self.runtime.replace("@NAME@", name).replace("@PARAMS@", ", ".join(["void*"] * n)).replace(
             "@ARGS@", ", ".join(f"a[{i}]" for i in range(n))))
         obj, lib = base.with_suffix(".o"), base.with_suffix(".so")
         for cmd in ([m2v_sweep.CLANG, "--target=x86_64-unknown-linux-gnu", "-mf16c", "-O1", "-ffp-contract=off", "-fPIC", "-w", "-x", "ir", "-c",
@@ -339,6 +340,8 @@ class Shim(HostRun):
 
 class Kernels(HostRun):
     defs = ("-DM2V_MLX_TREE",)
+    FILES = ("binary", "binary_two", "unary", "ternary", "copy")
+    kernel_class = Kernel
 
     @classmethod
     def setUpClass(cls):
@@ -349,7 +352,7 @@ class Kernels(HostRun):
         cls.work = cls.dir / "work"
         cls.work.mkdir()
         with mock.patch.dict(os.environ, CLANG=m2v_sweep.CLANG):
-            _, bad = mlx_core_run.expand(pathlib.Path(src).resolve(), cls.work, only={f"{f}.metal" for f in ("binary", "binary_two", "unary", "ternary", "copy")})
+            _, bad = mlx_core_run.expand(pathlib.Path(src).resolve(), cls.work, only={f"{f}.metal" for f in cls.FILES})
         if bad:
             raise AssertionError(bad)
 
@@ -357,7 +360,7 @@ class Kernels(HostRun):
         """cases: (kernel name, function(kernel) that runs it and compares)."""
         msl = self.work / f"{family}.metal.metal"
         with cf.ThreadPoolExecutor(os.cpu_count() or 2) as ex:
-            built = [(name, body, ex.submit(Kernel, msl, name, self.dir)) for name, body in cases]
+            built = [(name, body, ex.submit(self.kernel_class, msl, name, self.dir)) for name, body in cases]
             for name, body, k in built:
                 with self.subTest(kernel=name):
                     body(k.result())

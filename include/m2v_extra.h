@@ -281,6 +281,9 @@ template <typename T> METAL_FUNC T __metal_fmax3(T x, T y, T z, int) { return ::
 template <typename T> METAL_FUNC T __metal_fmin3(T x, T y, T z, int) { return ::fmin(::fmin(x, y), z); }
 template <typename T> METAL_FUNC T __metal_fmedian3(T x, T y, T z, int) { return __metal_fmax(__metal_fmin(x, y, 0), __metal_fmin(__metal_fmax(x, y, 0), z, 0), 0); }
 METAL_FUNC uint __metal_get_thread_index_in_simdgroup() { return get_sub_group_local_id(); }
+// The argument is a type tag: the result has its type (MLX's steel NAX headers pass ushort()).
+METAL_FUNC ushort __metal_get_thread_index_in_simdgroup(ushort) { return (ushort)get_sub_group_local_id(); }
+METAL_FUNC uint __metal_get_thread_index_in_simdgroup(uint) { return get_sub_group_local_id(); }
 METAL_FUNC uint __metal_get_simdgroup_size(ushort) { return get_sub_group_size(); }
 template <typename T> METAL_FUNC T __metal_simd_broadcast(T x, ushort l) { return simd_broadcast(x, l); }
 template <typename T> METAL_FUNC T __metal_simd_shuffle(T x, ushort l) { return simd_shuffle(x, l); }
@@ -412,6 +415,9 @@ template <typename T> METAL_FUNC T __metal_fmax3(T x, T y, T z, int) { return ::
 template <typename T> METAL_FUNC T __metal_fmin3(T x, T y, T z, int) { return ::fmin(::fmin(x, y), z); }
 template <typename T> METAL_FUNC T __metal_fmedian3(T x, T y, T z, int) { return __metal_fmax(__metal_fmin(x, y, 0), __metal_fmin(__metal_fmax(x, y, 0), z, 0), 0); }
 METAL_FUNC uint __metal_get_thread_index_in_simdgroup() { return get_sub_group_local_id(); }
+// The argument is a type tag: the result has its type (MLX's steel NAX headers pass ushort()).
+METAL_FUNC ushort __metal_get_thread_index_in_simdgroup(ushort) { return (ushort)get_sub_group_local_id(); }
+METAL_FUNC uint __metal_get_thread_index_in_simdgroup(uint) { return get_sub_group_local_id(); }
 METAL_FUNC uint __metal_get_simdgroup_size(ushort) { return get_sub_group_size(); }
 template <typename T> METAL_FUNC T __metal_simd_broadcast(T x, ushort l) { return simd_broadcast(x, l); }
 template <typename T> METAL_FUNC T __metal_simd_shuffle(T x, ushort l) { return simd_shuffle(x, l); }

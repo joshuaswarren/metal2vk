@@ -301,6 +301,10 @@ template <typename T> METAL_FUNC bool isfinite(T x) { return ::isfinite(x); }
 METAL_FUNC bool isnan(bfloat x) { return ::isnan((float)x); }
 METAL_FUNC bool isinf(bfloat x) { return ::isinf((float)x); }
 METAL_FUNC bool isfinite(bfloat x) { return ::isfinite((float)x); }
+// Read from the bits, so that -0.0 and a negative NaN count and no fast-math pass can fold the test.
+METAL_FUNC bool signbit(float x) { return (as_uint(x) >> 31) != 0u; }
+METAL_FUNC bool signbit(half x) { return signbit((float)x); }
+METAL_FUNC bool signbit(bfloat x) { return signbit((float)x); }
 // Metal's math on bfloat returns bfloat. Compute in float and narrow round-to-nearest-even; the OpenCL
 // builtins under the templates above have no bfloat overload, so ::N(bfloat) is ambiguous.
 // Apple's library has none of these overloads, so kernels define their own in namespace metal (MLX's custom
