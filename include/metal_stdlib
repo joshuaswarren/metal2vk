@@ -192,6 +192,10 @@ typedef vec<half, 4> packed_half4;
 typedef __bf16 bfloat;
 #else
 #define M2V_BFLOAT_STRUCT 1
+// The bits of a float narrowed to nearest even. A NaN has to skip the rounding add, which carries a payload of ones into the sign.
+constexpr METAL_FUNC ushort m2v_bf_bits(uint u) {
+  return (u & 0x7FFFFFFFu) > 0x7F800000u ? (ushort)0x7FC0 : (ushort)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
 // Storage struct on older clangs. Both implicit conversions (float->bfloat ctor, bfloat->float operator) mean
 // `c ? bfloat : float` is ambiguous here - the conditional rule needs the real type above.
 struct bfloat {
@@ -199,10 +203,8 @@ struct bfloat {
   METAL_FUNC bfloat() = default;
   // constexpr: MLX's complex.h evaluates complex arithmetic on bfloat16_t in static_asserts (mlx-core);
   // __builtin_bit_cast is constant-evaluable, as_uint/as_float are not.
-  constexpr METAL_FUNC bfloat(float f)
-      : bits((__builtin_bit_cast(uint, f) + 0x7fffu + ((__builtin_bit_cast(uint, f) >> 16) & 1u)) >> 16) {}
-  constexpr METAL_FUNC bfloat(float f) __constant
-      : bits((__builtin_bit_cast(uint, f) + 0x7fffu + ((__builtin_bit_cast(uint, f) >> 16) & 1u)) >> 16) {}
+  constexpr METAL_FUNC bfloat(float f) : bits(m2v_bf_bits(__builtin_bit_cast(uint, f))) {}
+  constexpr METAL_FUNC bfloat(float f) __constant : bits(m2v_bf_bits(__builtin_bit_cast(uint, f))) {}
   template <typename U> METAL_FUNC bfloat(U v) : bfloat((float)v) {}
   constexpr METAL_FUNC operator float() const { return __builtin_bit_cast(float, (uint)bits << 16); }
   constexpr METAL_FUNC operator float() const __constant { return __builtin_bit_cast(float, (uint)bits << 16); }
@@ -267,7 +269,12 @@ METAL_FUNC void simdgroup_barrier(mem_flags) { sub_group_barrier(CLK_LOCAL_MEM_F
 
 // ---- scalar math ----
 template <typename T> METAL_FUNC T abs(T x) { return x < T(0) ? T(-x) : x; }
-template <> METAL_FUNC float abs<float>(float x) { return fabs(x); }
+// The comparison keeps the sign of -0.0, so every float type clears the sign bit instead.
+template <> METAL_FUNC float abs<float>(float x) { return ::fabs(x); }
+template <> METAL_FUNC half abs<half>(half x) { return ::fabs(x); }
+template <> METAL_FUNC bfloat abs<bfloat>(bfloat x) { return (bfloat)::fabs((float)x); }
+template <int N> METAL_FUNC vec<float, N> abs(vec<float, N> x) { return ::fabs(x); }
+template <int N> METAL_FUNC vec<half, N> abs(vec<half, N> x) { return ::fabs(x); }
 template <typename T> METAL_FUNC T fma(T a, T b, T c) { return ::fma(a, b, c); }
 template <typename T> METAL_FUNC T copysign(T a, T b) { return ::copysign(a, b); }
 template <typename T> METAL_FUNC T max(T a, T b) { return a > b ? a : b; }
@@ -285,13 +292,15 @@ template <typename T, typename C> METAL_FUNC T select(T f, T t, C cond) { return
 template <typename V> METAL_FUNC auto dot(V a, V b) { return ::dot(a, b); }
 #define M2V_MATH1(N) template <typename T> METAL_FUNC T N(T x) { return ::N(x); }
 M2V_MATH1(exp) M2V_MATH1(exp2) M2V_MATH1(log) M2V_MATH1(log2) M2V_MATH1(sqrt) M2V_MATH1(rsqrt) M2V_MATH1(tanh)
-M2V_MATH1(sin) M2V_MATH1(cos) M2V_MATH1(floor) M2V_MATH1(ceil) M2V_MATH1(round) M2V_MATH1(trunc) M2V_MATH1(fabs)
+M2V_MATH1(sin) M2V_MATH1(cos) M2V_MATH1(floor) M2V_MATH1(ceil) M2V_MATH1(round) M2V_MATH1(rint) M2V_MATH1(trunc) M2V_MATH1(fabs)
 template <typename T> METAL_FUNC T pow(T x, T y) { return ::pow(x, y); }
 template <typename T> METAL_FUNC bool isnan(T x) { return ::isnan(x); }
 template <typename T> METAL_FUNC bool isinf(T x) { return ::isinf(x); }
+template <typename T> METAL_FUNC bool isfinite(T x) { return ::isfinite(x); }
 // The OpenCL builtins are overloaded per float type; a real bfloat argument matches several of them.
 METAL_FUNC bool isnan(bfloat x) { return ::isnan((float)x); }
 METAL_FUNC bool isinf(bfloat x) { return ::isinf((float)x); }
+METAL_FUNC bool isfinite(bfloat x) { return ::isfinite((float)x); }
 // Metal's math on bfloat returns bfloat. Compute in float and narrow round-to-nearest-even; the OpenCL
 // builtins under the templates above have no bfloat overload, so ::N(bfloat) is ambiguous.
 // Apple's library has none of these overloads, so kernels define their own in namespace metal (MLX's custom
@@ -302,10 +311,33 @@ METAL_FUNC bool isinf(bfloat x) { return ::isinf((float)x); }
 #define M2V_MATH1_BF(N) template <int = 0> METAL_FUNC bfloat N(bfloat x) { return (bfloat)::N((float)x); }
 M2V_MATH1_BF(exp) M2V_MATH1_BF(exp2) M2V_MATH1_BF(log) M2V_MATH1_BF(log2) M2V_MATH1_BF(sqrt) M2V_MATH1_BF(rsqrt)
 M2V_MATH1_BF(tanh) M2V_MATH1_BF(sin) M2V_MATH1_BF(cos) M2V_MATH1_BF(floor) M2V_MATH1_BF(ceil) M2V_MATH1_BF(round)
-M2V_MATH1_BF(trunc) M2V_MATH1_BF(fabs)
+M2V_MATH1_BF(rint) M2V_MATH1_BF(trunc) M2V_MATH1_BF(fabs)
 #undef M2V_MATH1_BF
 template <int = 0> METAL_FUNC bfloat pow(bfloat x, bfloat y) { return (bfloat)::pow((float)x, (float)y); }
 #endif
+
+// static_cast between half and bfloat, which clang refuses (sweep/m2v_sweep.py routes the spelled casts here). float holds every
+// value of both types, so only the final narrowing rounds. Every other source type keeps its own direct conversion.
+template <typename T> METAL_FUNC constexpr bfloat m2v_to_bfloat(T x) { return static_cast<bfloat>(x); }
+METAL_FUNC constexpr bfloat m2v_to_bfloat(half x) { return static_cast<bfloat>(static_cast<float>(x)); }
+template <typename T> METAL_FUNC constexpr half m2v_to_half(T x) { return static_cast<half>(x); }
+METAL_FUNC constexpr half m2v_to_half(bfloat x) { return static_cast<half>(static_cast<float>(x)); }
+template <typename To, typename From> METAL_FUNC constexpr To m2v_cast(From x) {
+  if constexpr (is_same_v<To, bfloat>) return m2v_to_bfloat(x);
+  else if constexpr (is_same_v<To, half>) return m2v_to_half(x);
+  else return static_cast<To>(x);
+}
+
+// Metal 3.2 logging: Vulkan has no log stream to write to, so a logger accepts every call and does nothing.
+struct os_log {
+  constexpr os_log(__constant const char*, __constant const char*) __constant {}
+  constexpr os_log(__constant const char*, __constant const char*) {}
+#define M2V_LOG(N) \
+  template <typename... A> METAL_FUNC void N(__constant const char*, A...) const {} \
+  template <typename... A> METAL_FUNC void N(__constant const char*, A...) const __constant {}
+  M2V_LOG(log) M2V_LOG(log_debug) M2V_LOG(log_info) M2V_LOG(log_error) M2V_LOG(log_fault)
+#undef M2V_LOG
+};
 
 namespace fast {
 METAL_FUNC float exp(float x) { return native_exp(x); }
@@ -345,6 +377,12 @@ METAL_FUNC float rsqrt(float x) {
 }
 METAL_FUNC float tanh(float x) { return ::tanh(x); }
 METAL_FUNC float pow(float x, float y) { return ::pow(x, y); }
+METAL_FUNC float atan2(float y, float x) { return ::atan2(y, x); }
+#define M2V_PRECISE1(N) METAL_FUNC float N(float x) { return ::N(x); }
+M2V_PRECISE1(sin) M2V_PRECISE1(cos) M2V_PRECISE1(tan) M2V_PRECISE1(asin) M2V_PRECISE1(acos) M2V_PRECISE1(atan)
+M2V_PRECISE1(sinh) M2V_PRECISE1(cosh) M2V_PRECISE1(asinh) M2V_PRECISE1(acosh) M2V_PRECISE1(atanh)
+M2V_PRECISE1(log2) M2V_PRECISE1(log10)
+#undef M2V_PRECISE1
 } // namespace precise
 
 // ---- simdgroup (subgroup) operations ----

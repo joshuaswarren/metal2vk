@@ -18,6 +18,7 @@ env:
   CLSPV_SHA: f2b01dd6dce7058585eb4bcdb5326997cfeebfd4
   UZU_SHA: c92723bdc04e40f55286de458a457172ce62c5b6
   TF_SHA: f8fe17d24629aedabf90bbf78279dd776e6d62e7
+  MLX_SHA: 1f8e74e3f12f31365464a6867c6579f0e9b29d85  # the pin of sweep/mlx-core/README.md
   # What the clspv job caches; the restores must name the same paths. The SPIRV-Tools of the clspv checkout come along because
   # the packaged spirv-val of ubuntu-24.04 (2025.1) is older than SPV_KHR_bfloat16 support (2025.2).
   CLSPV_CACHE: |
@@ -52,6 +53,8 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_multidimensional_index.py -v
           python3 -m unittest discover -s tools/tests -p test_h1_scan.py -v
           python3 -m unittest discover -s tools/tests -p test_simd_vote.py -v
+      - name: MLX elementwise source rewrites (the layers that compile run in the mlx-core job)
+        run: python3 -m unittest discover -s tools/tests -p test_mlx_elementwise.py -v
       - name: Host tools CPU-only tests
         run: |
           python3 -m unittest discover -s host/tools -p test_corpus_metrics.py -v
@@ -138,6 +141,47 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_multidimensional_index.py -v
           python3 -m unittest discover -s tools/tests -p test_h1_scan.py -v
           python3 -m unittest discover -s tools/tests -p test_simd_vote.py -v
+
+  # MLX's own library kernels at a pinned commit. The whole library has 17,301 entries, hours of compiling, so the floor lists a
+  # part: every op, shape and type of the elementwise families at least once, and a few entries of other families that compile.
+  mlx-core:
+    needs: clspv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CLANG: clang-23
+      OPT: opt-23
+      CLSPV: ${{ github.workspace }}/clspv/build/bin/clspv
+      SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+      MLX_SRC: ${{ github.workspace }}/mlx
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CLSPV_CACHE }}
+          key: clspv-${{ hashFiles('clspv-patches/**') }}-f2b01dd6
+          fail-on-cache-miss: true
+      - name: Toolchain
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm23.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-23 llvm-23 g++ python3 python3-numpy
+      - name: Kernel sources
+        run: git clone -q --filter=blob:none https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout -q "$MLX_SHA"
+      - name: Elementwise kernels against NumPy, bit for bit (on the CPU, not a GPU)
+        env:
+          M2V_REQUIRE_E2E: 1  # a missing tool fails here instead of skipping
+        run: python3 -m unittest discover -s tools/tests -p test_mlx_elementwise.py -v
+      - name: Compile the entries of the MLX floor
+        env:
+          M2V_DEFS: -DM2V_MLX_TREE
+          M2V_CACHE_DIR: ${{ github.workspace }}/m2v-cache
+        run: |
+          python3 sweep/mlx-core/mlx_core_run.py --mlx "$MLX_SRC" --work mlx-work --out mlx-out --jobs "$(nproc)" \
+            --floor sweep/mlx-core/coverage-floor.txt
+      - name: MLX coverage gate
+        run: python3 sweep/check_coverage.py mlx-out/ci.json --floor sweep/mlx-core/coverage-floor.txt
 
   sweep:
     needs: clspv
