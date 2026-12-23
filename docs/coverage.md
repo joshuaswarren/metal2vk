@@ -78,12 +78,17 @@ Of the 212 valid modules, 163 use subgroup instructions. 21 reach `matmul2d`. 6 
 
 The three `simdgroup_matrix` kernels of `qwen3_5/fused.metal` multiply in cooperative matrices too.
 
+`coherent(device)` on a buffer was the first error of 36 entries (`qwen4/moe_exl3_nax_fused.metal`). 5 more use it
+(`moe_route_group_nax16.metal`) and failed on another error first. The shim and the sweep now read it (see "Device coherence" in [how-it-works.md](how-it-works.md)).
+No entry becomes valid by that alone: all 41 stop at a later error, which the table counts. The 36 keep device addresses in a struct, the
+largest class below. In the opt-in 64-bit mode (`M2V_PSB_CASES=qwen4_moe_exl3`) 34 of the 36 give valid SPIR-V, but a module of that mode
+has no buffer variable to decorate, so it does not state the coherence the kernels rely on.
+
 The other 181 entries, by first error:
 
 | entries | first error | where the fix is |
 |---|---|---|
-| 36 | `coherent(device)` on a buffer (`qwen4/moe_exl3_nax_fused.metal`): the shim does not know the qualifier | shim and driver |
-| 33 | clspv: no SPIR-V type for a private array or struct of pointers (`qwen4/moe_exl3_nax.metal`, `moe_exl3.metal` and five more files) | IR pre-pass or clspv |
+| 69 | clspv: no SPIR-V type for a private array or struct of pointers (`qwen4/moe_exl3_nax_fused.metal`, `moe_exl3_nax.metal`, `moe_exl3.metal` and five more files) | IR pre-pass or clspv |
 | 21 | a struct copied out of `constant` memory, by value or as `const Slot s = SLOTS[i];`: the copy constructor cannot bind it (`qwen4/q8_proj.metal`, `bf16_proj.metal`, `inkling2_exl3/dflash2_fuse_b.metal`) | driver source pass |
 | 17 | clspv gives up on a pointer rewrite (`qwen4/safetensors_moe.metal`, `safetensors_moe_fp8.metal`, the tfq6 files of `zig/src/families/qwen4`) | clspv |
 | 10 | `packed_ushort4` | shim |
@@ -91,7 +96,7 @@ The other 181 entries, by first error:
 | 9 | `frag<bfloat>(a, b)`: excess elements in scalar initializer (`inkling2_exl3/fp8_fused_nax.metal`) | shim |
 | 7 | spirv-val: the result type of an `OpPtrAccessChain` does not match (the tfq6 files of `zig/src/families/qwen4`) | clspv |
 | 6 | a Metal 4 tensor diagnostic that the driver reports as refused (`qwen4/int8_exl3_prefill.metal`, `gdn_chunk_nax.metal`) | not diagnosed |
-| 5 | `program scope variable must reside in global or constant address space` (`moe_route_group_nax16.metal`) | not diagnosed |
+| 5 | a `threadgroup` variable with an initializer, declared in the kernel body (`moe_route_group_nax16.metal`) | driver source pass |
 | 4 | `?:` between a device vector and a thread vector (`bfloat4`) | shim or driver source pass |
 | 4 | spirv-val: loop header with more than one back edge | clspv |
 | 4 | the literal suffix of `0.0bf` (`inkling2_exl3/loop_prefill_fuse.metal`) | driver source pass |

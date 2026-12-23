@@ -500,6 +500,12 @@ class FrontDoor(unittest.TestCase):
         }""")
         self.assertEqual(row["coherent"], {"args": ["stamp"], "module": "not expressed: coherent(system) has no counterpart in a Vulkan module"})
 
+    def test_group_coherence_is_the_default_and_marks_nothing(self):
+        row = self.row_of("""kernel void k(coherent(group) device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+          out[tid] = tid;
+        }""")
+        self.assertNotIn("coherent", row)
+
     def test_a_kernel_without_the_qualifier_has_no_such_field(self):
         row = self.row_of("kernel void k(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { out[tid] = tid; }")
         self.assertNotIn("coherent", row)
