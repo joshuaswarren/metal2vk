@@ -353,6 +353,40 @@ def builtin_collisions(text):
     return DOT_DEF.sub(lambda m: m.group(1) + "m2v_dot" + m.group(2), text)
 
 
+FLOAT_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+|'
+                           r"0[xX][0-9a-fA-F]*\.?[0-9a-fA-F]*[pP][+-]?\d+)(?![\w.])")
+
+
+def float_literals(text):
+    """A floating literal without a suffix is a float in Metal, which has no double, and a double in C++ for OpenCL: `x * 0.1`
+    would be a double product, rounded to float afterwards. Give it the suffix. Clang's -cl-single-precision-constant is not
+    enough: it is an implicit cast, and instantiating a template drops it."""
+    return FLOAT_LITERAL.sub(lambda m: m.group(1) + "f" if m.group(1) else m.group(0), text)
+
+
+# `constant` already implies const in Metal; `const constant char*` says it twice and stays as it is.
+CONSTANT_CHAR_PTR = re.compile(r"(?<!const )\bconstant\s+char(\s*\*)")
+NARROW_CAST = re.compile(r"\bstatic_cast<\s*(bfloat16_t|bfloat|float16_t|half)\s*>\s*\(")
+# `template <typename U, typename T> inline U cast_to(T val) { return static_cast<U>(val); }`: the types are not spelled at the cast.
+CAST_HELPER = re.compile(r"(\btemplate\s*<\s*typename\s+(\w+)\s*,\s*typename\s+(\w+)\s*>\s*inline\s+\2\s+\w+\s*\(\s*\3\s+(\w+)\s*\)\s*\{"
+                         r"\s*return\s+)static_cast<\s*\2\s*>(\s*\(\s*\4\s*\)\s*;\s*\})")
+BRACED_LOC = re.compile(r"\b(elem_to_loc(?:_\d_nd)?\s*(?:<[^<>]*>)?\s*\(\s*)\{([^{}]*)\}")
+
+
+def mlx_elementwise_spellings(text):
+    """Three Metal spellings C++ for OpenCL does not accept, all met in MLX's elementwise kernels:
+    - a `constant char*` points to const, so it takes a string literal (MLX's os_log constructor and log calls). Clang's
+      __constant does not imply const; spell it.
+    - half and bfloat convert to each other. Clang refuses the cast in either direction; metal::m2v_to_bfloat and
+      m2v_to_half go through float, which holds both exactly, so the value is rounded once.
+    - a braced list initializes a vector parameter: elem_to_loc({N * index.x, index.y, index.z}, ...). An OpenCL vector
+      parameter takes no list; these helpers' only list-shaped argument is the uint3 position, so name it."""
+    text = CONSTANT_CHAR_PTR.sub(r"constant const char\1", text)
+    text = BRACED_LOC.sub(r"\1uint3(\2)", text)
+    text = CAST_HELPER.sub(r"\1metal::m2v_cast<\2>\5", text)
+    return NARROW_CAST.sub(lambda m: "metal::m2v_to_%s(" % ("bfloat" if m.group(1).startswith("bfloat") else "half"), text)
+
+
 def program_const_values(text):
     """A program-scope `constant constexpr Struct NAME = {...};` (TensorFold's sampling constants) cannot be passed by
     value: the class copy constructor takes an unqualified reference and a __constant lvalue cannot bind to it. Turn
@@ -538,6 +572,28 @@ def tparam_names(inner):
         m = re.search(r"\(\s*\*\s*(\w+)\s*\)\s*\(", p)
         names.append(m.group(1) if m else p)
     return names
+
+
+TPARAM_DEFAULT = re.compile(r"(\S.*?)\s+(\w+)\s*=(?!=)\s*(.+)$", re.DOTALL)
+
+
+def bind_targs(inner, targs):
+    """{template parameter: argument text}. A parameter past the last given argument takes its own default, as in C++, with
+    the parameters before it filled in: MLX instantiates `template <..., int N = 1, typename IdxT = int64_t>` kernels with
+    three arguments. An unnamed parameter (`typename = void`) binds nothing."""
+    args = split_top(targs)
+    unnamed = BUILTIN_TYPES | {"typename", "class"}  # tparam_names has nothing better to call these
+    vals = {n: a for n, a in zip(tparam_names(inner), args) if n not in unnamed}
+    for p in split_top(inner)[len(args):]:
+        m = TPARAM_DEFAULT.match(p.strip())
+        if not m or m.group(2) in unnamed:
+            continue
+        value = subst(m.group(3).strip(), vals)
+        is_type = re.search(r"\b(typename|class)$", m.group(1))
+        if not is_type and re.search(r"[-+*/%|&^?<>=!~]", re.sub(r"<[^<>]*>", "", value)):
+            value = f"({value})"  # the text lands inside larger expressions
+        vals[m.group(2)] = value
+    return vals
 
 
 HOST_RE = re.compile(r"\btemplate\s*\[\[\s*host_name\s*\(\s*((?:\"[^\"]*\"\s*)+)\)\s*\]\]\s*(?:\[\[\s*kernel\s*\]\]|\bkernel\b)\s*"
@@ -827,8 +883,7 @@ def build_source(text0, blanked, entry, kname, targs, others=()):
     """-> (source text for the clang TU, wrapper source, params) or (None, None, params) when unsupported."""
     th = entry["tmpl"]
     names = tparam_names(th[1]) if th else []
-    args = split_top(targs) if targs else []
-    vals = dict(zip(names, args))
+    vals = bind_targs(th[1], targs) if th and targs else {}
     if entry["style"] == "attr":
         return build_inplace(text0, blanked, entry, kname, targs, others)
     members, tg_edits = hoist_threadgroup(blanked, entry)
@@ -897,8 +952,7 @@ def build_inplace(text0, blanked, entry, kname, targs, others):
     """Attribute-style entry -> a real __kernel function (template arguments substituted textually; nested-scope threadgroup
     declarations move to kernel scope, which OpenCL requires). Returns (source, "", params) or (None, None, params)."""
     th = entry["tmpl"]
-    names = tparam_names(th[1]) if th else []
-    vals = dict(zip(names, split_top(targs))) if targs else {}
+    vals = bind_targs(th[1], targs) if th and targs else {}
     tg, grp, thr, ax = [0], [0], [0], [0]
     params = [classify(subst(raw, vals), tg, grp, thr, ax) for raw in split_top(entry["params"])]
     for p in params:
@@ -1645,7 +1699,8 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     if mentions_mpp(src_path, include_dirs):
         pre += '#include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"\n'
     cl.write_text(pre + VEC_ALIASES + class_conditional_operands(program_const_values(identity_deduction(vec_ctor_calls(
-        uzu_compat(builtin_collisions(function_constant_defaults(norm_decls(strip_annotate(src))))))))) + '\n#line 1 "m2v-wrapper"\n' + wsrc)
+        uzu_compat(builtin_collisions(function_constant_defaults(mlx_elementwise_spellings(float_literals(norm_decls(strip_annotate(src))))))))))) +
+        '\n#line 1 "m2v-wrapper"\n' + wsrc)
     ll = d / "ll" / (tag + ".ll")
     ll.parent.mkdir(parents=True, exist_ok=True)
     cmd = [CLANG, "--target=" + ("spir64" if psb_case(tag) else "spir"), "-x", "cl", "-cl-std=clc++2021", "-Xclang", "-finclude-default-header",
