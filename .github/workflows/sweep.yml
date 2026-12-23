@@ -199,7 +199,9 @@ jobs:
         run: python3 sweep/m2v_sweep.py out --set all --jobs "$(nproc)" --tag ci
 
       - name: Coverage gate
-        run: python3 sweep/check_coverage.py out/ci.json | tee coverage.txt
+        run: |
+          set -o pipefail  # without it the step takes tee's exit status, and a lost entry passes
+          python3 sweep/check_coverage.py out/ci.json | tee coverage.txt
 
       - name: Parity harness dry run
         run: |
