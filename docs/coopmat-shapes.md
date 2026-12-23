@@ -127,7 +127,8 @@ These stay on the per-lane path, with the same results:
 
 A kernel behind `#if __METAL_VERSION__ >= 400` needs `M2V_DEFS="-D__METAL_VERSION__=400 -DM2V_MPP_COOPMAT"`; without
 the version the sweep and `tools/m2v-compile` see no entry point in it. The modules need the
-`shaderBFloat16CooperativeMatrix` feature, and a spirv-val from SPIRV-Tools 2025.2 or later to check them.
+`shaderBFloat16CooperativeMatrix` feature. Checking and reflecting them needs SPIRV-Tools 2025.2 or later, which is newer
+than Ubuntu 24.04's package: `SPIRV_VAL` and `SPIRV_DIS` name the tools to use when the ones on `PATH` are older.
 
 tools/tests/test_coopmat_bf16_tile.py runs both paths on the CPU against a reference and compiles
 `cases/coopmat_bf16_tile.cl`, which has the structure of the Qwen4 kernel, through the patched clspv. No device run and

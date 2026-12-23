@@ -247,9 +247,17 @@ class EndToEnd(unittest.TestCase):
 
     def test_a_metal_4_guarded_kernel_compiles_through_the_cli(self):
         env = dict(os.environ, M2V_DEFS="-D__METAL_VERSION__=400 -DM2V_MPP_COOPMAT")
-        for var, name in (("CLANG", "clang"), ("OPT", "opt"), ("CLSPV", "clspv"), ("SPIRV_VAL", "spirv-val")):
+        for var, name in (("CLANG", "clang"), ("OPT", "opt"), ("CLSPV", "clspv"), ("SPIRV_VAL", "spirv-val"),
+                          ("SPIRV_DIS", "spirv-dis")):
             env[var] = harness.tool(var, name)
         with tempfile.TemporaryDirectory() as td:
+            # a packaged SPIRV-Tools too old for bfloat16 comes first on PATH: the variables must win
+            for name in ("spirv-val", "spirv-dis"):
+                old = pathlib.Path(td) / "old" / name
+                old.parent.mkdir(exist_ok=True)
+                old.write_text("#!/bin/sh\necho 'error: Invalid capability operand: 5116' >&2\nexit 1\n")
+                old.chmod(0o755)
+            env["PATH"] = os.pathsep.join([str(pathlib.Path(td) / "old"), env["PATH"]])
             # m2v-compile reads every file under the kernel's directory and its parent: keep both inside td, not /tmp itself
             src, out = pathlib.Path(td) / "tree/kernels/guarded.metal", pathlib.Path(td) / "out"
             src.parent.mkdir(parents=True)

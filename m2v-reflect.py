@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Dump the kernels in a clspv-produced SPIR-V module as JSON, read from the embedded NonSemantic.ClspvReflection records.
-Usage: m2v-reflect.py MODULE.spv > MODULE.json      (needs spirv-dis from SPIRV-Tools)
+Usage: m2v-reflect.py MODULE.spv > MODULE.json      (needs spirv-dis from SPIRV-Tools: $SPIRV_DIS, else on PATH)
 The runner contract (set 0, binding = argument order; POD arguments in push constants after the offsets block; workgroup size
 in spec constants 0 to 2) is described per kernel so a host does not need to parse SPIR-V itself."""
 import json
+import os
 import re
 import subprocess
 import sys
 
-dis = subprocess.run(["spirv-dis", "--no-header", sys.argv[1]], capture_output=True, text=True, check=True).stdout
+dis = subprocess.run([os.environ.get("SPIRV_DIS", "spirv-dis"), "--no-header", sys.argv[1]],
+                     capture_output=True, text=True, check=True).stdout
 strings = {}
 consts = {}
 for ln in dis.splitlines():
