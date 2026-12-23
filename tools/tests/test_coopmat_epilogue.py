@@ -201,11 +201,17 @@ kernel void {name}(device float* a, device float* b, device float* d, device flo
 """
 
 
+# clang predeclares the shuffle for SPIR targets only; the header names it for cooperative sources, unused here
+SHIM_HEAD = """float sub_group_shuffle(float, uint);
+#include "metal_stdlib"
+#include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"
+using namespace metal;
+using namespace mpp::tensor_ops;
+"""
+
+
 def kernel_source():
-    # clang predeclares the shuffle for SPIR targets only; the header names it for cooperative sources, unused here
-    src = ["float sub_group_shuffle(float, uint);",
-           '#include "metal_stdlib"', '#include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"',
-           "using namespace metal;", "using namespace mpp::tensor_ops;"]
+    src = []
     for name, m, n, k, ta, tb, acc, bias, act, sg in KERNELS:
         src.append(KERNEL.format(
             name=name, m=m, n=n, k=k, ta="true" if ta else "false", tb="true" if tb else "false",
@@ -224,6 +230,7 @@ DRIVER = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 typedef unsigned uint;
 static uint lane, group;
 static int tiles;
@@ -235,10 +242,15 @@ float fabs(float x) { return x < 0 ? -x : x; }
 float fmax(float a, float b) { return a > b ? a : b; }
 float max(float a, float b) { return a > b ? a : b; }
 static float T[16][16];
+// Which invocation accesses an element is implementation-dependent, so reading a tile back after storing it is a race.
+static std::set<const float*> stored;
 #define EACH for (int r = 0; r < 16; r++) for (int c = 0; c < 16; c++)
 extern "C" {
 void m2v_cm16_zero() { std::memset(T, 0, sizeof T); }
-void m2v_cm16_load(const float* p, uint s) { EACH T[r][c] = p[r * s + c]; }
+void m2v_cm16_load(const float* p, uint s) {
+  if (stored.count(p)) { std::fputs("a tile was loaded after it was stored\n", stderr); std::exit(3); }
+  EACH T[r][c] = p[r * s + c];
+}
 void m2v_cm16_mma(const float* a, uint la, const float* b, uint lb, uint fl) {
   EACH for (int k = 0; k < 16; k++)
     T[r][c] += (fl & 1 ? a[k * la + r] : a[r * la + k]) * (fl & 2 ? b[c * lb + k] : b[k * lb + c]);
@@ -247,7 +259,7 @@ void m2v_cm16_bias(const float* p) { EACH T[r][c] += p[c]; }
 uint m2v_cm16_length() { return 256; }
 float m2v_cm16_get(uint i) { return T[i / 16][i % 16]; }
 void m2v_cm16_set(uint i, float v) { T[i / 16][i % 16] = v; }
-void m2v_cm16_store(float* p, uint s) { tiles++; EACH p[r * s + c] = T[r][c]; }
+void m2v_cm16_store(float* p, uint s) { tiles++; stored.insert(p); EACH p[r * s + c] = T[r][c]; }
 void m2v_matmul2d_f32(const float* a, uint la, const float* b, uint lb, float* d, uint ld, uint fl) {
   if (fl & 4) m2v_cm16_load(d, ld); else m2v_cm16_zero();
   m2v_cm16_mma(a, la, b, lb, fl);
@@ -271,37 +283,59 @@ int main(int argc, char** argv) {
 """
 
 
+def build_shim(td, kernels, driver):
+    """Compile kernels (SHIM_HEAD + kernel source) with and without the cooperative-matrix path; {path: executable}."""
+    clang, cxx = tool("CLANG", "clang"), tool("CXX", "c++")
+    (td / "k.cl").write_text(SHIM_HEAD + kernels)
+    (td / "driver.cpp").write_text(driver)
+    flags = ["--target=x86_64-unknown-linux-gnu", "-x", "cl", "-cl-std=clc++2021", "-Xclang", "-finclude-default-header",
+             "-cl-ext=-__opencl_c_generic_address_space", "-O1", "-fPIC", "-w", f"-I{ROOT / 'include'}"]
+    # a clang too old for the shim says nothing about these kernels
+    (td / "probe.cl").write_text(SHIM_HEAD)
+    r = subprocess.run([clang, *flags, "-fsyntax-only", str(td / "probe.cl")], capture_output=True, text=True, timeout=300)
+    if r.returncode and not os.environ.get("M2V_REQUIRE_E2E"):
+        raise unittest.SkipTest(f"{clang} cannot parse the shim:\n{r.stderr[-1000:]}")
+    built = {}
+    for path, defs in (("coopmat", ["-DM2V_MPP_COOPMAT"]), ("emulated", [])):
+        obj, exe = td / f"{path}.o", td / path
+        r = subprocess.run([clang, *flags, *defs, "-c", str(td / "k.cl"), "-o", str(obj)],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode:
+            raise AssertionError(f"the shim does not compile ({path}):\n{r.stderr[-3000:]}")
+        r = subprocess.run([cxx, "-O1", "-w", str(td / "driver.cpp"), str(obj), "-o", str(exe)],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode:
+            raise AssertionError(f"the driver does not link ({path}):\n{r.stderr[-3000:]}")
+        built[path] = exe
+    return built
+
+
+def compile_case(td, case):
+    """clang -> patched clspv -> spirv-val on cases/<case>.cl with the cooperative-matrix path on; the disassembly."""
+    clang, opt, clspv = tool("CLANG", "clang"), tool("OPT", "opt"), tool("CLSPV", "clspv")
+    val, dis = tool("SPIRV_VAL", "spirv-val"), tool("SPIRV_DIS", "spirv-dis")
+    env = dict(os.environ, CLANG=clang, OPT=opt, CLSPV=clspv, M2V_DEFS="-DM2V_MPP_COOPMAT",
+               UZU_ROOT=os.environ.get("UZU_ROOT", td),  # compile.sh insists on it; these cases do not use uzu
+               PATH=os.pathsep.join([str(pathlib.Path(val).parent), os.environ["PATH"]]))
+    log = subprocess.run(["bash", str(ROOT / "compile.sh"), td, case], env=env, capture_output=True, text=True, timeout=600)
+    spv = pathlib.Path(td) / f"{case}.spv"
+    if not (spv.exists() and spv.stat().st_size):
+        raise AssertionError(f"no SPIR-V for {case}:\n{log.stdout}{log.stderr}")
+    r = subprocess.run([val, "--target-env", "vulkan1.3", str(spv)], capture_output=True, text=True)
+    if r.returncode:
+        raise AssertionError(f"spirv-val rejects {case}:\n{r.stdout}{r.stderr}")
+    return subprocess.run([dis, "--no-color", str(spv)], capture_output=True, text=True, check=True).stdout
+
+
 class Shim(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.dir.cleanup)
-        td = pathlib.Path(cls.dir.name)
-        clang, cxx = tool("CLANG", "clang"), tool("CXX", "c++")
         names = [k[0] for k in KERNELS]
-        (td / "k.cl").write_text(kernel_source())
-        (td / "driver.cpp").write_text(DRIVER.replace(
+        cls.exe = build_shim(pathlib.Path(cls.dir.name), kernel_source(), DRIVER.replace(
             "@DECLS@", "\n".join(f"void {n}(float*, float*, float*, float*);" for n in names)).replace(
             "@CALLS@", "\n".join(f'      if (!strcmp(argv[1], "{n}")) {n}(a, b, d, bias);' for n in names)))
-        flags = ["--target=x86_64-unknown-linux-gnu", "-x", "cl", "-cl-std=clc++2021", "-Xclang", "-finclude-default-header",
-                 "-cl-ext=-__opencl_c_generic_address_space", "-O1", "-fPIC", "-w", f"-I{ROOT / 'include'}"]
-        # a clang too old for the shim says nothing about the epilogue
-        (td / "probe.cl").write_text("\n".join(kernel_source().splitlines()[:3]) + "\n")
-        r = subprocess.run([clang, *flags, "-fsyntax-only", str(td / "probe.cl")], capture_output=True, text=True, timeout=300)
-        if r.returncode and not os.environ.get("M2V_REQUIRE_E2E"):
-            raise unittest.SkipTest(f"{clang} cannot parse the shim:\n{r.stderr[-1000:]}")
-        cls.exe = {}
-        for path, defs in (("coopmat", ["-DM2V_MPP_COOPMAT"]), ("emulated", [])):
-            obj, exe = td / f"{path}.o", td / path
-            r = subprocess.run([clang, *flags, *defs, "-c", str(td / "k.cl"), "-o", str(obj)],
-                               capture_output=True, text=True, timeout=300)
-            if r.returncode:
-                raise AssertionError(f"the shim does not compile ({path}):\n{r.stderr[-3000:]}")
-            r = subprocess.run([cxx, "-O1", "-w", str(td / "driver.cpp"), str(obj), "-o", str(exe)],
-                               capture_output=True, text=True, timeout=300)
-            if r.returncode:
-                raise AssertionError(f"the driver does not link ({path}):\n{r.stderr[-3000:]}")
-            cls.exe[path] = exe
 
     def check(self, path, lanes):
         for name, m, n, k, ta, tb, acc, bias, act, sg in KERNELS:
@@ -325,19 +359,8 @@ class Shim(unittest.TestCase):
 
 class EndToEnd(unittest.TestCase):
     def test_patched_clspv_emits_the_epilogue(self):
-        clang, opt, clspv = tool("CLANG", "clang"), tool("OPT", "opt"), tool("CLSPV", "clspv")
-        val, dis = tool("SPIRV_VAL", "spirv-val"), tool("SPIRV_DIS", "spirv-dis")
         with tempfile.TemporaryDirectory() as td:
-            env = dict(os.environ, CLANG=clang, OPT=opt, CLSPV=clspv, M2V_DEFS="-DM2V_MPP_COOPMAT",
-                       UZU_ROOT=os.environ.get("UZU_ROOT", td),  # compile.sh insists on it; this case does not use uzu
-                       PATH=os.pathsep.join([str(pathlib.Path(val).parent), os.environ["PATH"]]))
-            log = subprocess.run(["bash", str(ROOT / "compile.sh"), td, "coopmat_epilogue"], env=env,
-                                 capture_output=True, text=True, timeout=600)
-            spv = pathlib.Path(td) / "coopmat_epilogue.spv"
-            self.assertTrue(spv.exists() and spv.stat().st_size, log.stdout + log.stderr)
-            r = subprocess.run([val, "--target-env", "vulkan1.3", str(spv)], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            text = subprocess.run([dis, "--no-color", str(spv)], capture_output=True, text=True, check=True).stdout
+            text = compile_case(td, "coopmat_epilogue")
         for op in ("TypeCooperativeMatrixKHR", "CooperativeMatrixLoadKHR", "CooperativeMatrixMulAddKHR",
                    "CooperativeMatrixLengthKHR", "CooperativeMatrixStoreKHR"):
             self.assertIn("Op" + op, text)

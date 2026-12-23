@@ -95,3 +95,28 @@ TensorFold's Qwen4 `bf16_nax.metal` uses all three (bfloat operands), so as writ
 tools/tests/test_coopmat_epilogue.py validates every emitted combination, executes the modules in a small
 interpreter, runs both shim paths on the CPU against a reference, and compiles `cases/coopmat_epilogue.cl`
 through the patched clspv. No device run and no speed claim.
+
+## convolution2d (1x1) lowering
+
+`convolution2d` is the next Metal 4 NAX op after `matmul2d`. A 1x1, stride-1, dilation-1, groups-1
+f32 convolution is the same 16x16x16 tile: 16 spatial rows of Cin (NHWC, C innermost) times
+Cin x Cout weights (HWIO, H = W = 1) into 16 spatial rows of Cout. `tools/m2v_conv2d.py` emits that
+module. Cin and Cout of 32 are a K band and an N band: each extra 16 input channels is another
+`OpCooperativeMatrixMulAddKHR` into the running accumulator, and each extra 16 output channels is
+another store. Later K bands accumulate the previous band's result, so a multiply-mode descriptor
+does not reload D on the second K band.
+
+`SPV_KHR_cooperative_matrix` has no element insert, so a gathered im2col tile (Kh or Kw other than 1)
+is not this module. The shim keeps those descriptors on the scalar path, which itself only writes
+the 1x1 case. No device run is claimed.
+
+`convolution2d::run` takes Cin and Cout from the row length (`extent[0]`) of the activation and the
+destination, not from a stride: the weight's row stride is Cout, and any padded view's stride is
+neither. It covers 16 spatial rows. Cin and Cout of 16 or 32 on f32 operands take the `m2v_cm16_*` tile
+builtins; other channel counts and types take the scalar path. As in the standalone module, each output
+tile stays in one cooperative matrix across the K bands and is stored once. Storing D and loading it back
+for the next band would race: which invocation accesses an element is implementation-dependent.
+
+tools/tests/test_coopmat_conv2d.py runs the emitted modules in the interpreter of
+test_coopmat_epilogue.py, runs both shim paths on the CPU with Cin != Cout and padded rows, and
+compiles `cases/coopmat_conv2d.cl` through the patched clspv.

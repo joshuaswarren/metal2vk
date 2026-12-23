@@ -37,6 +37,8 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/tests -p test_coopmat_matmul2d.py -v
           python3 -m unittest discover -s tools/tests -p test_coopmat_epilogue.py -v
+      - name: convolution2d cooperative-matrix lowering tests
+        run: python3 -m unittest discover -s tools/tests -p test_coopmat_conv2d.py -v
       - name: Host tools CPU-only tests
         run: |
           python3 -m unittest discover -s host/tools -p test_corpus_metrics.py -v
@@ -110,10 +112,12 @@ jobs:
             spirv-val --target-env vulkan1.3 "out/$c.spv" || { echo "::error::$c: spirv-val failed"; fail=1; }
           done
           exit $fail
-      - name: Compile the matmul2d cooperative-matrix path (bias/activation epilogue)
+      - name: Compile the matmul2d and convolution2d cooperative-matrix paths
         env:
           M2V_REQUIRE_E2E: 1  # a missing tool fails here instead of skipping
-        run: python3 -m unittest discover -s tools/tests -p test_coopmat_epilogue.py -v
+        run: |
+          python3 -m unittest discover -s tools/tests -p test_coopmat_epilogue.py -v
+          python3 -m unittest discover -s tools/tests -p test_coopmat_conv2d.py -v
 
   sweep:
     needs: clspv

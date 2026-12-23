@@ -138,11 +138,14 @@ struct tensor {
   static constexpr bool m2v_q4 = metal::is_same<m2v_elem, uint4b_format>::value;
   T* m2v_p;
   long long m2v_s0, m2v_s1;
+  long long m2v_n0;  // extent[0]: the length of a row, which a padded view's stride[1] is not
 
   METAL_FUNC tensor() = default;
-  template <typename P> METAL_FUNC tensor(P p, Ex ex) : m2v_p((T*)p), m2v_s0(1), m2v_s1((long long)ex[0]) {}
+  template <typename P>
+  METAL_FUNC tensor(P p, Ex ex) : m2v_p((T*)p), m2v_s0(1), m2v_s1((long long)ex[0]), m2v_n0((long long)ex[0]) {}
   template <typename P, typename S>
-  METAL_FUNC tensor(P p, Ex ex, S st) : m2v_p((T*)p), m2v_s0((long long)st[0]), m2v_s1((long long)st[1]) {}
+  METAL_FUNC tensor(P p, Ex ex, S st)
+      : m2v_p((T*)p), m2v_s0((long long)st[0]), m2v_s1((long long)st[1]), m2v_n0((long long)ex[0]) {}
 
   METAL_FUNC tensor slice(long long ox, long long oy) const {
     tensor r;
@@ -154,6 +157,7 @@ struct tensor {
     }
     r.m2v_s0 = m2v_s0;
     r.m2v_s1 = m2v_s1;
+    r.m2v_n0 = m2v_n0 - ox;
     return r;
   }
 
@@ -520,6 +524,98 @@ struct matmul2d {
       return sub_group_shuffle((float)b.m2v_v[i], (uint)l);
     } else {
       return b.m2v_at(m2v_tb ? k : c, m2v_tb ? c : k);
+    }
+  }
+};
+
+// ---- convolution2d: 1x1 f32 NHWC/HWIO lowered to the same 16x16x16 cooperative-matrix tile ----
+// Apple's descriptor is a class NTTP. This shim stores the fields and, for the one shape the
+// cooperative-matrix path can load without a gather, uses the m2v_cm16_* tile builtins. Kh or Kw other than 1
+// stays on the scalar loop: SPV_KHR_cooperative_matrix has no element insert, so an im2col gather
+// cannot be built into a cooperative matrix. The tensors are the GEMM views: activation is
+// spatial x Cin, weights are (Kh*Kw*Cin) x Cout, destination is spatial x Cout. run() covers 16 spatial
+// rows. Cin and Cout are the row lengths (extent[0]) of the activation and the destination.
+struct convolution2d_descriptor {
+  enum class mode { multiply = 0, multiply_accumulate = 1 };
+  enum class activation_layout { nhwc };
+  enum class weights_layout { hwio };
+  int m2v_kh, m2v_kw, m2v_sy, m2v_sx, m2v_dy, m2v_dx, m2v_groups;
+  bool m2v_relaxed;
+  mode m2v_mode;
+  METAL_FUNC constexpr convolution2d_descriptor(int kh, int kw, int sy = 1, int sx = 1, int dy = 1,
+                                               int dx = 1, int groups = 1, bool relaxed = false,
+                                               mode md = mode::multiply)
+      : m2v_kh(kh), m2v_kw(kw), m2v_sy(sy), m2v_sx(sx), m2v_dy(dy), m2v_dx(dx), m2v_groups(groups),
+        m2v_relaxed(relaxed), m2v_mode(md) {}
+};
+
+template <typename SCOPE>
+struct convolution2d {
+  convolution2d_descriptor m2v_desc;
+  METAL_FUNC explicit convolution2d(convolution2d_descriptor d) : m2v_desc(d) {}
+
+  template <typename Act, typename W, typename Dst>
+  METAL_FUNC void run(const Act& act, const W& w, Dst& dst) const {
+    const int kh = m2v_desc.m2v_kh, kw = m2v_desc.m2v_kw;
+    const bool contract = kh == 1 && kw == 1 && m2v_desc.m2v_sy == 1 && m2v_desc.m2v_sx == 1 &&
+                          m2v_desc.m2v_dy == 1 && m2v_desc.m2v_dx == 1 && m2v_desc.m2v_groups == 1;
+    const bool acc = m2v_desc.m2v_mode == convolution2d_descriptor::mode::multiply_accumulate;
+    const int cin = (int)act.m2v_n0, cout = (int)dst.m2v_n0;
+#ifdef M2V_MPP_COOPMAT
+    constexpr bool all_dev = detail::m2v_is_device_ptr<decltype(act.m2v_p)>::value &&
+                             detail::m2v_is_device_ptr<decltype(w.m2v_p)>::value &&
+                             detail::m2v_is_device_ptr<decltype(dst.m2v_p)>::value;
+    constexpr bool all_tg = detail::m2v_is_tg_ptr<decltype(act.m2v_p)>::value &&
+                            detail::m2v_is_tg_ptr<decltype(w.m2v_p)>::value &&
+                            detail::m2v_is_tg_ptr<decltype(dst.m2v_p)>::value;
+    if constexpr ((all_dev || all_tg) && metal::is_same<typename Act::m2v_elem, float>::value &&
+                  metal::is_same<typename W::m2v_elem, float>::value &&
+                  metal::is_same<typename Dst::m2v_elem, float>::value) {
+      // Packed innermost stride only; any other stride takes the scalar loop below. Each 16x16 output tile
+      // stays in one cooperative matrix across the K bands. Storing D and loading it back for the next band
+      // would race: which invocation accesses an element is implementation-dependent.
+      const bool packed = act.m2v_s0 == 1 && w.m2v_s0 == 1 && dst.m2v_s0 == 1;
+      if (contract && packed && (cin == 16 || cin == 32) && (cout == 16 || cout == 32) &&
+          m2v_scope_lanes<SCOPE>::n == 1) {
+        const uint la = (uint)act.m2v_s1, lw = (uint)w.m2v_s1, ld = (uint)dst.m2v_s1;
+        for (int n = 0; n < cout; n += 16) {
+          const auto dp = dst.m2v_p + n;
+          if (!acc)
+            m2v_cm16_zero();
+          else if constexpr (all_tg)
+            m2v_cm16_load_tg(dp, ld);
+          else
+            m2v_cm16_load(dp, ld);
+          for (int k = 0; k < cin; k += 16) {
+            const auto ap = act.m2v_p + k;
+            const auto wp = w.m2v_p + (k * w.m2v_s1 + n);
+            if constexpr (all_tg)
+              m2v_cm16_mma_tg(ap, la, wp, lw, 0u);
+            else
+              m2v_cm16_mma(ap, la, wp, lw, 0u);
+          }
+          if constexpr (all_tg)
+            m2v_cm16_store_tg(dp, ld);
+          else
+            m2v_cm16_store(dp, ld);
+        }
+        return;
+      }
+    }
+#endif
+    // Scalar 1x1: each lane owns a strided subset of the spatial x Cout outputs. Other kernel
+    // sizes are not this path (no im2col gather). A non-1x1 descriptor does not write.
+    if (!contract) return;
+    const int rows = 16; // the cooperative tile the lowering and the scalar path both cover
+    // every lane of every simdgroup in the scope has its own outputs, so an accumulate adds once
+    const int lanes = m2v_scope_lanes<SCOPE>::v;
+    const int lane = (int)get_sub_group_local_id() +
+                     M2V_SUBGROUP * ((int)get_sub_group_id() % m2v_scope_lanes<SCOPE>::n);
+    for (int i = lane; i < rows * cout; i += lanes) {
+      const int r = i / cout, c = i % cout;
+      float sum = acc ? (float)dst.m2v_at(c, r) : 0.0f;
+      for (int k = 0; k < cin; k++) sum = ::fma(act.m2v_at(k, r), w.m2v_at(c, k), sum);
+      dst.m2v_p[c * dst.m2v_s0 + r * dst.m2v_s1] = (typename Dst::m2v_elem)sum;
     }
   }
 };
