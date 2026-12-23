@@ -87,6 +87,7 @@ class Domain(unittest.TestCase):
             (16, 8, 16, "execution_simdgroup"),     # 8 cols: narrower than a band
             (64, 32, 16, "execution_simdgroups<2>"),  # 32-row tile needs one simdgroup
             (16, 16, 16, "execution_simdgroups<2>"),  # 64-lane single band needs N % 32 == 0
+            (48, 16, 16, "execution_simdgroups<3>"),  # the band mask needs a power-of-two simdgroup count
         ]:
             with self.subTest(m=m, n=n, k=k, scope=scope):
                 self.assert_rejected(m, n, k, scope)

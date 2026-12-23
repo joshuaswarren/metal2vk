@@ -468,6 +468,9 @@ struct matmul2d {
       // compile time instead of corrupting device or threadgroup memory.
       static_assert(t_lanes % M2V_SUBGROUP == 0,
                     "matmul2d emulation needs a whole number of simdgroups");
+      // a simdgroup finds its band with a mask, here and in m2v_run_epilogue's tile path
+      static_assert((m2v_sn & (m2v_sn - 1)) == 0,
+                    "matmul2d tensor destination needs a power-of-two execution_simdgroups count");
       static_assert(t_rpb == 0 || t_rpb == 16 || (t_rpb == 32 && t_lanes == M2V_SUBGROUP),
                     "matmul2d tensor destination covers 16-row and 32-row tiles only");
       static_assert((t_rpb == 16 || t_rpb == 32) ? (m2v_n % 16) == 0

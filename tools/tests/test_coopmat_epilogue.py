@@ -177,7 +177,7 @@ class Emitted(unittest.TestCase):
                 self.assertLess(max(abs(x - y) for x, y in zip(d, want)), 1e-9)
 
 
-# (name, M, N, K, transposeA, transposeB, accumulate, bias, activation, simdgroups)
+# (name, M, N, K, transposeA, transposeB, accumulate, bias, activation, simdgroups); run_* call matmul2d::run
 KERNELS = [
     ("plain", 16, 16, 16, 0, 0, 0, 0, None, 1),
     ("add_bias", 16, 32, 16, 0, 0, 0, 1, None, 1),
@@ -186,6 +186,8 @@ KERNELS = [
     ("acc_bias_sigmoid", 16, 16, 32, 1, 1, 1, 1, "sigmoid", 1),
     ("rows4_silu", 64, 64, 32, 0, 1, 0, 1, "silu", 4),        # the Qwen4 bf16_nax tile: 64x64, one 16-row slab per simdgroup
     ("bands2_relu", 16, 64, 16, 0, 1, 0, 1, "relu", 2),       # one 16-row tile: a column band per simdgroup
+    ("run_acc_tb", 16, 32, 16, 0, 1, 1, 0, None, 1),
+    ("run_ta", 16, 16, 16, 1, 0, 0, 0, None, 1),
 ]
 
 KERNEL = """
@@ -194,7 +196,7 @@ kernel void {name}(device float* a, device float* b, device float* d, device flo
   T ta(a, dextents<int, 2>({ax}, {ay})), tb(b, dextents<int, 2>({bx}, {by})), td(d, dextents<int, 2>({n}, {m}));
   constexpr auto desc = matmul2d_descriptor({m}, {n}, {k}, {ta}, {tb}, false, matmul2d_descriptor::mode::{mode});
   matmul2d<desc, {scope}> op;
-  op.m2v_run_epilogue(ta, tb, td, {bias}, m2v_epilogue::{act}{{}});
+  op.{call};
 }}
 """
 
@@ -208,9 +210,10 @@ def kernel_source():
         src.append(KERNEL.format(
             name=name, m=m, n=n, k=k, ta="true" if ta else "false", tb="true" if tb else "false",
             ax=m if ta else k, ay=k if ta else m, bx=k if tb else n, by=n if tb else k,
-            mode="multiply_accumulate" if acc else "multiply", act=act or "identity",
+            mode="multiply_accumulate" if acc else "multiply",
             scope="execution_simdgroup" if sg == 1 else f"execution_simdgroups<{sg}>",
-            bias="(const device float*)bias" if bias else "m2v_epilogue::no_bias{}"))
+            call="run(ta, tb, td)" if name.startswith("run_") else "m2v_run_epilogue(ta, tb, td, %s, m2v_epilogue::%s{})" % (
+                "(const device float*)bias" if bias else "m2v_epilogue::no_bias{}", act or "identity")))
     return "\n".join(src) + "\n"
 
 
@@ -245,6 +248,11 @@ uint m2v_cm16_length() { return 256; }
 float m2v_cm16_get(uint i) { return T[i / 16][i % 16]; }
 void m2v_cm16_set(uint i, float v) { T[i / 16][i % 16] = v; }
 void m2v_cm16_store(float* p, uint s) { tiles++; EACH p[r * s + c] = T[r][c]; }
+void m2v_matmul2d_f32(const float* a, uint la, const float* b, uint lb, float* d, uint ld, uint fl) {
+  if (fl & 4) m2v_cm16_load(d, ld); else m2v_cm16_zero();
+  m2v_cm16_mma(a, la, b, lb, fl);
+  m2v_cm16_store(d, ld);
+}
 @DECLS@
 }
 int main(int argc, char** argv) {
