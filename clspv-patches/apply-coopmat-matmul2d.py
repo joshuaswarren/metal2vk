@@ -117,5 +117,42 @@ d = "      M2vEmitCoopVars(F);\n"
 assert d in s
 s = s.replace(d, d + "      M2vEmitMm2dCaps(F);\n", 1)
 
+# 5. the binary writer aborts on an opcode it does not list. Load has a result type and a result id (the OpFmaKHR group),
+# Store has neither (the OpStore group).
+e = "    case spv::OpCooperativeMatrixMulAddKHR:\n"
+assert s.count(e) == 1
+s = s.replace(e, e + "    case spv::OpCooperativeMatrixLoadKHR:\n", 1)
+f = "    case spv::OpStore:\n    case spv::OpImageWrite:\n"
+assert s.count(f) == 1
+s = s.replace(f, "    case spv::OpStore:\n    case spv::OpCooperativeMatrixStoreKHR:\n    case spv::OpImageWrite:\n", 1)
+
+# 6. these modules use the Vulkan memory model too, which bans the Coherent decoration. The builtins that take float
+# pointers are named m2v_*_f32 (or _f32_tg) or m2v_cm16_*; m2v_mma_f32 takes vectors and is already covered.
+g = "static bool M2vModuleUsesMma(const Module *M) {"
+assert s.count(g) == 1
+s = s.replace(g, g + """
+  if (M)
+    for (const Function &F : *M)
+      if (F.getName().starts_with("m2v_cm16_") ||
+          (F.getName().starts_with("m2v_") && F.getName().contains("_f32")))
+        return true;
+ """, 1)
+
+# 7. clspv infers what a pointer points to from its users, and knows nothing about a declared-only function. Every pointer
+# an m2v_*_f32 or m2v_cm16_* builtin takes is to float.
+types = root / "lib/Types.cpp"
+t = types.read_text()
+h = "    case clspv::Builtins::kBuiltinNone:\n      if (!call->getCalledFunction()->isDeclaration()) {\n"
+assert t.count(h) == 1
+t = t.replace(h, """    case clspv::Builtins::kBuiltinNone:
+      if (call->getCalledFunction()->isDeclaration()) {
+        const StringRef m2v = call->getCalledFunction()->getName();
+        if (m2v.starts_with("m2v_cm16_") || (m2v.starts_with("m2v_") && m2v.contains("_f32")))
+          return Type::getFloatTy(context);
+      }
+      if (!call->getCalledFunction()->isDeclaration()) {
+""", 1)
+
+types.write_text(t)
 prod.write_text(s)
 print("patched", prod)

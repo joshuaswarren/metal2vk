@@ -89,6 +89,23 @@ ALREADY = {
 }
 NO_ALREADY = {"apply-undef-pointer-type.py"}
 
+# every anchor apply-coopmat-matmul2d.py needs, in the shape apply-coopmat-lowering.py leaves them
+COOPMAT_TREE = {
+    PROD:
+        "static bool M2vModuleUsesMma(const Module *M) { return M; }\n"
+        "  SPIRVID M2vVar[4];\n"
+        "SPIRVID SPIRVProducerPassImpl::M2vGenerateMma(CallInst *Call) {\n"
+        "}\n"
+        "    return M2vGenerateMma(Call);\n"
+        "      M2vEmitCoopVars(F);\n"
+        "    case spv::OpStore:\n"
+        "    case spv::OpImageWrite:\n"
+        "    case spv::OpCooperativeMatrixMulAddKHR:\n",
+    "lib/Types.cpp":
+        "    case clspv::Builtins::kBuiltinNone:\n"
+        "      if (!call->getCalledFunction()->isDeclaration()) {\n",
+}
+
 
 class ApplyScripts(unittest.TestCase):
     def test_every_script_refuses_an_empty_tree(self):
@@ -134,13 +151,7 @@ class ApplyScripts(unittest.TestCase):
         self.assertIn("anchor not found", r.stderr)
 
     def test_matmul2d_applies_and_is_idempotent(self):
-        # every anchor the script needs, in the shape apply-coopmat-lowering.py leaves them
-        root = tree({PROD:
-                     "  SPIRVID M2vVar[4];\n"
-                     "SPIRVID SPIRVProducerPassImpl::M2vGenerateMma(CallInst *Call) {\n"
-                     "}\n"
-                     "    return M2vGenerateMma(Call);\n"
-                     "      M2vEmitCoopVars(F);\n"})
+        root = tree(COOPMAT_TREE)
         s = HERE / "apply-coopmat-matmul2d.py"
         r = run(s, root)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -151,10 +162,20 @@ class ApplyScripts(unittest.TestCase):
         self.assertIn("OpCooperativeMatrixStoreKHR", out)
         self.assertIn("OpConstantNull", out)
         self.assertIn("M2vGenerateMma", out)  # coopmat-lowering's code kept
+        # the binary writer aborts on an opcode without a case, and clspv cannot type the builtin's pointers by itself
+        self.assertIn("case spv::OpCooperativeMatrixLoadKHR:", out)
+        self.assertIn("case spv::OpCooperativeMatrixStoreKHR:", out)
+        self.assertIn('m2v.contains("_f32")', (root / "lib/Types.cpp").read_text())
         r = run(s, root)
         self.assertEqual(r.returncode, 0)
         self.assertIn("already", r.stdout.lower())
         self.assertEqual(out, (root / PROD).read_text())
+
+    def test_every_script_is_in_the_ci_patch_list(self):
+        # an unlisted script is never built: tools/apply-clspv-patches.sh reads the same line
+        workflow = (HERE.parent / ".github/workflows/sweep.yml").read_text()
+        listed = next(l for l in workflow.splitlines() if "for p in apply-" in l)
+        self.assertEqual([s.name for s in SCRIPTS if s.name not in listed.split("; do")[0].split()], [])
 
     def test_matmul2d_without_coopmat_lowering_fails_closed(self):
         root = tree({PROD: "no coopmat code here\n"})
