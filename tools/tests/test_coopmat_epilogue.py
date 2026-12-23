@@ -230,6 +230,7 @@ DRIVER = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 typedef unsigned uint;
 static uint lane, group;
 static int tiles;
@@ -241,10 +242,15 @@ float fabs(float x) { return x < 0 ? -x : x; }
 float fmax(float a, float b) { return a > b ? a : b; }
 float max(float a, float b) { return a > b ? a : b; }
 static float T[16][16];
+// Which invocation accesses an element is implementation-dependent, so reading a tile back after storing it is a race.
+static std::set<const float*> stored;
 #define EACH for (int r = 0; r < 16; r++) for (int c = 0; c < 16; c++)
 extern "C" {
 void m2v_cm16_zero() { std::memset(T, 0, sizeof T); }
-void m2v_cm16_load(const float* p, uint s) { EACH T[r][c] = p[r * s + c]; }
+void m2v_cm16_load(const float* p, uint s) {
+  if (stored.count(p)) { std::fputs("a tile was loaded after it was stored\n", stderr); std::exit(3); }
+  EACH T[r][c] = p[r * s + c];
+}
 void m2v_cm16_mma(const float* a, uint la, const float* b, uint lb, uint fl) {
   EACH for (int k = 0; k < 16; k++)
     T[r][c] += (fl & 1 ? a[k * la + r] : a[r * la + k]) * (fl & 2 ? b[c * lb + k] : b[k * lb + c]);
@@ -253,7 +259,7 @@ void m2v_cm16_bias(const float* p) { EACH T[r][c] += p[c]; }
 uint m2v_cm16_length() { return 256; }
 float m2v_cm16_get(uint i) { return T[i / 16][i % 16]; }
 void m2v_cm16_set(uint i, float v) { T[i / 16][i % 16] = v; }
-void m2v_cm16_store(float* p, uint s) { tiles++; EACH p[r * s + c] = T[r][c]; }
+void m2v_cm16_store(float* p, uint s) { tiles++; stored.insert(p); EACH p[r * s + c] = T[r][c]; }
 void m2v_matmul2d_f32(const float* a, uint la, const float* b, uint lb, float* d, uint ld, uint fl) {
   if (fl & 4) m2v_cm16_load(d, ld); else m2v_cm16_zero();
   m2v_cm16_mma(a, la, b, lb, fl);

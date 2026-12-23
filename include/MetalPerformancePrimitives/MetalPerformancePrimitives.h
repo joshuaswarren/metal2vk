@@ -93,15 +93,6 @@ extern "C" float m2v_cm16_get(uint i) __attribute__((convergent));
 extern "C" void m2v_cm16_set(uint i, float v) __attribute__((convergent));
 extern "C" void m2v_cm16_store(device float* p, uint stride) __attribute__((convergent));
 extern "C" void m2v_cm16_store_tg(threadgroup float* p, uint stride) __attribute__((convergent));
-// 1x1 f32 convolution2d, one 16x16x16 tile. flags bit0 = accumulate into dst. Layout is RowMajor
-// on every operand (NHWC activation, HWIO weights with H = W = 1). Lowered by
-// clspv-patches/apply-coopmat-conv2d.py. The shim issues one call per K band and N band.
-extern "C" void m2v_conv2d_f32(const device float* act, uint act_stride, const device float* w,
-                               uint w_stride, device float* dst, uint dst_stride,
-                               uint flags) __attribute__((convergent));
-extern "C" void m2v_conv2d_f32_tg(const threadgroup float* act, uint act_stride,
-                                  const threadgroup float* w, uint w_stride, threadgroup float* dst,
-                                  uint dst_stride, uint flags) __attribute__((convergent));
 #endif
 
 // ---- epilogues for matmul2d::m2v_run_epilogue (a metal2vk extension, not an Apple API) ----
@@ -539,7 +530,7 @@ struct matmul2d {
 
 // ---- convolution2d: 1x1 f32 NHWC/HWIO lowered to the same 16x16x16 cooperative-matrix tile ----
 // Apple's descriptor is a class NTTP. This shim stores the fields and, for the one shape the
-// cooperative-matrix path can load without a gather, calls m2v_conv2d_f32. Kh or Kw other than 1
+// cooperative-matrix path can load without a gather, uses the m2v_cm16_* tile builtins. Kh or Kw other than 1
 // stays on the scalar loop: SPV_KHR_cooperative_matrix has no element insert, so an im2col gather
 // cannot be built into a cooperative matrix. The tensors are the GEMM views: activation is
 // spatial x Cin, weights are (Kh*Kw*Cin) x Cout, destination is spatial x Cout. run() covers 16 spatial
@@ -580,27 +571,33 @@ struct convolution2d {
     if constexpr ((all_dev || all_tg) && metal::is_same<typename Act::m2v_elem, float>::value &&
                   metal::is_same<typename W::m2v_elem, float>::value &&
                   metal::is_same<typename Dst::m2v_elem, float>::value) {
-      // The builtin is one 16-wide K band by one 16-wide N band. The shim walks both. Packed
-      // innermost stride only; any other stride takes the scalar loop below.
+      // Packed innermost stride only; any other stride takes the scalar loop below. Each 16x16 output tile
+      // stays in one cooperative matrix across the K bands. Storing D and loading it back for the next band
+      // would race: which invocation accesses an element is implementation-dependent.
       const bool packed = act.m2v_s0 == 1 && w.m2v_s0 == 1 && dst.m2v_s0 == 1;
       if (contract && packed && (cin == 16 || cin == 32) && (cout == 16 || cout == 32) &&
           m2v_scope_lanes<SCOPE>::n == 1) {
-        for (int kb = 0; kb < cin / 16; kb++) {
-          const auto ap = act.m2v_p + (long long)kb * 16;
-          for (int nb = 0; nb < cout / 16; nb++) {
-            const auto wp = w.m2v_p + (long long)kb * 16 * w.m2v_s1 + (long long)nb * 16;
-            const auto dp = dst.m2v_p + (long long)nb * 16;
-            // Later K bands accumulate the previous band. flags must be a constant for clspv, and neither the
-            // mode nor kb has to be one here: branch on them rather than compute flags.
-            const uint la = (uint)act.m2v_s1, lw = (uint)w.m2v_s1, ld = (uint)dst.m2v_s1;
-            if constexpr (all_tg) {
-              if (acc || kb) m2v_conv2d_f32_tg(ap, la, wp, lw, dp, ld, 1u);
-              else m2v_conv2d_f32_tg(ap, la, wp, lw, dp, ld, 0u);
-            } else {
-              if (acc || kb) m2v_conv2d_f32(ap, la, wp, lw, dp, ld, 1u);
-              else m2v_conv2d_f32(ap, la, wp, lw, dp, ld, 0u);
-            }
+        const uint la = (uint)act.m2v_s1, lw = (uint)w.m2v_s1, ld = (uint)dst.m2v_s1;
+        for (int n = 0; n < cout; n += 16) {
+          const auto dp = dst.m2v_p + n;
+          if (!acc)
+            m2v_cm16_zero();
+          else if constexpr (all_tg)
+            m2v_cm16_load_tg(dp, ld);
+          else
+            m2v_cm16_load(dp, ld);
+          for (int k = 0; k < cin; k += 16) {
+            const auto ap = act.m2v_p + k;
+            const auto wp = w.m2v_p + (k * w.m2v_s1 + n);
+            if constexpr (all_tg)
+              m2v_cm16_mma_tg(ap, la, wp, lw, 0u);
+            else
+              m2v_cm16_mma(ap, la, wp, lw, 0u);
           }
+          if constexpr (all_tg)
+            m2v_cm16_store_tg(dp, ld);
+          else
+            m2v_cm16_store(dp, ld);
         }
         return;
       }

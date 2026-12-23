@@ -108,15 +108,14 @@ does not reload D on the second K band.
 
 `SPV_KHR_cooperative_matrix` has no element insert, so a gathered im2col tile (Kh or Kw other than 1)
 is not this module. The shim keeps those descriptors on the scalar path, which itself only writes
-the 1x1 case. `clspv-patches/apply-coopmat-conv2d.py` lowers `m2v_conv2d_f32` to the same pattern;
-flags bit0 is the accumulate load, and the layout operand is the constant RowMajor. No device run
-is claimed.
+the 1x1 case. No device run is claimed.
 
 `convolution2d::run` takes Cin and Cout from the row length (`extent[0]`) of the activation and the
 destination, not from a stride: the weight's row stride is Cout, and any padded view's stride is
-neither. It covers 16 spatial rows. Cin and Cout of 16 or 32 on f32 operands take the builtin; other
-channel counts and types take the scalar path. Unlike the standalone module, the shim makes one
-builtin call per K band, so a Cin of 32 stores D and loads it again between the two.
+neither. It covers 16 spatial rows. Cin and Cout of 16 or 32 on f32 operands take the `m2v_cm16_*` tile
+builtins; other channel counts and types take the scalar path. As in the standalone module, each output
+tile stays in one cooperative matrix across the K bands and is stored once. Storing D and loading it back
+for the next band would race: which invocation accesses an element is implementation-dependent.
 
 tools/tests/test_coopmat_conv2d.py runs the emitted modules in the interpreter of
 test_coopmat_epilogue.py, runs both shim paths on the CPU with Cin != Cout and padded rows, and

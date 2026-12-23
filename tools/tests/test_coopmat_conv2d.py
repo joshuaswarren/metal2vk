@@ -120,29 +120,8 @@ kernel void {name}(device float* a, device float* w, device float* d, int cin, i
 }}
 """
 
-DRIVER = r"""
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-typedef unsigned uint;
-static uint lane, group;
-static int tiles;
-uint get_sub_group_local_id() { return lane; }
-uint get_sub_group_id() { return group; }
-float fma(float a, float b, float c) { return std::fma((double)a, (double)b, (double)c); }
-float exp(float x) { return std::exp((double)x); }
-float fabs(float x) { return x < 0 ? -x : x; }
-float fmax(float a, float b) { return a > b ? a : b; }
-float max(float a, float b) { return a > b ? a : b; }
-extern "C" {
-void m2v_conv2d_f32(const float* a, uint la, const float* w, uint lw, float* d, uint ld, uint flags) {
-  tiles++;
-  for (int r = 0; r < 16; r++) for (int c = 0; c < 16; c++) {
-    float s = flags & 1 ? d[r * ld + c] : 0;
-    for (int k = 0; k < 16; k++) s += a[r * la + k] * w[k * lw + c];
-    d[r * ld + c] = s;
-  }
-}
+# the builtin definitions of the epilogue suite, up to its own kernel declarations
+DRIVER = harness.DRIVER.split("@DECLS@")[0] + r"""
 void conv(float*, float*, float*, int, int, int, int, int, int);
 void conv_x2(float*, float*, float*, int, int, int, int, int, int);
 }
@@ -204,7 +183,7 @@ class Shim(unittest.TestCase):
 
     def test_cooperative_matrix_path_matches_the_reference(self):
         for shape, acc in itertools.product(TILES, (0, 1)):
-            self.check("coopmat", shape, acc, 1, 1, shape[0] // 16 * (shape[1] // 16))
+            self.check("coopmat", shape, acc, 1, 1, shape[1] // 16)  # one store per output tile, whatever Cin is
 
     def test_scalar_path_matches_the_reference(self):
         for shape, acc in itertools.product(TILES + SCALAR, (0, 1)):
@@ -226,11 +205,16 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(sum("OpCooperativeMatrixMulAddKHR" in b for b in bodies), 3)
         self.assertIn("OpMemoryModel Logical Vulkan", text)
         self.assertNotIn(" Coherent", text)
-        # literal shapes: one MulAdd per 16-channel input block and 16-channel output block, no more
-        for name, muladds in (("conv_32_to_16", 2), ("conv_16_to_32_tg", 2)):
-            fn = re.search(rf'OpEntryPoint GLCompute (%\S+) "{name}"', text).group(1)
-            body = text.split(f"{fn} = OpFunction ")[1].split("OpFunctionEnd")[0]
-            self.assertEqual(body.count("OpCooperativeMatrixMulAddKHR"), muladds, name)
+        accumulator = re.search(r"(%\S+) = OpTypeCooperativeMatrixKHR .* %uint_2\n", text).group(1)
+        # one MulAdd per input block and output tile, one store per output tile, and D read only to accumulate into it:
+        # a second K band that loaded D back after the first one stored it would race
+        for name, muladds, stores, d_loads in (("conv_32_to_16", 2, 1, 0), ("conv_16_to_32_tg", 2, 2, 0)):
+            with self.subTest(kernel=name):
+                fn = re.search(rf'OpEntryPoint GLCompute (%\S+) "{name}"', text).group(1)
+                body = text.split(f"{fn} = OpFunction ")[1].split("OpFunctionEnd")[0]
+                self.assertEqual(body.count("OpCooperativeMatrixMulAddKHR"), muladds)
+                self.assertEqual(body.count("OpCooperativeMatrixStoreKHR"), stores)
+                self.assertEqual(body.count(f"OpCooperativeMatrixLoadKHR {accumulator} "), d_loads)
 
 
 if __name__ == "__main__":
