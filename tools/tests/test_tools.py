@@ -100,5 +100,20 @@ class GenShimExtras(unittest.TestCase):
                 self.assertIn(f"#define {t}{w}(...) m2v::mk<{t}{w}>(__VA_ARGS__)", header)
 
 
+class CompileScript(unittest.TestCase):
+    def test_the_printed_result_is_the_validators(self):
+        for rc in (0, 1):
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp:
+                stub = 'while [ $# -gt 1 ]; do [ "$1" = -o ] && echo x > "$2"; shift; done\n'
+                for name, body in (("clang", stub), ("opt", stub), ("clspv", stub), ("spirv-val", f"exit {rc}\n")):
+                    tool = Path(tmp) / name
+                    tool.write_text("#!/bin/bash\n" + body)
+                    tool.chmod(0o755)
+                env = {"PATH": f"{tmp}:/usr/bin:/bin", "HOME": tmp, "UZU_ROOT": tmp, "CLSPV": f"{tmp}/clspv"}
+                r = subprocess.run(["bash", str(ROOT / "compile.sh"), f"{tmp}/out", "softmax"], env=env,
+                                   capture_output=True, text=True, timeout=60)
+                self.assertIn(f"spirv-val rc={rc} ", r.stdout, r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
