@@ -113,6 +113,13 @@ template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffl
 M2V_SIMD_RED(simd_sum, sub_group_reduce_add)
 M2V_SIMD_RED(simd_max, sub_group_reduce_max)
 M2V_SIMD_RED(simd_min, sub_group_reduce_min)
+// clspv has no subgroup multiply. Every lane folds in the lane whose index differs in one bit, bit by bit, so all lanes end with the
+// product of all of them. That needs a full subgroup, which Metal's simd_product does not (inactive lanes are skipped there).
+template <typename T> METAL_FUNC T m2v_simd_product(T x) {
+  for (uint o = (uint)get_sub_group_size() >> 1; o; o >>= 1) x *= sub_group_shuffle_xor(x, o);
+  return x;
+}
+M2V_SIMD_RED(simd_product, m2v_simd_product)
 M2V_SIMD_RED(simd_prefix_inclusive_sum, sub_group_scan_inclusive_add)
 M2V_SIMD_RED(simd_prefix_exclusive_sum, sub_group_scan_exclusive_add)
 

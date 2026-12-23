@@ -24,6 +24,7 @@ np = base.np
 RUNTIME = r"""
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 #include <ucontext.h>
 #define AS(sym) __asm__(sym)
@@ -34,10 +35,10 @@ struct Gate { unsigned arrived, turn; };
 static std::vector<Lane> lanes;
 static std::vector<char> stacks;
 static ucontext_t scheduler;
-static unsigned cur, group[3];
+static unsigned cur, group[3], groups[3], size[3];
 static unsigned long moves;
 static Gate all, sub[64];
-static float slot[64][SG];
+static unsigned long slot[64][SG];
 static void** a;
 static const char* fault;
 
@@ -54,6 +55,18 @@ unsigned m2v_grp(unsigned d) AS("_Z12get_group_idj");
 unsigned m2v_grp(unsigned d) { return d < 3 ? group[d] : 0; }
 unsigned m2v_lin() AS("_Z19get_local_linear_idv");
 unsigned m2v_lin() { return cur; }
+unsigned m2v_size(unsigned d) AS("_Z14get_local_sizej");
+unsigned m2v_size(unsigned d) { return d < 3 ? size[d] : 1; }
+unsigned m2v_lid(unsigned d) AS("_Z12get_local_idj");
+unsigned m2v_lid(unsigned d) { return d == 0 ? cur % size[0] : d == 1 ? cur / size[0] % size[1] : d == 2 ? cur / size[0] / size[1] : 0; }
+unsigned m2v_groups(unsigned d) AS("_Z14get_num_groupsj");
+unsigned m2v_groups(unsigned d) { return d < 3 ? groups[d] : 1; }
+unsigned m2v_gid(unsigned d) AS("_Z13get_global_idj");
+unsigned m2v_gid(unsigned d) { return m2v_grp(d) * m2v_size(d) + m2v_lid(d); }
+unsigned m2v_gsize(unsigned d) AS("_Z15get_global_sizej");
+unsigned m2v_gsize(unsigned d) { return m2v_groups(d) * m2v_size(d); }
+unsigned m2v_sgs() AS("_Z18get_num_sub_groupsv");
+unsigned m2v_sgs() { return (lanes.size() + SG - 1) / SG; }
 unsigned m2v_sg() AS("_Z16get_sub_group_idv");
 unsigned m2v_sg() { return cur / SG; }
 unsigned m2v_lane() AS("_Z22get_sub_group_local_idv");
@@ -64,16 +77,36 @@ void m2v_bar(unsigned) AS("_Z7barrierj");
 void m2v_bar(unsigned) { gate(all, lanes.size()); }
 void m2v_sbar(unsigned) AS("_Z17sub_group_barrierj");
 void m2v_sbar(unsigned) { gate(sub[cur / SG], SG); }
-float m2v_shuffle(float, unsigned) AS("_Z17sub_group_shufflefj");
-float m2v_shuffle(float x, unsigned from) {
+// Every lane of the simdgroup puts x down; then each reads what f(all the values) picks or combines.
+template <typename T, typename F> static T exchange(T x, F f) {
   const unsigned s = cur / SG;
-  if (from >= SG) { fault = "a shuffle reads a lane that does not exist"; from = 0; }
-  slot[s][cur % SG] = x;
+  if ((s + 1) * SG > lanes.size()) fault = "a simdgroup is not full";
+  memcpy(&slot[s][cur % SG], &x, sizeof(T));
   gate(sub[s], SG);
-  const float r = slot[s][from];
+  T all[SG];
+  for (unsigned i = 0; i < SG; i++) memcpy(&all[i], &slot[s][i], sizeof(T));
   gate(sub[s], SG);
-  return r;
+  return f(all);
 }
+template <typename T> static T shuffle(T x, unsigned from) {
+  if (from >= SG) { fault = "a shuffle reads a lane that does not exist"; from = 0; }
+  return exchange(x, [=](const T* v) { return v[from]; });
+}
+#define SHUFFLES(T, M) \
+  T m2v_shuffle(T, unsigned) AS("_Z17sub_group_shuffle" M "j"); T m2v_shuffle(T x, unsigned from) { return shuffle(x, from); } \
+  T m2v_shuffle_xor(T, unsigned) AS("_Z21sub_group_shuffle_xor" M "j"); T m2v_shuffle_xor(T x, unsigned m) { return shuffle(x, cur % SG ^ m); }
+#define REDUCTION(T, M, NAME, STEP) \
+  T m2v_##NAME(T) AS("_Z20sub_group_reduce_" #NAME M); \
+  T m2v_##NAME(T x) { return exchange(x, [](const T* v) { T r = v[0]; for (unsigned i = 1; i < SG; i++) r = STEP; return r; }); }
+#define REDUCTIONS(T, M) REDUCTION(T, M, add, r + v[i]) REDUCTION(T, M, min, std::min(r, v[i])) REDUCTION(T, M, max, std::max(r, v[i]))
+SHUFFLES(float, "f") SHUFFLES(int, "i") SHUFFLES(unsigned, "j") SHUFFLES(long, "l") SHUFFLES(unsigned long, "m")
+REDUCTIONS(float, "f") REDUCTIONS(int, "i") REDUCTIONS(unsigned, "j")
+int m2v_any(int) AS("_Z13sub_group_anyi");
+int m2v_any(int x) { return exchange(x, [](const int* v) { return int(std::any_of(v, v + SG, [](int b) { return b != 0; })); }); }
+int m2v_all(int) AS("_Z13sub_group_alli");
+int m2v_all(int x) { return exchange(x, [](const int* v) { return int(std::all_of(v, v + SG, [](int b) { return b != 0; })); }); }
+int m2v_isnan(float) AS("_Z5isnanf");
+int m2v_isnan(float x) { return std::isnan(x); }
 float m2v_fma(float, float, float) AS("_Z3fmafff");
 float m2v_fma(float x, float y, float z) { return std::fma(x, y, z); }
 int m2v_min(int, int) AS("_Z3minii");
@@ -81,14 +114,16 @@ int m2v_min(int x, int y) { return std::min(x, y); }
 int m2v_max(int, int) AS("_Z3maxii");
 int m2v_max(int x, int y) { return std::max(x, y); }
 
-extern "C" const char* run_groups(unsigned nx, unsigned ny, unsigned nz, unsigned size, void** args) {
+extern "C" const char* run_groups(unsigned nx, unsigned ny, unsigned nz, unsigned sx, unsigned sy, void** args) {
   a = args; fault = nullptr;
-  lanes.resize(size); stacks.resize(size_t(size) * STACK);
+  groups[0] = nx; groups[1] = ny; groups[2] = nz; size[0] = sx; size[1] = sy; size[2] = 1;
+  const unsigned count = sx * sy;
+  lanes.resize(count); stacks.resize(size_t(count) * STACK);
   for (group[2] = 0; group[2] < nz; group[2]++)
     for (group[1] = 0; group[1] < ny; group[1]++)
       for (group[0] = 0; group[0] < nx; group[0]++) {
         all = {}; for (Gate& g : sub) g = {};
-        for (unsigned i = 0; i < size; i++) {
+        for (unsigned i = 0; i < count; i++) {
           lanes[i].done = false;
           getcontext(&lanes[i].ctx);
           lanes[i].ctx.uc_stack.ss_sp = &stacks[size_t(i) * STACK];
@@ -99,7 +134,7 @@ extern "C" const char* run_groups(unsigned nx, unsigned ny, unsigned nz, unsigne
         for (bool left = true; left;) {
           const unsigned long before = moves;
           left = false;
-          for (cur = 0; cur < size; cur++)
+          for (cur = 0; cur < count; cur++)
             if (!lanes[cur].done) { left = true; swapcontext(&scheduler, &lanes[cur].ctx); }
           if (left && moves == before) return "deadlock: a lane left while others wait at a barrier or shuffle";
         }
@@ -110,7 +145,7 @@ extern "C" const char* run_groups(unsigned nx, unsigned ny, unsigned nz, unsigne
 
 
 class Threadgroups(base.Kernel):
-    """A kernel run by whole threadgroups of `size` lanes."""
+    """A kernel run by whole threadgroups of `size` lanes, a number or (x, y)."""
     runtime = RUNTIME
 
     def __call__(self, groups, size, **buffers):
@@ -118,7 +153,7 @@ class Threadgroups(base.Kernel):
             raise AssertionError(f"the kernel's arguments are {self.args}, not {sorted(buffers)}")
         ptrs = (ctypes.c_void_p * len(self.args))(*[buffers[a].ctypes.data for a in self.args])
         self.lib.run_groups.restype = ctypes.c_char_p
-        fault = self.lib.run_groups(*[ctypes.c_uint(g) for g in (*groups, size)], ptrs)
+        fault = self.lib.run_groups(*[ctypes.c_uint(g) for g in (*groups, *(size if isinstance(size, tuple) else (size, 1)))], ptrs)
         if fault:
             raise AssertionError(fault.decode())
 

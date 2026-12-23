@@ -52,6 +52,24 @@ template <typename From, typename To> constexpr bool is_convertible_v = is_conve
 template <bool C, typename A, typename B> struct conditional { using type = A; };
 template <typename A, typename B> struct conditional<false, A, B> { using type = B; };
 template <bool C, typename A, typename B> using conditional_t = typename conditional<C, A, B>::type;
+template <typename...> struct disjunction : false_type {};
+template <typename T, typename... R> struct disjunction<T, R...> : conditional_t<bool(T::value), T, disjunction<R...>> {};
+template <typename...> struct conjunction : true_type {};
+template <typename T, typename... R> struct conjunction<T, R...> : conditional_t<bool(T::value), conjunction<R...>, T> {};
+template <typename... T> constexpr bool disjunction_v = disjunction<T...>::value;
+template <typename... T> constexpr bool conjunction_v = conjunction<T...>::value;
+// The names Metal's own headers use inside; MLX's atomic.h takes the first.
+template <typename... T> using _disjunction = disjunction<T...>;
+template <typename... T> using _conjunction = conjunction<T...>;
+// Metal's atomic<T>, as OpenCL's named type for T.
+template <typename T> struct m2v_atomic {};
+template <> struct m2v_atomic<int> { using type = ::atomic_int; };
+template <> struct m2v_atomic<uint> { using type = ::atomic_uint; };
+template <> struct m2v_atomic<float> { using type = ::atomic_float; };
+#if defined(cl_khr_int64_base_atomics) && defined(cl_khr_int64_extended_atomics)
+template <> struct m2v_atomic<ulong> { using type = ::atomic_ulong; };
+#endif
+template <typename T> using atomic = typename m2v_atomic<T>::type;
 template <typename T> struct remove_reference { using type = T; };
 template <typename T> struct remove_reference<T&> { using type = T; };
 template <typename T> struct remove_reference<T&&> { using type = T; };

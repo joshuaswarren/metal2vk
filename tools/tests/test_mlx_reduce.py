@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""MLX's reduction kernels, run on this machine by whole threadgroups and compared with NumPy in every bit.
+
+The runtime is the one of test_mlx_nax.py. The buffers and threadgroup sizes are those of MLX's dispatch code
+(mlx/backend/metal/reduce.cpp). The inputs are small whole numbers, so every partial result is exact in every type and the order
+in which the lanes combine them cannot matter: a difference means a wrong element. NaN, infinity and rounding are not covered.
+
+Tools and MLX_SRC as in test_mlx_elementwise.py; a missing one skips, or fails when M2V_REQUIRE_E2E is set.
+"""
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import test_mlx_nax as nax
+
+base, np, ceil = nax.base, nax.np, nax.ceil
+
+REDUCE = {"sum": lambda x, axis: x.sum(axis), "prod": lambda x, axis: x.prod(axis), "min": lambda x, axis: x.min(axis),
+          "max": lambda x, axis: x.max(axis), "and": lambda x, axis: x.astype(bool).all(axis), "or": lambda x, axis: x.astype(bool).any(axis)}
+STORED = {"bool_": np.uint8, "bfloat16": np.uint16}
+
+
+def result_type(op, t):
+    """MLX sums and multiplies the small integers in 32 bits, and gives a bool for and/or."""
+    if op in ("and", "or"):
+        return "bool_"
+    return "int32" if op in ("sum", "prod") and t in ("bool_", "int8", "uint8", "int16", "uint16") else t
+
+
+def array(x, t):
+    """Whole numbers to the raw array of a type; integers wrap."""
+    if t.endswith(("float16", "float32")):
+        return nax.store(x, t)
+    return np.ascontiguousarray(np.asarray(x) != 0 if t == "bool_" else x).astype(STORED.get(t, t))
+
+
+def sample(op, t, shape):
+    """Values whose every partial result fits the type exactly: few non-zero terms of a sum, few factors other than 1 or -1."""
+    rng = np.random.default_rng(len(t) * 1000 + sum(shape))
+    unsigned = t.startswith("u") or t == "bool_"
+    if op == "sum":
+        return rng.integers(0 if unsigned else -1, 2, shape)
+    if op == "prod":
+        x = np.where(rng.random(shape) < 0.5, 1, 1 if unsigned else -1)
+        return np.where(rng.random(shape) < 2 / shape[-1], 2, x) if t in ("float32", "int32", "uint32", "int64") else x
+    if op in ("and", "or"):  # a few elements decide some of the results
+        return np.where(rng.random(shape) < 0.01, op == "or", op == "and").astype(np.int64)
+    return rng.integers(0 if unsigned else -100, 101, shape)
+
+
+def i64(*x):
+    return np.array(x or (0,), np.int64)
+
+
+def i32(*x):
+    return np.array(x or (0,), np.int32)
+
+
+class Rewrites(unittest.TestCase):
+    """The source and IR rewrites of sweep/m2v_sweep.py that these kernels need, on text. Needs no tools."""
+
+    def test_a_vector_declared_with_arguments(self):
+        rewrite = base.m2v_sweep.vec_declarations
+        self.assertEqual(rewrite("  short2 offset((lid % n) * m, lid / n);\n  const int2 o(0, c_row);\n  short2 p(a * b, c);"),
+                         "  short2 offset = short2((lid % n) * m, lid / n);\n  const int2 o = int2(0, c_row);\n  short2 p = short2(a * b, c);")
+        for same in ("float2 f(float x, float y);", "float2 g(thread T* p);", "float2 h(float2, int);", "float2 k();", "float2 l(Foo x);", "  return int2(a, b);"):
+            self.assertEqual(rewrite(same), same)
+
+    def test_the_thread_pointer_takes_no_part_in_the_deduction(self):
+        rewrite = base.m2v_sweep.wrapped_deduction
+        self.assertEqual(rewrite("f(\n    device mlx_atomic<T>* object,\n    thread T* expected,\n    T val)"),
+                         "f(\n    device mlx_atomic<T>* object,\n    thread typename metal::no_deduce<T>::type* expected,\n    T val)")
+        self.assertEqual(rewrite("f(device box<U>* object, thread T* expected)"), "f(device box<U>* object, thread T* expected)")
+
+    def test_a_hoisted_array_keeps_its_size(self):
+        resolve = base.m2v_sweep.local_constants_in
+        self.assertEqual(resolve("[32 * n_reads]", "constexpr int n_reads = 4;"), "[32 * (4)]")
+        self.assertEqual(resolve("[b]", "constexpr int a = 2; constexpr short b = a * 8;"), "[((2) * 8)]")
+        self.assertEqual(resolve("[N]", "int N = 4;"), "[N]")
+
+    def test_recursion_is_seen(self):
+        calls = base.m2v_sweep.calls_itself
+        f = 'define spir_func void @{0}(i32 %0) {{\n  call spir_func void @{1}(i32 %0)\n  ret void\n}}\n'
+        self.assertTrue(calls(f.format("next", "next")))
+        self.assertTrue(calls(f.format("a", "b") + f.format('"x$_0"', '"x$_0"')))
+        self.assertFalse(calls(f.format("a", "b") + f.format("b", "a2")))
+
+
+class Reduce(base.Kernels):
+    FILES = ("reduce",)
+    kernel_class = nax.Threadgroups
+    test_binary = test_unary = test_copy = test_ternary_and_binary_two = test_strided_shapes = None
+
+    def output(self, n, t):
+        return array(np.full(n + nax.GUARD, 1 if t == "bool_" else 77), t)
+
+    def equal(self, got, want, t):
+        want = array(want, t).ravel()
+        self.assertTrue((got[len(want):] == self.output(0, t)[0]).all(), "the kernel wrote past its output")
+        wrong = np.flatnonzero(got[:len(want)].view(f"u{got.itemsize}") != want.view(f"u{got.itemsize}"))
+        self.assertEqual(len(wrong), 0, f"{len(wrong)} of {len(want)} differ, first at {wrong[:4]}: {got[wrong[:4]]} instead of {want[wrong[:4]]}")
+
+    def reduced(self, x, op, t, axis):
+        """NumPy's result in the kernel's result type. An integer product may wrap, as in the kernel."""
+        x = x.astype(np.float64 if "float" in t else np.int64)
+        return REDUCE[op](x, axis)
+
+    def test_all(self):
+        def case(op, t, rows, n, last, size):
+            def body(kernel):
+                x = sample(op, t, (rows, n))
+                x = x.ravel()[:(rows - 1) * n + last]
+                out = self.output(rows, result_type(op, t))
+                kernel((1, rows, 1), size, **{"in": array(x, t), "out": out, "in_size": i64(len(x)), "row_size": i64(n)})
+                self.equal(out, [self.reduced(x[r * n:(r + 1) * n], op, t, 0) for r in range(rows)], result_type(op, t))
+            return f"all_reduce_{op}{t}", body
+        self.check("reduce", [case("sum", "float32", 1, 1000, 1000, 64), case("sum", "int32", 3, 400, 37, 96), case("sum", "uint8", 2, 300, 300, 32),
+                              case("sum", "int64", 2, 500, 499, 64), case("sum", "bfloat16", 1, 130, 130, 64), case("prod", "float32", 2, 300, 200, 64),
+                              case("prod", "float16", 1, 257, 257, 64), case("prod", "int32", 1, 600, 600, 32), case("min", "float32", 2, 333, 332, 64),
+                              case("max", "int8", 1, 1025, 1025, 64), case("min", "bfloat16", 2, 90, 90, 32), case("max", "uint64", 1, 200, 200, 64),
+                              case("and", "bool_", 3, 200, 150, 64), case("or", "bool_", 3, 200, 200, 32)])
+
+    def test_rows(self):
+        def simple(op, t, m, k, size):
+            def body(kernel):
+                x = sample(op, t, (m, k))
+                out = self.output(m, result_type(op, t))
+                kernel((1, ceil(m, 4), 1), size, **{"in": array(x, t), "out": out, "reduction_size": i64(k), "out_size": i64(m)})
+                self.equal(out, self.reduced(x, op, t, 1), result_type(op, t))
+            return f"row_reduce_simple_{op}{t}", body
+
+        def nested(kind, op, t, ndims, outer, m, k, size):
+            """x (outer[0], m, outer[1:], k): every axis but m is reduced."""
+            def body(kernel):
+                shape = (outer[0], m, *outer[1:], k)
+                x = sample(op, t, shape)
+                steps = [int(np.prod(shape[i + 1:])) for i in range(len(shape))]
+                out = self.output(m, result_type(op, t))
+                each_lane = kind == "small" and int(np.prod(outer)) <= 8  # then a lane gives one output, not a simdgroup
+                kernel((ceil(m, size), 1, 1) if each_lane else (1, m, 1), size, **{
+                    "in": array(x, t), "out": out, "row_size": i64(k), "non_row_reductions": i64(int(np.prod(outer))),
+                    "shape": i32(m), "strides": i64(steps[1]), "ndim": i32(1),
+                    "reduce_shape": i32(*outer), "reduce_strides": i64(steps[0], *steps[2:-1]), "reduce_ndim": i32(len(outer))})
+                self.equal(out, self.reduced(np.moveaxis(x, 1, 0).reshape(m, -1), op, t, 1), result_type(op, t))
+            return f"row_reduce_{kind}_{ndims}_reduce_{op}{t}", body
+        self.check("reduce", [
+            simple("sum", "float32", 34, 300, 64), simple("max", "int8", 33, 130, 32), simple("sum", "bfloat16", 8, 100, 32),
+            simple("prod", "int32", 5, 400, 64), nested("looped", "sum", "float32", 1, (3,), 5, 200, 64), nested("looped", "min", "int32", 2, (3, 4), 6, 100, 64),
+            nested("looped", "sum", "float16", 5, (3, 2, 2), 4, 90, 32), nested("small", "sum", "float32", 1, (5,), 64, 7, 32),
+            nested("small", "max", "bfloat16", 2, (2, 3), 32, 9, 32), nested("small", "sum", "int32", 2, (5, 9), 7, 13, 32),
+            nested("small", "or", "bool_", 5, (3, 5, 4), 6, 11, 32)])
+
+    def test_columns(self):
+        def case(kind, op, t, ndims, outer, m, r, s):
+            """x (outer[0], m, outer[1:], r, s): every axis but m and s is reduced; r rows of s columns are contiguous."""
+            def body(kernel):
+                shape = (outer[0], m, *outer[1:], r, s)
+                x = sample(op, t, shape)
+                steps = [int(np.prod(shape[i + 1:])) for i in range(len(shape))]
+                rt, rows = result_type(op, t), int(np.prod(outer)) * r
+                args = {"in": array(x, t), "reduction_size": i64(r), "reduction_stride": i64(s), "shape": i32(m), "strides": i64(steps[1]),
+                        "ndim": i32(1), "reduce_shape": i32(*outer, r), "reduce_strides": i64(steps[0], *steps[2:-1]),
+                        "reduce_ndim": i32(len(outer) + 1), "non_col_reductions": i64(int(np.prod(outer)))}
+                want = self.reduced(np.moveaxis(x, 1, 0).reshape(m, rows, s), op, t, 1)
+                if kind == "small":
+                    tx = min(ceil(s, 4), 32)
+                    out = self.output(m * s, rt)
+                    kernel((ceil(ceil(s, 4), tx), m, 1), (tx, min(8, rows)), out=out, **args)
+                elif kind == "looped":
+                    out = self.output(m * s, rt)
+                    kernel((ceil(s, 32), m, 1), 256, out=out, **args)
+                else:  # 32 partial results per output, which MLX then reduces with col_reduce_looped
+                    part = self.output(32 * m * s, rt)
+                    grid, size = ((ceil(s, 32), m, 32), 256) if kind == "2pass" else ((m, 1, 32), (s, min(32, ceil(rows, 32))))
+                    kernel(grid, size, out=part, out_size=i64(m * s if kind == "longcolumn" else m), **args)
+                    self.assertTrue((part[32 * m * s:] == part[-1]).all(), "the kernel wrote past its output")
+                    exact = part[:32 * m * s] if rt != "bfloat16" else (part[:32 * m * s].astype(np.uint32) << 16).view(np.float32)
+                    out = array(self.reduced(exact.reshape(32, m * s), op, rt, 0), rt)
+                self.equal(out, want, rt)
+            return f"col_reduce_{kind}_{ndims}{'_32_32' if kind in ('looped', '2pass') else ''}_reduce_{op}{t}", body
+        self.check("reduce", [
+            # 8 lanes step through 3 rows and then 5 blocks of them: LoopedElemToLoc::next calls itself.
+            # 254 columns fill two groups of 32 lanes. In a group that is not full the kernel lets the idle lanes return before the barrier
+            # the others wait at; Vulkan does not define that, and the runtime here reports it as a deadlock.
+            case("small", "sum", "float32", 2, (5,), 3, 3, 10), case("small", "min", "int32", 2, (4,), 2, 5, 254), case("small", "sum", "uint8", 5, (3, 2), 2, 4, 9),
+            case("small", "and", "bool_", 2, (5,), 3, 6, 8),
+            case("looped", "sum", "float32", 2, (3,), 2, 50, 40), case("looped", "or", "bool_", 2, (3,), 2, 40, 33), case("looped", "max", "bfloat16", 5, (2, 3), 2, 11, 32),
+            case("longcolumn", "sum", "int32", 2, (4,), 3, 300, 6), case("longcolumn", "max", "float32", 2, (2,), 2, 600, 31),
+            case("2pass", "sum", "float32", 2, (3,), 2, 100, 40), case("2pass", "sum", "bfloat16", 2, (2,), 1, 150, 32)])
+
+
+if __name__ == "__main__":
+    unittest.main()
