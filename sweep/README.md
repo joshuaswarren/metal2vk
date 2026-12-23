@@ -17,6 +17,18 @@ diagnostic names a Metal 4 tensor op (`dextents`, `tensor<`, `mpp::`) gets a `re
 the mpp shim emulates some of these, so only the failing diagnostic decides and entries that compile are never touched. report.py
 counts refused separately from failures.
 
+A Zig host builds some Metal libraries from several files, and a later file then uses what an earlier one declares:
+
+```
+pub const source = @embedFile("bf16_proj.metal") ++ @embedFile("bf16_proj_fused.metal");
+```
+
+The sweep reads these chains from the host (`sweep/host_join.py`, under `TF_ROOT`, or for `--dir` under the checkout that holds the
+directory) and compiles the entries of `bf16_proj_fused.metal` from the text the host puts before the file, plus the file. The row keeps
+the file's own name and gets a `joined` field that names the chain; the joined text is in `OUT/joined`. A file that some host embeds
+from its first line is compiled alone, as before, and `--no-join` compiles every file alone. `python3 sweep/host_join.py ROOT` lists
+the joined files of a checkout. `sweep/tests/test_host_join.py` covers the chain forms the resolver reads.
+
 The run stage needs a GPU host and goes through the GPU queue wrapper (`gpu-job.sh` logs estimated and actual seconds):
 
 ```

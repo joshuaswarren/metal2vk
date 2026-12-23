@@ -24,7 +24,13 @@ SPECIALIZE (function-constant) bools become uint arguments; threadgroup arrays, 
 thread attributes and GROUPS/THREADS/AXIS/ThreadContext become OpenCL work-item queries.
 All the other entry points of a file are dropped from the translation unit of one row, so one row is one kernel.
 
-Usage: m2v_sweep.py OUTDIR [--set uzu|tf|all] [--dir PATH]... [--jobs N] [--limit N] [--only SUBSTR] [--no-spv] [--tag NAME]
+Joined sources: a Zig host builds some libraries from several files (`@embedFile("a.metal") ++ @embedFile("b.metal")`), and b.metal then
+uses what a.metal declares. The sweep reads those chains (host_join.py) from TF_ROOT, or for --dir from the checkout that holds PATH, and
+compiles the entries of b.metal from the text the host puts before it plus b.metal. The row keeps b.metal's name and gets a `joined` field
+naming the chain; the joined text is in OUTDIR/joined. A file that some host embeds from its first line is compiled alone, as before.
+--no-join compiles every file alone.
+
+Usage: m2v_sweep.py OUTDIR [--set uzu|tf|all] [--dir PATH]... [--jobs N] [--limit N] [--only SUBSTR] [--no-spv] [--no-join] [--tag NAME]
 env:   UZU_ROOT (uzu checkout), TF_ROOT (TensorFold checkout), CLANG (default clang-19), CLSPV (patched clspv; spv/val skipped if absent),
        OPT (the LLVM opt of CLANG's version), M2V_OPT (clang optimisation flags; default is the typed-GEP route of compile.sh),
        M2V_INCLUDE=DIR uses another shim include directory (a baseline run),
@@ -48,6 +54,10 @@ import sys
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))   # host_join sits beside this file, whichever way this module was loaded
+import host_join
+
 INC = pathlib.Path(os.environ.get("M2V_INCLUDE", HERE.parent / "include"))  # another shim, to measure a baseline
 CLANG = os.environ.get("CLANG", "clang-19")
 CLSPV = os.environ.get("CLSPV", str(pathlib.Path.home() / "scratch/metal2vk/clspv/build/bin/clspv"))
@@ -1816,46 +1826,83 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     return row, {}, [], m4
 
 
+JOINED = {}     # (set, file) -> the host chain whose text the sweep put before the file
+
+
+def host_joined(joins, name, f, rel, fincs, defs, outdir):
+    """The file as the host compiles it, when the host joins other sources before it (sweep/host_join.py).
+
+    -> (path of the joined text, include dirs, index of the file's first entry in it), or None when the host compiles the
+    file from its first line. The joined text is the chain up to and including the file; what the host joins after it is
+    left out, so an entry sees exactly the declarations it sees in the host's library."""
+    got = joins.prefix(f) if joins else None
+    if not got:
+        return None
+    label, before, members = got
+    d = pathlib.Path(outdir) / "joined" / name
+    whole = d / rel
+    whole.parent.mkdir(parents=True, exist_ok=True)
+    head = whole.with_name(whole.name + ".before")
+    head.write_text(before)
+    whole.write_text(before + f.read_text(errors="replace"))
+    incs = fincs + [m.parent for m in members if m.parent not in fincs]
+    first = [e["name"] for e in find_entries(blank_comments(preprocess(head, incs, defs)))]
+    names = [e["name"] for e in find_entries(blank_comments(preprocess(whole, incs, defs)))]
+    if names[:len(first)] != first:
+        print(f"warning: {rel}: the entries before the file differ once it is joined ({label}); compiled alone", file=sys.stderr)
+        return None
+    JOINED[(name, rel)] = label
+    return whole, incs, len(first)
+
+
 def inventory(args):
     jobs, rows = [], []
     sets = []
     if args.set in ("uzu", "all"):
         root = pathlib.Path(os.environ["UZU_ROOT"])
         k = root / "crates/uzu-engine/src/backends/metal/kernel"
-        sets.append(("uzu", k, [k, k / "generated", k / "common"], False))
+        sets.append(("uzu", k, [k, k / "generated", k / "common"], False, None))
     if args.set in ("tf", "all"):
         root = pathlib.Path(os.environ["TF_ROOT"])
         k = root / "zig/kernels/metal"
-        sets.append(("tf", k, [k, k.parent, k / "core"], False))
+        sets.append(("tf", k, [k, k.parent, k / "core"], False, root))
     for d in args.dir:
         p = pathlib.Path(d)
-        sets.append((p.name, p, [p, p.parent], True))
+        sets.append((p.name, p, [p, p.parent], True, host_join.find_root(p)))
     use_spv = not args.no_spv and pathlib.Path(CLSPV).exists()
-    for name, base, incs, flat in sets:
+    hosts = {}
+    for name, base, incs, flat, root in sets:
         files = sorted((base.glob if flat else base.rglob)("*.metal"))
         if not files:
             print(f"warning: {base} has no .metal files", file=sys.stderr)
+        if root and not args.no_join and root not in hosts:
+            hosts[root] = host_join.Joins(root)
+        joins = None if args.no_join else hosts.get(root)
         for f in files:
             rel = str(f.relative_to(base))
             if args.only and args.only not in rel:
                 continue
             fincs = incs + [f.parent, f.parent.parent]
+            first = 0
+            joined = host_joined(joins, name, f, rel, fincs, [], args.out)
+            if joined:
+                f, fincs, first = joined
             text0 = preprocess(f, fincs, ["-DDSL_ANALYZE"] if name == "uzu" else [])
             blanked = blank_comments(text0)
-            ents = find_entries(blanked)
+            ents = find_entries(blanked)[first:]
             defs = []
             if not ents:
                 rows.append({"set": name, "file": rel, "entry": "(none)", "variant": "-", "parse": "n/a", "ir": "", "spv": "", "val": "",
                              "error": "no entry point (header/library file)", "features": [], "kernel": "", "args": []})
                 continue
-            for ei, e in enumerate(ents):
+            for ei, e in enumerate(ents, first):
                 for kname, targs, err in variant_sets(e, blanked):
                     if err:
                         rows.append({"set": name, "file": rel, "entry": kname, "variant": "-", "parse": "FAIL", "ir": "", "spv": "", "val": "",
                                      "error": "wrapper: " + err, "features": ["wrapper:" + err], "kernel": "", "args": []})
                     else:
                         jobs.append((name, f, rel, ei, kname, targs, args.out, fincs, use_spv, defs, []))
-    return jobs, rows, [nm for nm, _b, _i, _f in sets]
+    return jobs, rows, [nm for nm, _b, _i, _f, _r in sets]
 
 
 def main():
@@ -1868,6 +1915,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--only", default="")
     ap.add_argument("--no-spv", action="store_true")
+    ap.add_argument("--no-join", action="store_true", help="compile every file alone, also one the host joins after other sources")
     ap.add_argument("--tag", default="")
     ap.add_argument("--retry-timeouts", metavar="RESULT.json", help="rerun only the entries whose clspv run timed out in RESULT.json and merge")
     args = ap.parse_args()
@@ -1895,6 +1943,9 @@ def main():
             if (i + 1) % 50 == 0:
                 print(f"  {i + 1}/{len(jobs)} entries, {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
     rows = kept + rows
+    for r in rows:
+        if (r["set"], r["file"]) in JOINED:
+            r["joined"] = JOINED[(r["set"], r["file"])]
     name = args.tag or "sweep"
     json.dump(rows, open(os.path.join(args.out, name + ".json"), "w"), indent=1)
     for s in setnames:

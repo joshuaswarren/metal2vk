@@ -45,6 +45,7 @@ files, compiled with `M2V_DEFS="-D__METAL_VERSION__=400 -DM2V_MPP_COOPMAT"`, cla
 | main db5816e | 151 of 371 (40.7%) |
 | with the SIMD-group votes (`simd_any`, `simd_all`, `simd_ballot`, `simd_active_threads_mask`, `simd_is_first`, `simd_vote`) | 180 of 371 (48.5%) |
 | with `tensor.slice<E0, E1>(x, y)`, the slice with static extents | 192 of 371 (51.8%) |
+| with the sources joined as the host joins them (`sweep/host_join.py`) | 212 of 393 (53.9%) |
 
 `simd_any` was the first error of 40 entries: these kernels vote on a NaN or an out-of-range value before they take a quantized fast path. With
 the votes in the shim (`include/m2v_extra.h`) 29 of the 40 are valid and no entry is lost. Each vote is its subgroup instruction
@@ -55,32 +56,47 @@ The static slice was the first error of 30 entries, the int8 and bfloat `matmul2
 12 of them are valid with it and none is lost. A run-time K now comes from the slice's extents; `tools/tests/test_coopmat_bf16_tile.py` checks
 that on tensors longer than the slices.
 
-Of the 192 valid modules, 128 use subgroup instructions. 20 reach `matmul2d`. 6 of those multiply in cooperative matrices. 14 compute per lane:
+The host builds some libraries from several files (`@embedFile("bf16_proj.metal") ++ @embedFile("bf16_proj_fused.metal")`), and the sweep
+compiled each file alone. 81 entries failed on a type, helper or macro that an earlier file of their library declares. The sweep now reads
+the host's chains and compiles such a file from the joined text (see [sweep/README.md](../sweep/README.md)). On this set that is 128 entries
+in 20 files:
+
+- 20 of the 81 are valid, and no entry is lost.
+- 58 now stop at an error of their own, which the table below counts.
+- 3 still miss a declaration (`qwen4/moe_nvfp4.metal`): the host writes that header at run time, so no chain holds it.
+- `qwen4/moe_exl3_nax_fused.metal` has 36 entries instead of 14. The other 22 are defined through a macro of `moe_exl3_nax.metal`, so they
+  did not exist in the file alone. The set grows from 371 to 393 entries.
+
+Of the 212 valid modules, 163 use subgroup instructions. 21 reach `matmul2d`. 6 of those multiply in cooperative matrices. 15 compute per lane:
 
 - 9 multiply bfloat activations by `uint8_t` weights (`metal_nax_q8.metal`, `metal_nax_q8_dense.metal`). No shape in
   [coopmat-shapes.md](coopmat-shapes.md) has a floating-point A and an integer B, so these need the weights widened to bfloat first, which is
   exact for 8-bit values.
 - 4 multiply `int8_t` by `int8_t` into an `int32_t` cooperative tensor (`qwen4/hc32_nax_i8.metal`, `q4i_mm64`). The 8-bit matrix path takes
   tensor destinations only, and none of the measured chips lists an 8-bit shape.
-- 1 takes cooperative tensors as sources (`qwen4_df_q6_nax_head_topk`).
+- 2 take cooperative tensors as sources (`qwen4_df_q6_nax_head_topk`, `qwen4_gdn_chunk_recur_nax`).
 
 The three `simdgroup_matrix` kernels of `qwen3_5/fused.metal` multiply in cooperative matrices too.
 
-The other 179 entries, by first error:
+The other 181 entries, by first error:
 
 | entries | first error | where the fix is |
 |---|---|---|
-| 81 | a type, helper or macro that another file declares: the host joins several sources into one (`bf16_proj.metal` + `bf16_proj_fused.metal`) | sweep driver: compile the joined source |
-| 30 | clspv: no SPIR-V type for a private array or struct of pointers (`qwen4/moe_exl3.metal`, `moe_exl3_nax.metal`, `int8_exl3_prefill.metal`) | IR pre-pass or clspv |
-| 14 | a `constant` struct passed by value: the copy constructor cannot bind it (`qwen4/bf16_proj.metal`, `q8_proj.metal`) | driver source pass |
+| 36 | `coherent(device)` on a buffer (`qwen4/moe_exl3_nax_fused.metal`): the shim does not know the qualifier | shim and driver |
+| 33 | clspv: no SPIR-V type for a private array or struct of pointers (`qwen4/moe_exl3_nax.metal`, `moe_exl3.metal` and five more files) | IR pre-pass or clspv |
+| 21 | a struct copied out of `constant` memory, by value or as `const Slot s = SLOTS[i];`: the copy constructor cannot bind it (`qwen4/q8_proj.metal`, `bf16_proj.metal`, `inkling2_exl3/dflash2_fuse_b.metal`) | driver source pass |
+| 17 | clspv gives up on a pointer rewrite (`qwen4/safetensors_moe.metal`, `safetensors_moe_fp8.metal`, the tfq6 files of `zig/src/families/qwen4`) | clspv |
 | 10 | `packed_ushort4` | shim |
 | 10 | a `threadgroup` array declared inside a block (`metal_nax_q8_dense.metal`): OpenCL allows it only at the top of a kernel | driver source pass |
+| 9 | `frag<bfloat>(a, b)`: excess elements in scalar initializer (`inkling2_exl3/fp8_fused_nax.metal`) | shim |
+| 7 | spirv-val: the result type of an `OpPtrAccessChain` does not match (the tfq6 files of `zig/src/families/qwen4`) | clspv |
 | 6 | a Metal 4 tensor diagnostic that the driver reports as refused (`qwen4/int8_exl3_prefill.metal`, `gdn_chunk_nax.metal`) | not diagnosed |
 | 5 | `program scope variable must reside in global or constant address space` (`moe_route_group_nax16.metal`) | not diagnosed |
 | 4 | `?:` between a device vector and a thread vector (`bfloat4`) | shim or driver source pass |
-| 4 | clspv gives up on a pointer rewrite (`qwen4/safetensors_moe.metal`) | clspv |
-| 3 | spirv-val: loop header with more than one back edge | clspv |
+| 4 | spirv-val: loop header with more than one back edge | clspv |
+| 4 | the literal suffix of `0.0bf` (`inkling2_exl3/loop_prefill_fuse.metal`) | driver source pass |
 | 3 | `frexp` (`drama3/gdn.metal`) | shim |
+| 3 | a header the host writes at run time (`qwen4/moe_nvfp4.metal`) | not in the sources |
 | 9 | seven other errors, 1 or 2 entries each | |
 
 ## Failure classes
