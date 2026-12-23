@@ -22,6 +22,15 @@ of the operand element type so the emitted access chain stays typed end
 to end. Selects with any other use (stores, calls, pointer arithmetic)
 are left alone.
 
+The diamond has two arms, and clspv only structures one-armed branches, so
+three things keep it valid. The producer takes a branch's false successor as
+its merge block; for a diamond that is an arm, and the other arm then jumps
+into the construct from outside. The join is recorded and used instead
+(older spirv-val versions, up to 2025.1 at least, do not notice). A load in a
+loop header moves to a block of its own first: OpLoopMerge has to be followed
+by the loop's own branch. A load in a loop latch leaves the rest of the latch
+in a block after the join: a merge block cannot also be a continue target.
+
 Tested against clspv f2b01dd6 plus apply-coopmat-lowering.py,
 apply-coopmat-f16.py, apply-undef-pointer-type.py,
 apply-simplify-ptr-bitcast-converge.py, apply-untyped-gep-predicate.py,
@@ -66,6 +75,8 @@ NEW_DECL = (
     "  // into a guarded diamond: one load per arm under the select's condition,\n"
     "  // joined by a phi (the pre-if-conversion semantics).\n"
     "  void LowerPointerSelects(Module &M);\n"
+    "  // the merge block of each diamond it adds, by head block\n"
+    "  DenseMap<BasicBlock *, BasicBlock *> PtrSelectJoins;\n"
     "\n"
     "  // output the SPIR-V header block\n"
 )
@@ -142,9 +153,21 @@ void SPIRVProducerPassImpl::LowerPointerSelects(Module &M) {
         // blocks, and join with a phi. Each arm's load executes only
         // under its own guard, so no unselected address is dereferenced
         // and each load's dynamic count matches the source program.
+        DominatorTree DT(F);
+        LoopInfo LI(DT);
         BasicBlock *HeadBB = L->getParent();
+        const Loop *InLoop = LI.getLoopFor(HeadBB);
+        const bool InLatch = InLoop && InLoop->isLoopLatch(HeadBB);
+        if (LI.isLoopHeader(HeadBB)) {
+          HeadBB = HeadBB->splitBasicBlock(HeadBB->getFirstNonPHIIt(),
+                                           "ptrsel.body");
+        }
         BasicBlock *JoinBB =
             HeadBB->splitBasicBlock(L->getIterator(), "ptrsel.join");
+        if (InLatch) {
+          JoinBB->splitBasicBlock(L->getIterator(), "ptrsel.latch");
+        }
+        PtrSelectJoins[HeadBB] = JoinBB;
         HeadBB->getTerminator()->eraseFromParent();
         BasicBlock *ArmBB[2] = {
             BasicBlock::Create(F.getContext(), "ptrsel.a", &F, JoinBB),
@@ -282,6 +305,15 @@ NEW_CALL = (
     "  if (ShowProducerIR) {\n"
 )
 
+ANCHOR_MERGE = "            MergeBlocks[BB] = false_bb;\n"
+NEW_MERGE = (
+    "            // m2v: except for a LowerPointerSelects diamond, whose arms meet at\n"
+    "            // the recorded join.\n"
+    "            auto Join = PtrSelectJoins.find(BB);\n"
+    "            MergeBlocks[BB] =\n"
+    "                Join != PtrSelectJoins.end() ? Join->second : false_bb;\n"
+)
+
 ANCHOR_INC = '#include "llvm/ADT/StringSwitch.h"'
 NEW_INC = ('#include "llvm/ADT/SmallPtrSet.h"\n'
            '#include "llvm/ADT/StringSwitch.h"')
@@ -289,6 +321,7 @@ NEW_INC = ('#include "llvm/ADT/SmallPtrSet.h"\n'
 for name, old, new in (("include", ANCHOR_INC, NEW_INC),
                        ("decl", ANCHOR_DECL, NEW_DECL),
                        ("def", ANCHOR_DEF, NEW_DEF),
+                       ("merge", ANCHOR_MERGE, NEW_MERGE),
                        ("call", ANCHOR_CALL, NEW_CALL)):
     if s.count(old) != 1:
         raise SystemExit(f"{name} anchor count mismatch: {s.count(old)} (want 1)")

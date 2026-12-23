@@ -16,6 +16,7 @@ gate_up decode IR and requires clspv to compile it with no give-up diagnostic.
 The lossless_merge_guard case fails if apply-implicit-casts-lossless-merge.py merges a GEP pair whose inner offset the
 constant-offset fold already took: threadgroup byte k must be read at (g << 4) | k, not (g << 5) | k (a valid module
 with the wrong result, cases/aggregate_select.metal). It is skipped on a clspv without that patch's v2 marker.
+The ptr_select_loops case fails if a branch that replaces a threadgroup pointer select is not structured.
 """
 import os
 import pathlib
@@ -63,6 +64,50 @@ def lossless_merge_offsets_ok(spv):
               f" (%uint_5 is the doubled offset)")
         return False
     print("ok lossless_merge_guard: 4 threadgroup byte loads, every offset (g << 4) | k")
+    return True
+
+
+def ptr_select_structure_ok(spv):
+    """Every two-armed branch of ptr_select_loops.ll merges where its arms meet, in a block that is no loop's continue target,
+    and none of them follows an OpLoopMerge. spirv-val up to 2025.1 accepts a merge at one of the arms, so look here."""
+    r = subprocess.run([shutil.which("spirv-dis") or "spirv-dis", str(spv)], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"FAIL ptr_select_loops: spirv-dis failed: {r.stderr.strip()[:200]}")
+        return False
+    blocks, cur = {}, None
+    for ln in r.stdout.splitlines():
+        m = re.match(r"\s*(%\w+) = OpLabel", ln)
+        if m:
+            cur = blocks.setdefault(m.group(1), {"merge": None, "loop": None, "next": []})
+        elif cur is not None and (m := re.match(r"\s*Op(SelectionMerge|LoopMerge|Branch|BranchConditional) (.*)", ln)):
+            ids = re.findall(r"%\w+", m.group(2))
+            if m.group(1) == "SelectionMerge":
+                cur["merge"] = ids[0]
+            elif m.group(1) == "LoopMerge":
+                cur["loop"] = ids
+            else:
+                cur["next"] = ids[1:] if m.group(1) == "BranchConditional" else ids
+    continues = {b["loop"][1] for b in blocks.values() if b["loop"]}
+    bodies = {b["next"][0] for b in blocks.values() if b["loop"]}  # the block after each loop header
+    diamonds, seen = 0, set()
+    for label, b in blocks.items():
+        arms = [blocks[n]["next"] for n in b["next"]]
+        if len(arms) != 2 or len(arms[0]) != 1 or arms[0] != arms[1]:
+            continue
+        diamonds += 1
+        join = arms[0][0]
+        if b["loop"] or b["merge"] != join or join in continues:
+            print(f"FAIL ptr_select_loops: the arms of {label} meet at {join}, but its merge is {b['merge']}"
+                  f"{', it is a loop header' if b['loop'] else ''}{', which is a continue target' if join in continues else ''}")
+            return False
+        if label in bodies:
+            seen.add("header")
+        if continues & set(blocks[join]["next"]):
+            seen.add("latch")
+    if diamonds < 3 or seen != {"header", "latch"}:  # clspv may copy a load, so there can be more than the three written
+        print(f"FAIL ptr_select_loops: {diamonds} two-armed branches; next to a loop's header and latch: {sorted(seen)}")
+        return False
+    print(f"ok ptr_select_loops: {diamonds} two-armed branches, each merging where its arms meet")
     return True
 
 
@@ -198,6 +243,8 @@ def verify(ll, name):
                   f"barriers, every merge block distinct from every continue target")
         if name == "lossless_merge_guard" and not lossless_merge_offsets_ok(outer_spv):
             return False
+        if name == "ptr_select_loops" and not ptr_select_structure_ok(outer_spv):
+            return False
         if name == "pointer_phi_to_index":
             # the real gate_up decode IR is the shape that sent SimplifyPointerBitcast into its
             # non-converging cycle: after the pass the module must compile with NO give-up
@@ -310,6 +357,7 @@ CASES = {
     "spb_tail_drift.ll": [],   # IR is ready to hand to clspv; no text pass
     "structured_merge_continue.ll": [],   # producer-level merge/continue separation
     "lossless_merge_guard.ll": [],   # v2 guard of apply-implicit-casts-lossless-merge.py
+    "ptr_select_loops.ll": [],   # structure of the branches apply-producer-ptr-select.py adds
     "pointer_phi_to_index.ll": ["pointer_phi_to_index.py"],
     "pointer_phi_skip.ll": ["pointer_phi_to_index.py"],
 }

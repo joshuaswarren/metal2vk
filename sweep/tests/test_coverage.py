@@ -1,5 +1,7 @@
 """Exercise the coverage gate CLI without a compiler, GPU, or third-party packages."""
 import json
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,6 +10,7 @@ from pathlib import Path
 
 
 GATE = Path(__file__).resolve().parents[1] / "check_coverage.py"
+WORKFLOW = GATE.parents[1] / ".github/workflows/sweep.yml"
 
 
 def row(entry, *, variant="-", parse="ok", spv="ok", val="ok", error=""):
@@ -89,6 +92,21 @@ class CoverageGateTests(unittest.TestCase):
         ], floor)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(floor[0], result.stdout)
+
+    def test_the_ci_step_fails_when_an_entry_is_lost(self):
+        # The step once piped the gate into tee without pipefail: 69 lost entries passed for two months.
+        step = re.search(r"- name: Coverage gate\n        run: \|\n((?: {10}.*\n)+)", WORKFLOW.read_text())
+        self.assertIsNotNone(step, "sweep.yml has no 'Coverage gate' step with a run block")
+        (self.directory / "sweep").mkdir()
+        (self.directory / "out").mkdir()
+        shutil.copy(GATE, self.directory / "sweep")
+        (self.directory / "sweep/coverage-floor.txt").write_text("uzu/kernel.metal::kept[-]\n")
+        for val, expected in (("ok", 0), ("FAIL", 1)):
+            (self.directory / "out/ci.json").write_text(json.dumps([row("kept", val=val, error="redefinition of 'X'")]))
+            # GitHub runs a step without a shell of its own as `bash -e`
+            result = subprocess.run(["bash", "-e", "-c", step.group(1)], cwd=self.directory,
+                                    capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
     def test_update_replaces_floor_with_sorted_valid_entries(self):
         result = self.run_gate([
