@@ -124,14 +124,14 @@ jobs:
         run: |
           cases="activation softmax tilematmul_rt gemm"
           bash compile.sh out $cases
-          # compile.sh pipes spirv-val through head, so its own "rc" line is not the validator's: check each module here
+          # compile.sh only prints the validator's result: check each module here
           fail=0
           for c in $cases; do
             if [ ! -s "out/$c.spv" ]; then echo "::error::$c: no SPIR-V produced"; fail=1; continue; fi
             spirv-val --target-env vulkan1.3 "out/$c.spv" || { echo "::error::$c: spirv-val failed"; fail=1; }
           done
           exit $fail
-      - name: Compile the matmul2d and convolution2d cooperative-matrix paths, h1_scan and the SIMD-group votes
+      - name: Compile the matmul2d and convolution2d cooperative-matrix paths, h1_scan, the SIMD-group votes and the barriers
         env:
           M2V_REQUIRE_E2E: 1  # a missing tool fails here instead of skipping
           SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
@@ -144,6 +144,7 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_multidimensional_index.py -v
           python3 -m unittest discover -s tools/tests -p test_h1_scan.py -v
           python3 -m unittest discover -s tools/tests -p test_simd_vote.py -v
+          python3 -m unittest discover -s tools/tests -p test_barrier_flags.py -v
           python3 -m unittest discover -s tools/tests -p test_coherent_device.py -v
       - name: Host-joined sources in the sweep's inventory
         env:

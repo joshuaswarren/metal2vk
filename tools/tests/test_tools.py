@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -98,6 +99,32 @@ class GenShimExtras(unittest.TestCase):
         for t in ("char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "float", "half"):
             for w in (2, 3, 4, 8, 16):
                 self.assertIn(f"#define {t}{w}(...) m2v::mk<{t}{w}>(__VA_ARGS__)", header)
+
+
+class CompileScript(unittest.TestCase):
+    def test_the_printed_result_is_the_validators(self):
+        for rc in (0, 1):
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp:
+                stub = 'while [ $# -gt 1 ]; do [ "$1" = -o ] && echo x > "$2"; shift; done\n'
+                for name, body in (("clang", stub), ("opt", stub), ("clspv", stub), ("spirv-val", f"exit {rc}\n")):
+                    tool = Path(tmp) / name
+                    tool.write_text("#!/bin/bash\n" + body)
+                    tool.chmod(0o755)
+                env = {"PATH": f"{tmp}:/usr/bin:/bin", "HOME": tmp, "UZU_ROOT": tmp, "CLSPV": f"{tmp}/clspv"}
+                r = subprocess.run(["bash", str(ROOT / "compile.sh"), f"{tmp}/out", "softmax"], env=env,
+                                   capture_output=True, text=True, timeout=60)
+                self.assertIn(f"spirv-val rc={rc} ", r.stdout, r.stderr)
+
+
+class FrontDoorFingerprint(unittest.TestCase):
+    def test_a_named_pipe_beside_the_kernel_does_not_block(self):
+        # m2v-compile hashes the two directories above a kernel; for /tmp/x/k.metal that is all of /tmp, pipes included
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "k.h").write_text("x")
+            os.mkfifo(Path(tmp) / "pipe")
+            code = f"import runpy; print(runpy.run_path({str(ROOT / 'tools/m2v-compile')!r})['tree_hash']({tmp!r}))"
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":
