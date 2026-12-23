@@ -4,6 +4,7 @@
 //   linear_silu      one simdgroup, 16x32 tile, K = 64, bias + SiLU
 //   gate_silu_x4     the Qwen4 bf16_nax tile shape in f32: 64x64 over four simdgroups, a runtime tile origin, SiLU
 //   linear_acc_tg    threadgroup operands, accumulate, bias and no activation
+//   plain_run        matmul2d::run without an epilogue, device operands then threadgroup ones
 #include "metal_stdlib"
 #include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"
 using namespace metal;
@@ -46,4 +47,21 @@ __kernel __attribute__((reqd_work_group_size(32, 1, 1))) void linear_acc_tg(
   op.m2v_run_epilogue(tx, tw, ty, bias, m2v_epilogue::identity{});
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint i = lane; i < 256; i += 32) y[i] = tgy[i];
+}
+
+__kernel __attribute__((reqd_work_group_size(32, 1, 1))) void plain_run(
+    __global float* x, __global float* w, __global float* y) {
+  __local float tgx[256], tgy[256];
+  const uint lane = get_local_id(0);
+  constexpr auto desc = matmul2d_descriptor(16, 16, 16, false, false, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroup> op;
+  const dextents<int, 2> e(16, 16);
+  DevT tx(x, e), tw(w, e), ty(y, e);
+  op.run(tx, tw, ty);
+  for (uint i = lane; i < 256; i += 32) tgx[i] = x[i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  TgT sx(tgx, e), sy(tgy, e);
+  op.run(sx, sx, sy);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint i = lane; i < 256; i += 32) y[256 + i] = tgy[i];
 }

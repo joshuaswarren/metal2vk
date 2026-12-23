@@ -333,6 +333,10 @@ class EndToEnd(unittest.TestCase):
         for op in ("TypeCooperativeMatrixKHR", "CooperativeMatrixLoadKHR", "CooperativeMatrixMulAddKHR",
                    "CooperativeMatrixLengthKHR", "CooperativeMatrixStoreKHR"):
             self.assertIn("Op" + op, text)
+        kernels = text.count("OpEntryPoint")
+        self.assertEqual(kernels, 4)
+        bodies = text.split(" = OpFunction ")[1:]  # none of the kernels fell back to the emulation
+        self.assertEqual(sum("OpCooperativeMatrixMulAddKHR" in b for b in bodies), kernels)
         self.assertIn("OpMemoryModel Logical Vulkan", text)
         self.assertNotIn(" Coherent", text)
         accumulator = next(line.split()[0] for line in text.splitlines()

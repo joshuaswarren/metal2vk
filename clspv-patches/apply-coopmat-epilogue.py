@@ -102,8 +102,9 @@ SPIRVID SPIRVProducerPassImpl::M2vGenerateCm16(CallInst *Call) {
   if (Op == "zero")
     return write(M2vMm2dNull);
   if (Op == "load") {
+    SPIRVID p = M2vFloatPtr(arg(0));
     SPIRVOperandVec L;
-    L << cm << arg(0) << getSPIRVInt32Constant(0) << arg(1);
+    L << cm << p << getSPIRVInt32Constant(0) << arg(1);
     return write(addSPIRVInst(spv::OpCooperativeMatrixLoadKHR, L));
   }
   if (Op == "mma") {
@@ -113,10 +114,11 @@ SPIRVID SPIRVProducerPassImpl::M2vGenerateCm16(CallInst *Call) {
       exit(3);
     }
     const uint64_t fl = FC->getZExtValue();
+    SPIRVID pa = M2vFloatPtr(arg(0)), pb = M2vFloatPtr(arg(2));
     SPIRVOperandVec A, B;
-    A << M2vMm2dCm[0] << arg(0) << getSPIRVInt32Constant((uint32_t)(fl & 1)) << arg(1);
+    A << M2vMm2dCm[0] << pa << getSPIRVInt32Constant((uint32_t)(fl & 1)) << arg(1);
     SPIRVID a = addSPIRVInst(spv::OpCooperativeMatrixLoadKHR, A);
-    B << M2vMm2dCm[1] << arg(2) << getSPIRVInt32Constant((uint32_t)((fl >> 1) & 1)) << arg(3);
+    B << M2vMm2dCm[1] << pb << getSPIRVInt32Constant((uint32_t)((fl >> 1) & 1)) << arg(3);
     SPIRVID b = addSPIRVInst(spv::OpCooperativeMatrixLoadKHR, B);
     SPIRVID c = read();
     SPIRVOperandVec M;
@@ -125,8 +127,9 @@ SPIRVID SPIRVProducerPassImpl::M2vGenerateCm16(CallInst *Call) {
   }
   if (Op == "bias") {
     // RowMajor with stride 0: every row reads p[0..15], so the vector is broadcast down the columns
+    SPIRVID p = M2vFloatPtr(arg(0));
     SPIRVOperandVec L;
-    L << cm << arg(0) << getSPIRVInt32Constant(0) << getSPIRVInt32Constant(0);
+    L << cm << p << getSPIRVInt32Constant(0) << getSPIRVInt32Constant(0);
     SPIRVID b = addSPIRVInst(spv::OpCooperativeMatrixLoadKHR, L);
     SPIRVID t = read();
     SPIRVOperandVec A;
@@ -152,9 +155,10 @@ SPIRVID SPIRVProducerPassImpl::M2vGenerateCm16(CallInst *Call) {
     return SPIRVID();
   }
   if (Op == "store") {
+    SPIRVID p = M2vFloatPtr(arg(0));
     SPIRVID t = read();
     SPIRVOperandVec S;
-    S << arg(0) << t << getSPIRVInt32Constant(0) << arg(1);
+    S << p << t << getSPIRVInt32Constant(0) << arg(1);
     addSPIRVInst(spv::OpCooperativeMatrixStoreKHR, S);
     return SPIRVID();
   }
@@ -168,7 +172,9 @@ SPIRVID SPIRVProducerPassImpl::M2vGenerateMatmul2d(CallInst *Call) {
 # 4. call hook and the per-function variable (after the capabilities: the variable's type needs the matrix type)
 sub("    return M2vGenerateMatmul2d(Call);\n",
     "    return M2vGenerateMatmul2d(Call);\n  if (M2vIsCm16(Call->getCalledFunction()))\n    return M2vGenerateCm16(Call);\n")
-sub("      M2vEmitMm2dCaps(F);\n", "      M2vEmitMm2dCaps(F);\n      M2vEmitCm16Var(F);\n")
+# (the hook's `if (entry block)` has no braces, so a line added after it runs for every block: guard the variable itself)
+sub("      M2vEmitMm2dCaps(F);\n",
+    "      M2vEmitMm2dCaps(F);\n    if (&BB == &F.getEntryBlock())\n      M2vEmitCm16Var(F);\n")
 
 # 5. binary writer: the length query has a result type and a result id
 sub("    case spv::OpCooperativeMatrixLoadKHR:\n",
