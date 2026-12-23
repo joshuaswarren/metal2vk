@@ -105,9 +105,16 @@ def _spans(text, diagnostics, path):
         starts.append(starts[-1] + len(ln) + 1)
 
     def offset(line, col):
-        if not 1 <= line <= len(lines) or not 1 <= col <= len(lines[line - 1]) + 1:
+        # clang counts a column in bytes of the UTF-8 text; the offset is in characters
+        if not 1 <= line <= len(lines):
             return None
-        return starts[line - 1] + col - 1
+        raw = lines[line - 1].encode()
+        if not 1 <= col <= len(raw) + 1:
+            return None
+        try:
+            return starts[line - 1] + len(raw[:col - 1].decode())
+        except UnicodeDecodeError:      # a column inside a character
+            return None
 
     spans, touched = [], set()
     for l0, c0, l1, c1 in failed_copies(diagnostics, path):

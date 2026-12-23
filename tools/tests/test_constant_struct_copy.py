@@ -139,6 +139,18 @@ class Diagnostics(unittest.TestCase):
         # one past the last character is the end of the line, which a range may name
         self.assertEqual(constant_copy.rewrite(text, diagnostic([(1, 9, 1, 12)], line=1), "k.cl"), "Seg s = m2v_constant_value(one)\n+two;\n")
 
+    def test_a_column_counts_bytes(self):
+        # clang's column for `segs[i]` after a comment of 7 characters and 10 bytes
+        text = "/* caf\u00e9 \u2014 */ const Seg s = segs[i];\n"
+        col = len(text.split("segs")[0].encode()) + 1
+        self.assertEqual(col, text.index("segs") + 1 + 3)
+        self.assertEqual(constant_copy.rewrite(text, diagnostic([(1, col, 1, col + 7)], line=1), "k.cl"), text.replace("segs[i]", "m2v_constant_value(segs[i])"))
+        # a column inside a character names nothing
+        inside = len(b"/* caf") + 2
+        self.assertIsNone(constant_copy.rewrite(text, diagnostic([(1, inside, 1, col + 7)], line=1), "k.cl"))
+        # and the end of the line is counted in bytes too
+        self.assertIsNone(constant_copy.rewrite(text, diagnostic([(1, col, 1, len(text.encode()) + 5)], line=1), "k.cl"))
+
     def test_two_statements_are_not_one_operand(self):
         text = "Seg s = a; Seg t = b;\n"
         self.assertEqual(text[8:20], "a; Seg t = b")
@@ -359,6 +371,7 @@ struct Segment { uint first; unsigned short count; unsigned short gain; };   // 
 extern "C" void constant_struct_copy(const float* x, float* out, const CopyArgs* args, const Segment* segs, uint row);
 extern "C" void every_address_space(const Segment* constant_seg, Segment* device_seg, uint* out);
 extern "C" void every_shape(const Segment* segs, uint* out, uint pick);
+enum { SHAPES = 10 };
 
 int main(int argc, char** argv) {
   if (argc < 3) return 2;
@@ -375,9 +388,9 @@ int main(int argc, char** argv) {
   Segment device_seg = segs[1];
   every_address_space(segs.data(), &device_seg, spaces);
   std::fwrite(spaces, sizeof(uint), 8, stdout);
-  uint shapes[2][5];
+  uint shapes[2][SHAPES];
   for (uint pick = 0; pick < 2; pick++) every_shape(segs.data(), shapes[pick], pick);
-  std::fwrite(shapes, sizeof(uint), 10, stdout);
+  std::fwrite(shapes, sizeof(uint), 2 * SHAPES, stdout);
   return 0;
 }
 """
@@ -416,8 +429,17 @@ kernel void every_address_space(constant Segment* constant_seg, device Segment* 
 # The other ways a kernel can write the copy. The driver's corpus has the initializer, the argument and the returned value; these are here so
 # that each shape clang reports is one the pass turns into a correct copy, or leaves.
 SHAPES = r"""
+#define M2V_TEST_RECORD(p, i) p[i]
+struct Wide { uint n; Segment inner; };
+constant Wide WIDE = {7u, {41u, 9, 1.0h}};
+struct Holder {
+  Segment s;
+  uint n;
+  Holder(constant Segment* segs, uint i) : s(segs[i]), n(i) {}
+};
 static Segment by_return(constant Segment* segs, uint i) { return segs[i]; }
 static uint packed(Segment s) { return s.first * 65536u + (uint)s.count; }
+static uint by_default(Segment s = FIXED[1]) { return packed(s); }
 kernel void every_shape(constant Segment* segs, device uint* out, uint pick) {
   Segment assigned;
   assigned.first = 99u;
@@ -430,8 +452,22 @@ kernel void every_shape(constant Segment* segs, device uint* out, uint pick) {
   out[2] = packed(direct);
   out[3] = packed(braced);
   out[4] = packed(by_return(segs, 3u));
+  // the operand is evaluated once: two copies move the index by two
+  uint i = 0u;
+  const Segment first = segs[i++];
+  const Segment second = segs[i++];
+  out[5] = packed(second) - packed(first) + i * 0x10000000u;
+  out[6] = packed(Holder(segs, 3u).s);
+  out[7] = packed(M2V_TEST_RECORD(segs, 2u));
+  out[8] = by_default() + packed(WIDE.inner) * 256u;
+  /* @WIDE_COMMENT@ */	const Segment late = segs[3]; out[9] = packed(
+      segs[1]
+  ) ^ packed(late);
 }
 """
+
+# a comment that takes more bytes than characters, in a file that stays ASCII
+SHAPES = SHAPES.replace("@WIDE_COMMENT@", "caf\u00e9 \u2014")
 
 # Copies the pass cannot make, each with the text it must leave as it found it.
 LEFT = {
@@ -442,6 +478,27 @@ struct Seg { uint a; };
 kernel void k(device uint* out, constant Seg& one) {
   auto get = [=]() { return one.a; };
   out[0] = get();
+}
+""",
+    "a range-for over a table": r"""
+#include <metal_stdlib>
+using namespace metal;
+struct Seg { uint a; };
+constant Seg TABLE[2] = {{1u}, {3u}};
+kernel void k(device uint* out) {
+  uint t = 0u;
+  for (const Seg s : TABLE) t += s.a;
+  out[0] = t;
+}
+""",
+    "a copy inside a macro": r"""
+#include <metal_stdlib>
+using namespace metal;
+struct Seg { uint a; };
+#define LOAD(i) const Seg s = segs[i];
+kernel void k(device uint* out, constant Seg* segs) {
+  LOAD(1u)
+  out[0] = s.a;
 }
 """,
     "a struct with a copy constructor of its own": r"""
@@ -530,7 +587,7 @@ class Shim(unittest.TestCase):
         r = subprocess.run([str(self.exe), str(rows), str(n)], input=data, capture_output=True, timeout=120, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
         words = (rows + 2) * 4 * 4
-        self.shapes = struct.unpack("<10I", r.stdout[words + 32:])
+        self.shapes = struct.unpack("<20I", r.stdout[words + 32:])
         return r.stdout[:words], reference(scale, bias, segs[:rows], x), struct.unpack("<8I", r.stdout[words:words + 32]), segs
 
     def test_every_word_is_the_reference(self):
@@ -569,7 +626,13 @@ class Shim(unittest.TestCase):
                 self.assertEqual(len(set(word[:4])), 4, "the four records have to differ")
                 # assigned, chosen, direct, braced, returned; `chosen` with pick 0 and with pick 1
                 self.assertEqual(self.shapes[:5], (word[0], word[2], word[1], word[2], word[3]))
-                self.assertEqual(self.shapes[5:], (word[0], word[1], word[1], word[2], word[3]))
+                self.assertEqual(self.shapes[10:15], (word[0], word[1], word[1], word[2], word[3]))
+                # two copies of segs[i++]; a member initializer; a macro's result; a default argument and a member of a struct in
+                # `constant` memory; a copy behind a tab and a comment that is longer in bytes than in characters, and one over three lines
+                fixed, wide = 5 * 65536 + 4, 41 * 65536 + 9
+                rest = ((word[1] - word[0] + 2 * 0x10000000) % 2 ** 32, word[3], word[2], (fixed + wide * 256) % 2 ** 32, word[1] ^ word[3])
+                self.assertEqual(self.shapes[5:10], rest)
+                self.assertEqual(self.shapes[15:], rest)
 
     def test_a_copy_the_pass_cannot_make_is_left(self):
         td = pathlib.Path(self.dir.name)
@@ -586,12 +649,13 @@ class Shim(unittest.TestCase):
                 self.assertEqual(cl.read_text(), text)
 
     def test_the_copies_of_the_case_are_wrapped(self):
-        # four by-value arguments, the row's record and the table's record in the kernel, the row's record in the template; and five shapes
+        # four by-value arguments, the row's record and the table's record in the kernel, the row's record in the template; and the shapes
         text = self.cl.read_text()
-        self.assertEqual(self.wrapped, 7 + 5)
-        tail = text[text.index("static Segment by_return"):]
-        self.assertEqual(sorted(re.findall(r"m2v_constant_value\(([^()]+)\)", tail)),
-                         ["pick ? segs[1] : segs[2]", "segs[0]", "segs[1]", "segs[2]", "segs[i]"])
+        tail = text[text.index("#define M2V_TEST_RECORD"):]
+        wraps = sorted(re.findall(r"m2v_constant_value\(((?:[^()]|\([^()]*\))+)\)", tail))
+        self.assertEqual(wraps, ["FIXED[1]", "M2V_TEST_RECORD(segs, 2u)", "WIDE.inner", "pick ? segs[1] : segs[2]", "segs[0]", "segs[1]", "segs[1]", "segs[2]",
+                                 "segs[3]", "segs[i++]", "segs[i++]", "segs[i]", "segs[i]"])
+        self.assertEqual(self.wrapped, 7 + len(wraps))
         self.assertEqual(sorted(re.findall(r"m2v_constant_value\(([^()]+)\)", text[:text.index("template <typename P>")])),
                          ["FIXED[row & 1u]", "args", "args", "args", "segs[row]", "segs[row]", "segs[row]"])
 
