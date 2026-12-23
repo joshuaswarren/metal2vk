@@ -61,6 +61,14 @@ def calls(*statements):
 
 
 class ShimIR(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            calls()  # the shim alone: a clang too old for it says nothing about these calls
+        except AssertionError as e:
+            if os.environ.get("M2V_REQUIRE_E2E"):
+                raise
+            raise unittest.SkipTest(str(e))
     def test_a_barrier_orders_every_memory_it_names(self):
         for call, builtin in (("threadgroup_barrier", "barrier"), ("simdgroup_barrier", "sub_group_barrier")):
             with self.subTest(call=call):
@@ -82,7 +90,8 @@ class FrontDoor(unittest.TestCase):
         clang, opt, clspv = (harness.tool(*t) for t in (("CLANG", "clang"), ("OPT", "opt"), ("CLSPV", "clspv")))
         val, dis = harness.tool("SPIRV_VAL", "spirv-val"), harness.tool("SPIRV_DIS", "spirv-dis")
         with tempfile.TemporaryDirectory() as td:
-            src = pathlib.Path(td) / "barriers.metal"
+            src = pathlib.Path(td) / "src" / "barriers.metal"  # m2v-compile hashes the two directories above the kernel
+            src.parent.mkdir()
             src.write_text(KERNEL)
             env = dict(os.environ, CLANG=clang, OPT=opt, CLSPV=clspv,
                        PATH=os.pathsep.join([str(pathlib.Path(val).parent), os.environ["PATH"]]))

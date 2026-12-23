@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -113,6 +114,17 @@ class CompileScript(unittest.TestCase):
                 r = subprocess.run(["bash", str(ROOT / "compile.sh"), f"{tmp}/out", "softmax"], env=env,
                                    capture_output=True, text=True, timeout=60)
                 self.assertIn(f"spirv-val rc={rc} ", r.stdout, r.stderr)
+
+
+class FrontDoorFingerprint(unittest.TestCase):
+    def test_a_named_pipe_beside_the_kernel_does_not_block(self):
+        # m2v-compile hashes the two directories above a kernel; for /tmp/x/k.metal that is all of /tmp, pipes included
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "k.h").write_text("x")
+            os.mkfifo(Path(tmp) / "pipe")
+            code = f"import runpy; print(runpy.run_path({str(ROOT / 'tools/m2v-compile')!r})['tree_hash']({tmp!r}))"
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":
