@@ -153,6 +153,7 @@ jobs:
       OPT: opt-23
       CLSPV: ${{ github.workspace }}/clspv/build/bin/clspv
       SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+      SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis  # m2v-reflect.py
       MLX_SRC: ${{ github.workspace }}/mlx
     steps:
       - uses: actions/checkout@v4

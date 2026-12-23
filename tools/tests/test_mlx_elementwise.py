@@ -82,6 +82,8 @@ class Kernel:
         self.args = [a["name"] for a in row["args"] if a["kind"] != "builtin"]
         ir = re.sub(r"(?m)^target (datalayout|triple) = .*$", "", paths["ll"].read_text())
         ir = re.sub(r"\bspir_(kernel|func) ", "", ir)
+        if re.search(r"\bdouble\b", ir):
+            raise AssertionError(f"{name}: the kernel computes in double, which Metal does not have")
         base = pathlib.Path(td) / f"host_{name}"
         base.with_suffix(".ll").write_text(ir)
         n = len(self.args)
@@ -239,6 +241,13 @@ class Rewrites(unittest.TestCase):
         self.assertEqual(f(by_ref), by_ref)
 
 
+    def test_float_literals_get_their_suffix(self):
+        f = m2v_sweep.float_literals
+        self.assertEqual(f("x * 0.1 + 1. - .5 + 2e-3 + 1.5E+2 + 0x1.8p3"), "x * 0.1f + 1.f - .5f + 2e-3f + 1.5E+2f + 0x1.8p3f")
+        same = '1.0f 2.h 3e4f 0x1p3f 7 0x1e5 v.x a1.b "0.5 of %f" x1e5 0.0h'
+        self.assertEqual(f(same), same)
+
+
 class HostRun(unittest.TestCase):
     """What both layers that run code need: tools, a directory, and the pipeline set to them."""
     defs = ()
@@ -309,10 +318,12 @@ class Shim(HostRun):
 
     def test_a_literal_without_a_suffix_is_a_float(self):
         a = values("float32", 1)
-        got = self.elementwise("literals", "float", "float", "a[i] * 0.1", a)
         with np.errstate(all="ignore"):
             want, double = a * np.float32(0.1), (a.astype(np.float64) * 0.1).astype(np.float32)
-        self.same_bits(got, want, "float32")
+        self.same_bits(self.elementwise("literals", "float", "float", "a[i] * 0.1", a), want, "float32")
+        # clang's own flag for this loses its effect when a template is instantiated
+        head = "template <typename T> T tenth(T x) { return x * 0.1; }\n"
+        self.same_bits(self.elementwise("literals_in_a_template", "float", "float", "tenth(a[i])", a, head=head), want, "float32")
         finite = np.isfinite(a)
         self.assertGreater(np.count_nonzero(want[finite] != double[finite]), 100, "these inputs do not tell float from double")
 

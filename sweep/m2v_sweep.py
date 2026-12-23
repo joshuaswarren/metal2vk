@@ -343,6 +343,17 @@ def builtin_collisions(text):
     return DOT_DEF.sub(lambda m: m.group(1) + "m2v_dot" + m.group(2), text)
 
 
+FLOAT_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+|'
+                           r"0[xX][0-9a-fA-F]*\.?[0-9a-fA-F]*[pP][+-]?\d+)(?![\w.])")
+
+
+def float_literals(text):
+    """A floating literal without a suffix is a float in Metal, which has no double, and a double in C++ for OpenCL: `x * 0.1`
+    would be a double product, rounded to float afterwards. Give it the suffix. Clang's -cl-single-precision-constant is not
+    enough: it is an implicit cast, and instantiating a template drops it."""
+    return FLOAT_LITERAL.sub(lambda m: m.group(1) + "f" if m.group(1) else m.group(0), text)
+
+
 # `constant` already implies const in Metal; `const constant char*` says it twice and stays as it is.
 CONSTANT_CHAR_PTR = re.compile(r"(?<!const )\bconstant\s+char(\s*\*)")
 NARROW_CAST = re.compile(r"\bstatic_cast<\s*(bfloat16_t|bfloat|float16_t|half)\s*>\s*\(")
@@ -1677,13 +1688,12 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     if mentions_mpp(src_path, include_dirs):
         pre += '#include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"\n'
     cl.write_text(pre + VEC_ALIASES + class_conditional_operands(program_const_values(identity_deduction(vec_ctor_calls(
-        uzu_compat(builtin_collisions(function_constant_defaults(mlx_elementwise_spellings(norm_decls(strip_annotate(src)))))))))) +
+        uzu_compat(builtin_collisions(function_constant_defaults(mlx_elementwise_spellings(float_literals(norm_decls(strip_annotate(src))))))))))) +
         '\n#line 1 "m2v-wrapper"\n' + wsrc)
     ll = d / "ll" / (tag + ".ll")
     ll.parent.mkdir(parents=True, exist_ok=True)
     cmd = [CLANG, "--target=" + ("spir64" if psb_case(tag) else "spir"), "-x", "cl", "-cl-std=clc++2021", "-Xclang", "-finclude-default-header",
            "-cl-ext=-__opencl_c_generic_address_space", *(fe_opt if fe_opt is not None else FE_OPT), "-fno-strict-return", "-cl-kernel-arg-info", "-w", "-ferror-limit=100",
-           "-cl-single-precision-constant",  # Metal has no double: `x * 0.1` is a float product, not a double one rounded afterwards
            *M2V_DEFS, *defs, f"-I{INC}", *[f"-I{x}" for x in include_dirs], "-S", "-emit-llvm", str(cl), "-o", str(ll)]
     rc, out, _ = sh(cmd)
     errs = [ln for ln in out.splitlines() if " error: " in ln or "fatal error" in ln]
