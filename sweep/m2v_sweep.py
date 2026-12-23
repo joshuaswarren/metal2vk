@@ -55,8 +55,9 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))   # host_join sits beside this file, whichever way this module was loaded
+    sys.path.insert(0, str(HERE))   # host_join and spv_coherent sit beside this file, whichever way this module was loaded
 import host_join
+import spv_coherent
 
 INC = pathlib.Path(os.environ.get("M2V_INCLUDE", HERE.parent / "include"))  # another shim, to measure a baseline
 CLANG = os.environ.get("CLANG", "clang-19")
@@ -434,6 +435,12 @@ def classify(raw, tg_counter, grp_counter, thr_counter, ax_counter):
     decl, attrs = take_attrs(raw)
     atags, attrs = annotate_tags(attrs)
     tags = atags
+    # Metal 3.2 `coherent(device)`: part of no OpenCL type, so it leaves the declaration here and comes back as a
+    # decoration of the buffer in the module (process_once, spv_coherent.py)
+    coherent = re.search(r"\bcoherent\s*\(\s*(\w+)\s*\)", decl)
+    if coherent:
+        decl = (decl[:coherent.start()] + " " + decl[coherent.end():]).strip()
+        tags = dict(tags, coherent=[coherent.group(1)])
     p.raw, p.attrs, p.tags = raw, attrs, tags
     p.type, p.name, p.dims = split_decl(decl)
     p.decl = decl
@@ -1869,6 +1876,25 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["detail"] = "\n".join(lines[:6])[:600]
         return row, {}, [], m4
     row["spv"] = "ok"
+    kernel_args = [p for p in params if p.kernel_decl]
+    device_coherent = [n for n, p in enumerate(kernel_args) if p.tags.get("coherent") == ["device"]]
+    system_coherent = [p.name for p in kernel_args if p.tags.get("coherent") == ["system"]]
+    if system_coherent:
+        # coherent with the CPU as well: a Vulkan module has no scope above the device
+        row["coherent"] = {"args": system_coherent, "module": "not expressed: coherent(system) has no counterpart in a Vulkan module"}
+    elif device_coherent:
+        # the row says what became of the qualifier: a module that cannot carry it stays a module, and is not called coherent
+        row["coherent"] = {"args": [kernel_args[n].name for n in device_coherent]}
+        try:
+            if os.environ.get("M2V_NO_COHERENT"):   # a baseline: the module as clspv leaves it
+                raise spv_coherent.NotCoherent("M2V_NO_COHERENT is set")
+            data, _, absent = spv_coherent.decorate(spv.read_bytes(), device_coherent, len(kernel_args))
+            spv.write_bytes(data)
+            row["coherent"]["module"] = "Coherent"
+            if absent:      # clspv drops an argument the kernel never uses: no memory to mark
+                row["coherent"]["unused"] = [kernel_args[n].name for n in absent]
+        except spv_coherent.NotCoherent as e:
+            row["coherent"]["module"] = f"not expressed: {e}"
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"

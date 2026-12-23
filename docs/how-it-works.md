@@ -77,6 +77,25 @@ The type `simdgroup_matrix<T,8,8>` keeps Apple's per-lane fragment layout. It ha
 
 The header `include/MetalPerformancePrimitives/MetalPerformancePrimitives.h` emulates `mpp::tensor_ops` (`tensor`, `dextents`, `matmul2d`, cooperative tensors). It uses the layout that MLX's NAX kernels, uzu and TensorFold pack for. Kernels written for the other (strict) hardware layout translate to valid SPIR-V, but their results land permuted. The header says which. See [coopmat-shapes.md](coopmat-shapes.md) for the cooperative matrix shapes the driver offers.
 
+### Device coherence: fences and `coherent(device)`
+
+Some kernels hand data from one threadgroup to another in a single dispatch: every threadgroup writes its part, counts itself on an atomic counter, and the one that arrives last reads all the parts. Metal needs two things for that, and each has a Vulkan counterpart.
+
+| Metal | module |
+|---|---|
+| `atomic_thread_fence(flags, order, scope)` | `OpMemoryBarrier`, with scope Device, Workgroup or Subgroup. A fence with `thread_scope_thread` is nothing. |
+| `coherent(device)` on a buffer | the `Coherent` decoration on the buffer's variable |
+
+A fence does not wait for other threads, and kernels take one in a single thread (`if (last) atomic_thread_fence(...)`). The shim used to lower it to `barrier()`, a control barrier. A control barrier that part of a threadgroup never reaches is undefined, so that was wrong for these kernels.
+
+The shim drops `coherent(...)` from the declaration, since OpenCL has no such qualifier. The sweep reads it from the entry's parameters and `sweep/spv_coherent.py` decorates the buffer after clspv. clspv already decorates a buffer that the kernel both reads and writes; the pass also covers one the kernel only reads or only writes. The row's `coherent` field names the arguments and says what the module carries. Three kinds of module do not carry it, and the field says `not expressed` with the reason:
+
+- a module with the Vulkan memory model (the cooperative-matrix modules), which has no `Coherent`;
+- a 64-bit module whose buffers are addresses, which has no buffer variable;
+- `coherent(system)`, coherence with the CPU, which a Vulkan module cannot state.
+
+`cases/coherent_device.metal` is the handoff, and `tools/tests/test_coherent_device.py` checks it. `M2V_NO_COHERENT=1` leaves the module as clspv wrote it.
+
 ## Running a kernel
 
 The runner must follow the clspv conventions. The file `m2v-run.c` does.
