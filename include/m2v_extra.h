@@ -102,6 +102,32 @@ M2V_SIMD_RED(simd_min, sub_group_reduce_min)
 M2V_SIMD_RED(simd_prefix_inclusive_sum, sub_group_scan_inclusive_add)
 M2V_SIMD_RED(simd_prefix_exclusive_sum, sub_group_scan_exclusive_add)
 
+// ---- simd votes: the subgroup vote and ballot instructions (OpGroupNonUniformAny/All/Elect/Ballot) ----
+// Bit i of a vote is thread i of the simdgroup. A Vulkan ballot is four 32-bit words; Metal's is 64 bits wide.
+class simd_vote {
+public:
+  typedef ulong vote_t;
+  explicit constexpr simd_vote(vote_t v = 0) : m2v_v(v) {}
+  explicit constexpr operator vote_t() const { return m2v_v; }
+  // true when every thread of the simdgroup voted true: an inactive thread makes it false, unlike simd_all
+  bool all() const {
+    const uint n = get_max_sub_group_size();
+    return m2v_v == (n >= 64u ? ~(vote_t)0 : ((vote_t)1 << n) - 1);
+  }
+  bool any() const { return m2v_v != 0; }
+
+private:
+  vote_t m2v_v;
+};
+METAL_FUNC bool simd_any(bool expr) { return sub_group_any(expr ? 1 : 0) != 0; }
+METAL_FUNC bool simd_all(bool expr) { return sub_group_all(expr ? 1 : 0) != 0; }
+METAL_FUNC bool simd_is_first() { return sub_group_elect() != 0; }
+METAL_FUNC simd_vote simd_ballot(bool expr) {
+  const uint4 b = sub_group_ballot(expr ? 1 : 0);
+  return simd_vote((simd_vote::vote_t)b.x | ((simd_vote::vote_t)b.y << 32));
+}
+METAL_FUNC simd_vote simd_active_threads_mask() { return simd_ballot(true); }
+
 // ---- quad (4-lane) operations ----
 template <typename T> METAL_FUNC T quad_sum(T x) {
   T y = x + simd_shuffle_xor(x, (ushort)1);
