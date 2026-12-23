@@ -44,25 +44,38 @@ files, compiled with `M2V_DEFS="-D__METAL_VERSION__=400 -DM2V_MPP_COOPMAT"`, cla
 |---|---|
 | main db5816e | 151 of 371 (40.7%) |
 | with the SIMD-group votes (`simd_any`, `simd_all`, `simd_ballot`, `simd_active_threads_mask`, `simd_is_first`, `simd_vote`) | 180 of 371 (48.5%) |
+| with `tensor.slice<E0, E1>(x, y)`, the slice with static extents | 192 of 371 (51.8%) |
 
 `simd_any` was the first error of 40 entries: these kernels vote on a NaN or an out-of-range value before they take a quantized fast path. With
 the votes in the shim (`include/m2v_extra.h`) 29 of the 40 are valid and no entry is lost. Each vote is its subgroup instruction
 (`OpGroupNonUniformAny`, `All`, `Ballot`, `Elect`); clspv already lowered the OpenCL builtins, so there is no new patch.
 `tools/tests/test_simd_vote.py` runs `cases/simd_vote.metal` on the CPU with one thread per lane and checks the instructions in the compiled module.
 
-Of the 180 valid modules, 128 use subgroup instructions. 10 reach `matmul2d`: 6 multiply in cooperative matrices, and 4 compute per lane (the three
-int8 kernels of `qwen4/hc32_nax_i8.metal`, whose destination is an `int32_t` cooperative tensor, and `qwen4_df_q6_nax_head_topk`, whose sources are
-cooperative tensors). The three `simdgroup_matrix` kernels of `qwen3_5/fused.metal` multiply in cooperative matrices too.
+The static slice was the first error of 30 entries, the int8 and bfloat `matmul2d` kernels that walk K in blocks (`x.slice<64, 16>(k0, 0)`).
+12 of them are valid with it and none is lost. A run-time K now comes from the slice's extents; `tools/tests/test_coopmat_bf16_tile.py` checks
+that on tensors longer than the slices.
 
-The other 191 entries, by first error:
+Of the 192 valid modules, 128 use subgroup instructions. 20 reach `matmul2d`. 6 of those multiply in cooperative matrices. 14 compute per lane:
+
+- 9 multiply bfloat activations by `uint8_t` weights (`metal_nax_q8.metal`, `metal_nax_q8_dense.metal`). No shape in
+  [coopmat-shapes.md](coopmat-shapes.md) has a floating-point A and an integer B, so these need the weights widened to bfloat first, which is
+  exact for 8-bit values.
+- 4 multiply `int8_t` by `int8_t` into an `int32_t` cooperative tensor (`qwen4/hc32_nax_i8.metal`, `q4i_mm64`). The 8-bit matrix path takes
+  tensor destinations only, and none of the measured chips lists an 8-bit shape.
+- 1 takes cooperative tensors as sources (`qwen4_df_q6_nax_head_topk`).
+
+The three `simdgroup_matrix` kernels of `qwen3_5/fused.metal` multiply in cooperative matrices too.
+
+The other 179 entries, by first error:
 
 | entries | first error | where the fix is |
 |---|---|---|
 | 81 | a type, helper or macro that another file declares: the host joins several sources into one (`bf16_proj.metal` + `bf16_proj_fused.metal`) | sweep driver: compile the joined source |
-| 30 | `tensor.slice<E0, E1>(x, y)`, the slice with static extents, in the int8 and bfloat `matmul2d` kernels | shim |
-| 28 | clspv: no SPIR-V type for a private array or struct of pointers (`qwen4/moe_exl3.metal`, `moe_exl3_nax.metal`) | IR pre-pass or clspv |
+| 30 | clspv: no SPIR-V type for a private array or struct of pointers (`qwen4/moe_exl3.metal`, `moe_exl3_nax.metal`, `int8_exl3_prefill.metal`) | IR pre-pass or clspv |
 | 14 | a `constant` struct passed by value: the copy constructor cannot bind it (`qwen4/bf16_proj.metal`, `q8_proj.metal`) | driver source pass |
 | 10 | `packed_ushort4` | shim |
+| 10 | a `threadgroup` array declared inside a block (`metal_nax_q8_dense.metal`): OpenCL allows it only at the top of a kernel | driver source pass |
+| 6 | a Metal 4 tensor diagnostic that the driver reports as refused (`qwen4/int8_exl3_prefill.metal`, `gdn_chunk_nax.metal`) | not diagnosed |
 | 5 | `program scope variable must reside in global or constant address space` (`moe_route_group_nax16.metal`) | not diagnosed |
 | 4 | `?:` between a device vector and a thread vector (`bfloat4`) | shim or driver source pass |
 | 4 | clspv gives up on a pointer rewrite (`qwen4/safetensors_moe.metal`) | clspv |

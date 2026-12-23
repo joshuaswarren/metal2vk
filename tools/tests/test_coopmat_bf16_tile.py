@@ -3,7 +3,8 @@
 
   Shim      MetalPerformancePrimitives.h compiled for this machine and run. The cooperative-matrix path (the builtins are
             defined by the driver below) and the per-lane emulation are both compared with a reference, on slices of larger
-            tensors, on tiles that cross their edge, and for K below, on and between multiples of 16.
+            tensors, on tiles that cross their edge, for K below, on and between multiples of 16, and for a K that only
+            the static extents of a slice give.
   EndToEnd  clang -> patched clspv -> spirv-val on cases/coopmat_bf16_tile.cl, and how the tile reaches the lanes. Needs CLANG,
             OPT and CLSPV, and a spirv-val that knows SPV_KHR_bfloat16.
 
@@ -33,6 +34,16 @@ KERNELS = [
     ("f32_tg", 16, 32, None, 0, 0, 0, "float", "threadgroup", 1),
 ]
 
+# (kernel, K, rows of A's slice): operands sliced with static extents, slice<E0, E1>(x, y), as the Qwen4 dense kernels walk
+# K. The tensors hold more than K columns, so the run-time K has to come from the slice. The last kernel's slice of A has
+# half the rows of the tile: the other half lies past its edge, whatever the tensor holds there.
+STATIC = [
+    (("bf16_x4_slices", 64, 64, None, 0, 1, 0, "bfloat", "device", 4), 32, 64),
+    (("bf16_ta_acc_slices", 32, 16, None, 1, 0, 1, "bfloat", "device", 1), 48, 32),
+    (("f32_tg_slices", 16, 32, None, 0, 0, 0, "float", "threadgroup", 1), 16, 16),
+    (("f32_short_slices", 32, 16, None, 0, 0, 0, "float", "device", 1), 16, 16),
+]
+
 # a and b hold rows x k and k x n; the op computes the M x N tile whose corner is (m0, n0)
 KERNEL = """
 kernel void {name}({space} {elem}* a, {space} {elem}* b, device float* d, int rows, int n, int k, int m0, int n0) {{
@@ -40,8 +51,8 @@ kernel void {name}({space} {elem}* a, {space} {elem}* b, device float* d, int ro
   tensor<{space} {elem}, E, tensor_inline> ta(a, {ea}), tb(b, {eb});
   constexpr auto desc = matmul2d_descriptor({m}, {n}, {k}, {ta}, {tb}, false, matmul2d_descriptor::mode::{mode});
   matmul2d<desc, {scope}> op;
-  auto sa = ta.slice({sa});
-  auto sb = tb.slice({sb});
+  auto sa = ta.slice{sa};
+  auto sb = tb.slice{sb};
   auto c = op.get_destination_cooperative_tensor<decltype(sa), decltype(sb), float>();
   for (ushort i = 0; i < c.get_capacity(); ++i) {{
     const auto idx = c.get_multidimensional_index(i);
@@ -56,14 +67,24 @@ kernel void {name}({space} {elem}* a, {space} {elem}* b, device float* d, int ro
 """
 
 
+def slices(ta, tb, ks, ms):
+    """The slice arguments of A and B. With a static K the extents are static: K and ms rows for A, K and what is left for B."""
+    if ks is None:
+        return ("(m0, 0)" if ta else "(0, m0)"), ("(0, n0)" if tb else "(n0, 0)")
+    return ((f"<{ms}, {ks}>(m0, 0)" if ta else f"<{ks}, {ms}>(0, m0)"),
+            (f"<{ks}, dynamic_extent>(0, n0)" if tb else f"<dynamic_extent, {ks}>(n0, 0)"))
+
+
 def kernel_source():
-    return "\n".join(KERNEL.format(
-        name=name, m=m, n=n, k="dynamic_length_v<int>" if k is None else k, elem=elem, space=space,
-        ta="true" if ta else "false", tb="true" if tb else "false", mode="multiply_accumulate" if acc else "multiply",
-        ea="E(rows, k)" if ta else "E(k, rows)", eb="E(k, n)" if tb else "E(n, k)",
-        sa="m0, 0" if ta else "0, m0", sb="0, n0" if tb else "n0, 0",
-        scope="execution_simdgroup" if sg == 1 else f"execution_simdgroups<{sg}>",
-    ) for name, m, n, k, ta, tb, acc, elem, space, sg in KERNELS)
+    src = []
+    for (name, m, n, k, ta, tb, acc, elem, space, sg), ks, ms in [(kernel, None, None) for kernel in KERNELS] + STATIC:
+        sa, sb = slices(ta, tb, ks, ms)
+        src.append(KERNEL.format(
+            name=name, m=m, n=n, k="dynamic_length_v<int>" if k is None else k, elem=elem, space=space,
+            ta="true" if ta else "false", tb="true" if tb else "false", mode="multiply_accumulate" if acc else "multiply",
+            ea="E(rows, k)" if ta else "E(k, rows)", eb="E(k, n)" if tb else "E(n, k)", sa=sa, sb=sb,
+            scope="execution_simdgroup" if sg == 1 else f"execution_simdgroups<{sg}>"))
+    return "\n".join(src)
 
 
 # The epilogue suite's builtins up to its own kernel declarations, then the ones only this path calls. Every lane runs the
@@ -131,16 +152,20 @@ class Shim(unittest.TestCase):
         cls.dir = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.dir.cleanup)
         cls.real_bfloat = real_bfloat()
-        names = [k[0] for k in KERNELS]
+        names = [k[0] for k in KERNELS] + [k[0] for k, _, _ in STATIC]
         cls.exe = harness.build_shim(pathlib.Path(cls.dir.name), kernel_source(), DRIVER.replace(
             "@DECLS@", "\n".join(f"void {n}(void*, void*, void*, int, int, int, int, int);" for n in names)).replace(
             "@CALLS@", "\n".join(f'      if (!strcmp(v[1], "{n}")) {n}(a, b, d, p[0], p[1], p[2], p[3], p[4]);'
                                  for n in names)))
 
-    def check(self, path, kernel, rows, cols, k, m0, n0, subgroups=None):
+    def check(self, path, kernel, rows, cols, k, m0, n0, subgroups=None, ks=None, ms=None):
+        """The tensors have rows x k and k x cols elements. Slices with static extents show the op ks of the k columns and
+        ms rows of A from m0."""
         name, m, n, fixed_k, ta, tb, acc, elem, _, sg = kernel
         if fixed_k:
             k = fixed_k
+        used = ks or k
+        seen = min(rows, m0 + ms) if ms else rows
         with self.subTest(path=path, kernel=name, rows=rows, cols=cols, k=k, m0=m0, n0=n0, subgroups=subgroups):
             a, b, d = harness.values(rows * k, 1), harness.values(k * cols, 2), harness.values(m * n, 3)
             # NaN past the end: a product that read beyond the tensors shows
@@ -153,16 +178,16 @@ class Shim(unittest.TestCase):
                                input=b"".join(raw), capture_output=True, timeout=60, check=False)
             self.assertEqual(r.returncode, 0, r.stderr)
             tiles, *got = r.stdout.split()
-            whole = sum(m0 + r0 + 16 <= rows and n0 + c0 + 16 <= cols for r0 in range(0, m, 16) for c0 in range(0, n, 16))
+            whole = sum(m0 + r0 + 16 <= seen and n0 + c0 + 16 <= cols for r0 in range(0, m, 16) for c0 in range(0, n, 16))
             tiled = path == "coopmat" and (elem == "float" or self.real_bfloat)
-            self.assertEqual(int(tiles), whole if tiled and k >= 16 and (subgroups or sg) == sg else 0)
+            self.assertEqual(int(tiles), whole if tiled and used >= 16 and (subgroups or sg) == sg else 0)
             wrong = []
             for r0, c0 in itertools.product(range(m), range(n)):
-                inside = m0 + r0 < rows and n0 + c0 < cols
+                inside = m0 + r0 < seen and n0 + c0 < cols
                 if not tiled and not inside:
                     continue  # the emulation reads past the edge; kernels drop these elements
                 want = (d[r0 * n + c0] if acc else 0.0) + (sum(
-                    a[(m0 + r0) * k + i] * b[i * cols + n0 + c0] for i in range(k)) if inside else 0.0)
+                    a[(m0 + r0) * k + i] * b[i * cols + n0 + c0] for i in range(used)) if inside else 0.0)
                 if float(got[r0 * n + c0]) != want:
                     wrong.append((r0, c0, float(got[r0 * n + c0]), want))
             self.assertEqual(wrong[:3], [], f"{len(wrong)} wrong elements (row, column, got, want)")
@@ -175,6 +200,12 @@ class Shim(unittest.TestCase):
             self.check(path, kernel, m + 32, n + 16, 40, 32, 16)            # an interior tile of larger tensors
             self.check(path, kernel, m + 32 - 5, n + 16 - 9, 40, 32, 16)    # a tile over both edges
             self.check(path, kernel, 32 + 3, 16 + 2, 40, 32, 16)            # a tile with only a corner inside
+
+    def test_static_extents_of_a_slice_give_k(self):
+        for path, (kernel, ks, ms) in itertools.product(("coopmat", "emulated"), STATIC):
+            m, n = kernel[1:3]
+            self.check(path, kernel, m, n, ks + 24, 0, 0, ks=ks, ms=ms)
+            self.check(path, kernel, m + 32, n + 16, ks + 24, 32, 16, ks=ks, ms=ms)  # an interior tile of larger tensors
 
     def test_a_threadgroup_of_more_simdgroups_declines_the_matrix_path(self):
         for kernel in KERNELS:
@@ -225,7 +256,8 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("OpCapability BFloat16CooperativeMatrixKHR", self.text)
         matrix = {(t, use): i for i, t, use in re.findall(
             r"(%\S+) = OpTypeCooperativeMatrixKHR (%\S+) %uint_3 %uint_16 %uint_16 %uint_([012])\n", self.text)}
-        for name, elem in (("gemm_bf16_x4", bf16), ("gemm_bf16_tg", bf16), ("gemm_f32_rt", "%float")):
+        for name, elem in (("gemm_bf16_x4", bf16), ("gemm_bf16_tg", bf16), ("gemm_f32_rt", "%float"),
+                           ("gemm_bf16_slices", bf16)):
             with self.subTest(kernel=name):
                 body = self.body(name)
                 self.assertEqual(re.findall(r"OpCooperativeMatrixLoadKHR (%\S+) ", body),
@@ -233,7 +265,7 @@ class EndToEnd(unittest.TestCase):
                 self.assertRegex(body, rf"OpCooperativeMatrixMulAddKHR {matrix['%float', '2']} ")
 
     def test_the_tile_is_made_available_and_visible_to_the_lanes(self):
-        for name in ("gemm_bf16_x4", "gemm_bf16_tg", "gemm_f32_rt"):
+        for name in ("gemm_bf16_x4", "gemm_bf16_tg", "gemm_f32_rt", "gemm_bf16_slices"):
             with self.subTest(kernel=name):
                 body = self.body(name)
                 barrier = r" *OpControlBarrier %uint_3 %uint_3 %uint_264\n"  # Subgroup; AcquireRelease | WorkgroupMemory
