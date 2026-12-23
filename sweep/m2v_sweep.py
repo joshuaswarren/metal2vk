@@ -1484,6 +1484,12 @@ inline int fz_tile(int tgx) { return tgx; }
 }
 
 
+def bool_constant_storage(ir):
+    """A constant global of type i1 -> i8, the type its loads have. clang writes the i1 when a lambda uses a `constant bool` (`@align_K.const`
+    in MLX's steel NAX kernels); clspv makes the load a bitcast between the two, which is invalid."""
+    return re.sub(r"^(@\S+ = [^\n]*\bconstant )i1 (false|true)\b", lambda m: m[1] + ("i8 1" if m[2] == "true" else "i8 0"), ir, flags=re.M)
+
+
 def missing_host_symbols(errs):
     """Identifiers the compiler reports as missing that the TensorFold host preambles provide -> group names to inject."""
     seen = set()
@@ -1738,6 +1744,7 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         return row, {}, [], m4
     txt = re.sub(r", !(alias\.scope|noalias) ![0-9]+", "", txt)
     txt = re.sub(r"^\s*(?:tail |musttail |notail )?call void @llvm\.experimental\.noalias\.scope\.decl\(.*\)\s*$", "", txt, flags=re.M)
+    txt = bool_constant_storage(txt)
     ll.write_text(txt)
     # the shim's bfloat is a real __bf16 on clang 20+; clspv rejects that LLVM type, so retype it to i16 first (no-op otherwise)
     if re.search(r"(?<![\w.])bfloat\b", txt):

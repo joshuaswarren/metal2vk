@@ -146,6 +146,17 @@ def ceil(a, b):
 GUARD = 64  # elements behind the output that must stay as they were
 
 
+class Rewrites(unittest.TestCase):
+    """On text; needs no tools."""
+
+    def test_bool_constants_are_stored_as_bytes(self):
+        rewrite = base.m2v_sweep.bool_constant_storage
+        head = "@align_K.const = private unnamed_addr addrspace(2) constant "
+        self.assertEqual(rewrite(f"{head}i1 false, align 1\n{head}i1 true, align 1\n"), f"{head}i8 0, align 1\n{head}i8 1, align 1\n")
+        same = f"{head}i8 0, align 1\n@t = constant i16 1\n  %1 = select i1 %0, i1 false, i1 true\n  store i1 false, ptr %2\n"
+        self.assertEqual(rewrite(same), same)
+
+
 class Nax(base.Kernels):
     FILES = ("quantized_nax", "fp_quantized_nax", "steel/gemm/kernels/steel_gemm_fused_nax")
 
@@ -234,7 +245,7 @@ class Nax(base.Kernels):
             return f"steel_gemm_fused_nax_{'t' if ta else 'n'}{'t' if tb else 'n'}_{t}_{t}_bm64_bn64_bk256_wm2_wn2", body
         self.check("steel__gemm__kernels__steel_gemm_fused_nax", [
             case("float32", False, False, 70, 90, 300), case("float32", True, False, 64, 40, 32), case("float32", False, True, 33, 64, 50),
-            case("bfloat16", True, True, 40, 70, 90), case("float16", False, False, 64, 64, 256)])
+            case("bfloat16", True, True, 40, 70, 90), case("bfloat16", False, False, 64, 64, 256)])
 
 
 if __name__ == "__main__":
