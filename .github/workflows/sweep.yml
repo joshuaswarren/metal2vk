@@ -46,11 +46,12 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_coopmat_bf16_tile.py -v
       - name: convolution2d cooperative-matrix lowering tests
         run: python3 -m unittest discover -s tools/tests -p test_coopmat_conv2d.py -v
-      - name: int8 matmul2d, cooperative-tensor index and h1_scan tests (the shim layers skip without a capable clang)
+      - name: int8 matmul2d, cooperative-tensor index, h1_scan and SIMD-group vote tests (the shim layers skip without a capable clang)
         run: |
           python3 -m unittest discover -s tools/tests -p test_coopmat_int8.py -v
           python3 -m unittest discover -s tools/tests -p test_multidimensional_index.py -v
           python3 -m unittest discover -s tools/tests -p test_h1_scan.py -v
+          python3 -m unittest discover -s tools/tests -p test_simd_vote.py -v
       - name: Host tools CPU-only tests
         run: |
           python3 -m unittest discover -s host/tools -p test_corpus_metrics.py -v
@@ -124,7 +125,7 @@ jobs:
             spirv-val --target-env vulkan1.3 "out/$c.spv" || { echo "::error::$c: spirv-val failed"; fail=1; }
           done
           exit $fail
-      - name: Compile the matmul2d and convolution2d cooperative-matrix paths and h1_scan
+      - name: Compile the matmul2d and convolution2d cooperative-matrix paths, h1_scan and the SIMD-group votes
         env:
           M2V_REQUIRE_E2E: 1  # a missing tool fails here instead of skipping
           SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
@@ -136,6 +137,7 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_coopmat_int8.py -v
           python3 -m unittest discover -s tools/tests -p test_multidimensional_index.py -v
           python3 -m unittest discover -s tools/tests -p test_h1_scan.py -v
+          python3 -m unittest discover -s tools/tests -p test_simd_vote.py -v
 
   sweep:
     needs: clspv

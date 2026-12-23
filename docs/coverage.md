@@ -33,6 +33,43 @@ module; raise the floor with `sweep/check_coverage.py RESULT.json --update` in t
 A synthetic `pointer_array_reuse` case exercises a private pointer-array element address used by two loads. The original promotion declines that shape and the local clang 24 / patched clspv pipeline fails with `ptr addrspace(1)`; the updated promotion compiles it to validated SPIR-V. The pass handles inbounds GEPs with i32 indices only when the data layout explicitly gives a default pointer-index width of at least 32 bits; it declines unrecognized or escaped uses, unrecognized lifetime uses, quoted local or global names, and names or labels in its generated `%pa` namespace. CPU IR tests cover a store between two loads and refusal cases. This is compile and host-IR evidence; the case has not been checked on Vulkan hardware.
 
 
+## Qwen4, GDN and fused kernels on TensorFold main
+
+The sweep's TensorFold commit (`TF_SHA` in `.github/workflows/sweep.yml`, TensorFold 1.0.2) is older than the Qwen4 kernels, so no entry of
+`sweep/coverage-floor.txt` is one of them. This is a separate measurement on TensorFold 59dd1fe8b: the files under `zig/kernels/metal` with
+`qwen4`, `gdn` or `fuse` in their path, `zig/src/families/qwen4`, and the GDN files of `engines/mlx_tf/kernels`. That is 371 entry points in 66
+files, compiled with `M2V_DEFS="-D__METAL_VERSION__=400 -DM2V_MPP_COOPMAT"`, clang 23.1.2, the patched clspv of main and SPIRV-Tools 2026.3.
+
+| shim | valid SPIR-V |
+|---|---|
+| main db5816e | 151 of 371 (40.7%) |
+| with the SIMD-group votes (`simd_any`, `simd_all`, `simd_ballot`, `simd_active_threads_mask`, `simd_is_first`, `simd_vote`) | 180 of 371 (48.5%) |
+
+`simd_any` was the first error of 40 entries: these kernels vote on a NaN or an out-of-range value before they take a quantized fast path. With
+the votes in the shim (`include/m2v_extra.h`) 29 of the 40 are valid and no entry is lost. Each vote is its subgroup instruction
+(`OpGroupNonUniformAny`, `All`, `Ballot`, `Elect`); clspv already lowered the OpenCL builtins, so there is no new patch.
+`tools/tests/test_simd_vote.py` runs `cases/simd_vote.metal` on the CPU with one thread per lane and checks the instructions in the compiled module.
+
+Of the 180 valid modules, 128 use subgroup instructions. 10 reach `matmul2d`: 6 multiply in cooperative matrices, and 4 compute per lane (the three
+int8 kernels of `qwen4/hc32_nax_i8.metal`, whose destination is an `int32_t` cooperative tensor, and `qwen4_df_q6_nax_head_topk`, whose sources are
+cooperative tensors). The three `simdgroup_matrix` kernels of `qwen3_5/fused.metal` multiply in cooperative matrices too.
+
+The other 191 entries, by first error:
+
+| entries | first error | where the fix is |
+|---|---|---|
+| 81 | a type, helper or macro that another file declares: the host joins several sources into one (`bf16_proj.metal` + `bf16_proj_fused.metal`) | sweep driver: compile the joined source |
+| 30 | `tensor.slice<E0, E1>(x, y)`, the slice with static extents, in the int8 and bfloat `matmul2d` kernels | shim |
+| 28 | clspv: no SPIR-V type for a private array or struct of pointers (`qwen4/moe_exl3.metal`, `moe_exl3_nax.metal`) | IR pre-pass or clspv |
+| 14 | a `constant` struct passed by value: the copy constructor cannot bind it (`qwen4/bf16_proj.metal`, `q8_proj.metal`) | driver source pass |
+| 10 | `packed_ushort4` | shim |
+| 5 | `program scope variable must reside in global or constant address space` (`moe_route_group_nax16.metal`) | not diagnosed |
+| 4 | `?:` between a device vector and a thread vector (`bfloat4`) | shim or driver source pass |
+| 4 | clspv gives up on a pointer rewrite (`qwen4/safetensors_moe.metal`) | clspv |
+| 3 | spirv-val: loop header with more than one back edge | clspv |
+| 3 | `frexp` (`drama3/gdn.metal`) | shim |
+| 9 | seven other errors, 1 or 2 entries each | |
+
 ## Failure classes
 
 Counted by the entry's first error. The per-entry messages are in `sweep/results/FAILURES.md`, the ranked families in

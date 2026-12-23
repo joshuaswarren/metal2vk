@@ -302,7 +302,7 @@ def build_shim(td, kernels, driver, coopmat="-DM2V_MPP_COOPMAT"):
                            capture_output=True, text=True, timeout=300)
         if r.returncode:
             raise AssertionError(f"the shim does not compile ({path}):\n{r.stderr[-3000:]}")
-        r = subprocess.run([cxx, "-O1", "-w", str(td / "driver.cpp"), str(obj), "-o", str(exe)],
+        r = subprocess.run([cxx, "-O1", "-w", "-pthread", str(td / "driver.cpp"), str(obj), "-o", str(exe)],
                            capture_output=True, text=True, timeout=300)
         if r.returncode:
             raise AssertionError(f"the driver does not link ({path}):\n{r.stderr[-3000:]}")
