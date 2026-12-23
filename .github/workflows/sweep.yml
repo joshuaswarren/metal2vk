@@ -18,6 +18,12 @@ env:
   CLSPV_SHA: f2b01dd6dce7058585eb4bcdb5326997cfeebfd4
   UZU_SHA: c92723bdc04e40f55286de458a457172ce62c5b6
   TF_SHA: f8fe17d24629aedabf90bbf78279dd776e6d62e7
+  # What the clspv job caches; the restores must name the same paths. The SPIRV-Tools of the clspv checkout come along because
+  # the packaged spirv-val of ubuntu-24.04 (2025.1) is older than SPV_KHR_bfloat16 support (2025.2).
+  CLSPV_CACHE: |
+    clspv/build/bin/clspv
+    clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+    clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
 
 jobs:
   coverage-tests:
@@ -37,6 +43,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/tests -p test_coopmat_matmul2d.py -v
           python3 -m unittest discover -s tools/tests -p test_coopmat_epilogue.py -v
+          python3 -m unittest discover -s tools/tests -p test_coopmat_bf16_tile.py -v
       - name: convolution2d cooperative-matrix lowering tests
         run: python3 -m unittest discover -s tools/tests -p test_coopmat_conv2d.py -v
       - name: Host tools CPU-only tests
@@ -60,7 +67,7 @@ jobs:
         id: cache
         uses: actions/cache@v4
         with:
-          path: clspv/build/bin/clspv
+          path: ${{ env.CLSPV_CACHE }}
           key: clspv-${{ hashFiles('clspv-patches/**') }}-f2b01dd6
 
       - name: Build clspv with the m2v patches
@@ -73,9 +80,9 @@ jobs:
           git checkout -q "$CLSPV_SHA"
           python3 utils/fetch_sources.py --shallow
           # order matters: the f16 and matmul2d scripts need the lowering, the epilogue needs matmul2d; list a new patch here
-          for p in apply-coopmat-lowering.py apply-coopmat-f16.py apply-coopmat-matmul2d.py apply-coopmat-epilogue.py apply-m2v-marker.py apply-spec-constants.py apply-undef-pointer-type.py apply-simplify-ptr-bitcast-converge.py apply-untyped-gep-predicate.py apply-untyped-capability-gate.py apply-implicit-casts-converge.py apply-implicit-casts-hash-break.py apply-simplify-iteration-hash-break.py apply-simplify-no-exit.py apply-continue-latch.py apply-producer-private-ptr-access-chain.py apply-implicit-casts-lossless-merge.py apply-isolate-continue-exits.py apply-spb-converge.py apply-structured-merge-continue.py apply-bool-vector-bitcast.py apply-ptr-convert-route.py apply-pointer-type-fatal.py apply-producer-ptr-select.py; do python3 "$GITHUB_WORKSPACE/clspv-patches/$p" .; done
+          for p in apply-coopmat-lowering.py apply-coopmat-f16.py apply-coopmat-matmul2d.py apply-coopmat-epilogue.py apply-coopmat-bf16-tile.py apply-m2v-marker.py apply-spec-constants.py apply-undef-pointer-type.py apply-simplify-ptr-bitcast-converge.py apply-untyped-gep-predicate.py apply-untyped-capability-gate.py apply-implicit-casts-converge.py apply-implicit-casts-hash-break.py apply-simplify-iteration-hash-break.py apply-simplify-no-exit.py apply-continue-latch.py apply-producer-private-ptr-access-chain.py apply-implicit-casts-lossless-merge.py apply-isolate-continue-exits.py apply-spb-converge.py apply-structured-merge-continue.py apply-bool-vector-bitcast.py apply-ptr-convert-route.py apply-pointer-type-fatal.py apply-producer-ptr-select.py; do python3 "$GITHUB_WORKSPACE/clspv-patches/$p" .; done
           cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCLSPV_BUILD_TESTS=OFF -B build
-          ninja -C build clspv
+          ninja -C build clspv spirv-val spirv-dis
 
   gate:
     needs: clspv
@@ -90,7 +97,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/cache/restore@v4
         with:
-          path: clspv/build/bin/clspv
+          path: ${{ env.CLSPV_CACHE }}
           key: clspv-${{ hashFiles('clspv-patches/**') }}-f2b01dd6
           fail-on-cache-miss: true
       - name: Toolchain
@@ -115,8 +122,11 @@ jobs:
       - name: Compile the matmul2d and convolution2d cooperative-matrix paths
         env:
           M2V_REQUIRE_E2E: 1  # a missing tool fails here instead of skipping
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
         run: |
           python3 -m unittest discover -s tools/tests -p test_coopmat_epilogue.py -v
+          python3 -m unittest discover -s tools/tests -p test_coopmat_bf16_tile.py -v
           python3 -m unittest discover -s tools/tests -p test_coopmat_conv2d.py -v
 
   sweep:
@@ -128,7 +138,7 @@ jobs:
 
       - uses: actions/cache/restore@v4
         with:
-          path: clspv/build/bin/clspv
+          path: ${{ env.CLSPV_CACHE }}
           key: clspv-${{ hashFiles('clspv-patches/**') }}-f2b01dd6
           fail-on-cache-miss: true
 

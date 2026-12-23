@@ -89,12 +89,50 @@ multiples of 16. With `execution_simdgroups<N>` each simdgroup owns whole tiles:
 per simdgroup, 16-column bands otherwise. Anything else runs the per-lane emulation, in the same order:
 accumulate over K, add the bias, apply `post`.
 
-Not covered: half and bfloat operands, a K known only at run time, and cooperative-tensor destinations.
-TensorFold's Qwen4 `bf16_nax.metal` uses all three (bfloat operands), so as written it does not take this path.
+Not covered: half and bfloat operands and a K known only at run time. Those run the per-lane emulation here; with a
+cooperative-tensor destination, bfloat operands and a run-time K do take a matrix path (next section).
 
 tools/tests/test_coopmat_epilogue.py validates every emitted combination, executes the modules in a small
 interpreter, runs both shim paths on the CPU against a reference, and compiles `cases/coopmat_epilogue.cl`
 through the patched clspv. No device run and no speed claim.
+
+## matmul2d into a cooperative tensor: bfloat operands and a run-time K
+
+This is what TensorFold's `qwen4/bf16_nax.metal` calls: bfloat tensors, `dynamic_length_v<int>` as K, a 64x64 or
+64x128 tile over four simdgroups, and `get_destination_cooperative_tensor`, whose elements each lane then reads by
+index. Under `-DM2V_MPP_COOPMAT` its five kernels lower to cooperative matrices with the source unchanged.
+
+K comes from the operands when the descriptor leaves it dynamic (`dynamic_length_v<int>` or `int(dynamic_extent)`):
+the inner extent of A, or of B when A is a cooperative tensor. This holds on every path, with or without the flag.
+
+For tensor operands that are both f32 or both bfloat, in the same kind of memory with innermost stride 1, each
+simdgroup computes the 16x16 tiles of its own band (clspv-patches/apply-coopmat-bf16-tile.py):
+
+| step | SPIR-V |
+|---|---|
+| each whole 16-wide K block | two loads (`BFloat16KHR` components for bfloat) and `OpCooperativeMatrixMulAddKHR` into the f32 tile |
+| to the lanes | `OpCooperativeMatrixStoreKHR` to a Workgroup array, a subgroup barrier, `OpLoad` per element |
+| the rest of K | per lane, added to the element |
+
+The tile goes through memory because a kernel asks `get_multidimensional_index` which row and column an element is,
+and the mapping of a cooperative matrix's components to invocations is implementation-dependent. The store carries
+`MakePointerAvailable` and the loads `MakePointerVisible`, both at Subgroup scope: under the Vulkan memory model a
+barrier alone does not make the store visible to another invocation. The array has one 1 KiB tile per simdgroup.
+
+These stay on the per-lane path, with the same results:
+
+- a tile that crosses the edge of A or B (it reads nothing past the edge), and any tile when K < 16;
+- every tile when the threadgroup is not exactly the op's simdgroups, since each needs its own part of the array;
+- half, int8 and cooperative-tensor operands, and bfloat on clang < 20, where the shim's bfloat is a struct.
+
+A kernel behind `#if __METAL_VERSION__ >= 400` needs `M2V_DEFS="-D__METAL_VERSION__=400 -DM2V_MPP_COOPMAT"`; without
+the version the sweep and `tools/m2v-compile` see no entry point in it. The modules need the
+`shaderBFloat16CooperativeMatrix` feature. Checking and reflecting them needs SPIRV-Tools 2025.2 or later, which is newer
+than Ubuntu 24.04's package: `SPIRV_VAL` and `SPIRV_DIS` name the tools to use when the ones on `PATH` are older.
+
+tools/tests/test_coopmat_bf16_tile.py runs both paths on the CPU against a reference and compiles
+`cases/coopmat_bf16_tile.cl`, which has the structure of the Qwen4 kernel, through the patched clspv. No device run and
+no speed claim.
 
 ## convolution2d (1x1) lowering
 

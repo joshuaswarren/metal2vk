@@ -27,11 +27,14 @@ template <int N> struct execution_simdgroups {};
 // cholesky_mpp passes int(dynamic_extent) as matmul2d K; that cast is -1, and the
 // descriptor packs it as the 12-bit all-ones K field rather than sign-extending.
 constexpr unsigned long dynamic_extent = ~0ul;
+// The spelling newer kernels pass for the same thing: matmul2d_descriptor(M, N, dynamic_length_v<int>, ...).
+template <typename T> constexpr T dynamic_length_v = T(-1);
 
 }  // namespace metal
 
 namespace mpp {
 namespace tensor_ops {
+using metal::dynamic_length_v;
 
 // ---- unsigned 4-bit element format, two per byte (0..15, widened exactly) ----
 struct uint4b_format {
@@ -88,6 +91,16 @@ extern "C" void m2v_cm16_mma_tg(const threadgroup float* a, uint lda, const thre
                                 uint flags) __attribute__((convergent));
 extern "C" void m2v_cm16_bias(const device float* p) __attribute__((convergent));
 extern "C" void m2v_cm16_bias_tg(const threadgroup float* p) __attribute__((convergent));
+// The same multiply with A and B in bfloat memory (clspv-patches/apply-coopmat-bf16-tile.py); the tile stays f32.
+// The pointers are to the raw 16-bit words: only the matrix load reads them as bfloat.
+extern "C" void m2v_cm16_mma_bf16(const device ushort* a, uint lda, const device ushort* b, uint ldb,
+                                  uint flags) __attribute__((convergent));
+extern "C" void m2v_cm16_mma_bf16_tg(const threadgroup ushort* a, uint lda, const threadgroup ushort* b, uint ldb,
+                                     uint flags) __attribute__((convergent));
+// Hand the tile to the lanes. share stores it to `at` in a threadgroup array of `size` floats (constant) and
+// synchronizes the simdgroup; shared then reads one float, row-major from `at`, on any lane of that simdgroup.
+extern "C" void m2v_cm16_share(uint at, uint size) __attribute__((convergent));
+extern "C" float m2v_cm16_shared(uint i) __attribute__((convergent));
 extern "C" uint m2v_cm16_length() __attribute__((convergent));
 extern "C" float m2v_cm16_get(uint i) __attribute__((convergent));
 extern "C" void m2v_cm16_set(uint i, float v) __attribute__((convergent));
@@ -122,6 +135,7 @@ struct sigmoid {
 
 // ---- dextents<I, R>: rank-R extents, all dynamic, (width, height, ...) ----
 template <typename I, int R> struct dextents {
+  static constexpr int m2v_rank = R;
   I m2v_e[R];
   METAL_FUNC dextents() = default;
   template <typename... A> METAL_FUNC constexpr dextents(A... a) : m2v_e{(I)a...} {}
@@ -139,13 +153,20 @@ struct tensor {
   T* m2v_p;
   long long m2v_s0, m2v_s1;
   long long m2v_n0;  // extent[0]: the length of a row, which a padded view's stride[1] is not
+  long long m2v_n1;  // extent[1]: the number of rows
 
   METAL_FUNC tensor() = default;
   template <typename P>
-  METAL_FUNC tensor(P p, Ex ex) : m2v_p((T*)p), m2v_s0(1), m2v_s1((long long)ex[0]), m2v_n0((long long)ex[0]) {}
+  METAL_FUNC tensor(P p, Ex ex)
+      : m2v_p((T*)p), m2v_s0(1), m2v_s1((long long)ex[0]), m2v_n0((long long)ex[0]), m2v_n1(m2v_rows(ex)) {}
   template <typename P, typename S>
   METAL_FUNC tensor(P p, Ex ex, S st)
-      : m2v_p((T*)p), m2v_s0((long long)st[0]), m2v_s1((long long)st[1]), m2v_n0((long long)ex[0]) {}
+      : m2v_p((T*)p), m2v_s0((long long)st[0]), m2v_s1((long long)st[1]), m2v_n0((long long)ex[0]),
+        m2v_n1(m2v_rows(ex)) {}
+  static METAL_FUNC long long m2v_rows(Ex ex) {
+    if constexpr (Ex::m2v_rank > 1) return (long long)ex[1];
+    else return 1;
+  }
 
   METAL_FUNC tensor slice(long long ox, long long oy) const {
     tensor r;
@@ -158,6 +179,7 @@ struct tensor {
     r.m2v_s0 = m2v_s0;
     r.m2v_s1 = m2v_s1;
     r.m2v_n0 = m2v_n0 - ox;
+    r.m2v_n1 = m2v_n1 - oy;
     return r;
   }
 
@@ -206,6 +228,21 @@ template <typename P> struct m2v_is_device_ptr : metal::false_type {};
 template <typename T> struct m2v_is_device_ptr<device T*> : metal::true_type {};
 template <typename P> struct m2v_is_tg_ptr : metal::false_type {};
 template <typename T> struct m2v_is_tg_ptr<threadgroup T*> : metal::true_type {};
+#ifdef M2V_MPP_COOPMAT
+// tile += A * B on 16x16 blocks, by operand type
+METAL_FUNC void m2v_mma(const device float* a, uint la, const device float* b, uint lb, uint flags) {
+  m2v_cm16_mma(a, la, b, lb, flags);
+}
+METAL_FUNC void m2v_mma(const threadgroup float* a, uint la, const threadgroup float* b, uint lb, uint flags) {
+  m2v_cm16_mma_tg(a, la, b, lb, flags);
+}
+METAL_FUNC void m2v_mma(const device bfloat* a, uint la, const device bfloat* b, uint lb, uint flags) {
+  m2v_cm16_mma_bf16((const device ushort*)a, la, (const device ushort*)b, lb, flags);
+}
+METAL_FUNC void m2v_mma(const threadgroup bfloat* a, uint la, const threadgroup bfloat* b, uint lb, uint flags) {
+  m2v_cm16_mma_bf16_tg((const threadgroup ushort*)a, la, (const threadgroup ushort*)b, lb, flags);
+}
+#endif
 }  // namespace detail
 
 template <typename T, int ROWS, int COLS, int LANES>
@@ -367,12 +404,20 @@ struct matmul2d {
                   "matmul2d emulation covers 16-row and 32-row tiles");
     static_assert(!detail::m2v_is_coop<SA>::value || m2v_sn == 1, "cooperative sources are single-simdgroup");
     static_assert(!detail::m2v_is_coop<SB>::value || m2v_sn == 1, "cooperative sources are single-simdgroup");
+#ifdef M2V_MPP_COOPMAT
+    if constexpr (m2v_matrix_sources<SA, SB>() && m2v_m % 16 == 0 && SC::m2v_band_w % 16 == 0 &&
+                  (SC::m2v_rows_per_band != 0 || m2v_m == 16)) {
+      m2v_run_tiles(a, b, c);
+      return;
+    }
+#endif
     const int lane = c.m2v_lane();
+    const int kn = m2v_klen(a, b);
     for (int i = 0; i < SC::m2v_elems; i++) {
       int r, col;
       detail::m2v_loc(i, lane, SC::m2v_band_w, SC::m2v_rows_per_band, r, col);
       float acc = m2v_acc ? (float)c[i] : 0.0f;
-      for (int k = 0; k < m2v_k; k++) {
+      for (int k = 0; k < kn; k++) {
         acc = ::fma(m2v_a(a, r, k), m2v_b(b, k, col), acc);
       }
       c[i] = (typename SC::m2v_elem)acc;
@@ -457,6 +502,81 @@ struct matmul2d {
   }
 
  private:
+  static constexpr bool m2v_dyn_k = m2v_k == 0xFFF;  // the descriptor's mark for a K known only at run time
+
+  // K of this call: the descriptor's, else the inner extent of a tensor operand
+  template <typename SA, typename SB>
+  METAL_FUNC int m2v_klen(const SA& a, const SB& b) const {
+    if constexpr (!m2v_dyn_k) {
+      return m2v_k;
+    } else if constexpr (!detail::m2v_is_coop<SA>::value) {
+      return (int)(m2v_ta ? a.m2v_n1 : a.m2v_n0);
+    } else {
+      static_assert(!detail::m2v_is_coop<SB>::value, "a run-time K needs a tensor operand to take it from");
+      return (int)(m2v_tb ? b.m2v_n0 : b.m2v_n1);
+    }
+  }
+
+#ifdef M2V_MPP_COOPMAT
+  // Both operands are float tensors or both bfloat tensors, in the same kind of memory. On clang < 20 bfloat is a
+  // struct, so its buffers are arrays of structs, and a matrix load needs a pointer into an array of scalars.
+#ifdef M2V_BFLOAT_STRUCT
+  static constexpr bool m2v_bf16_loads = false;
+#else
+  static constexpr bool m2v_bf16_loads = true;
+#endif
+  template <typename SA, typename SB> static constexpr bool m2v_matrix_sources() {
+    if constexpr (detail::m2v_is_coop<SA>::value || detail::m2v_is_coop<SB>::value) {
+      return false;
+    } else {
+      using PA = decltype(SA::m2v_p);
+      using PB = decltype(SB::m2v_p);
+      using EA = typename SA::m2v_elem;
+      return metal::is_same<EA, typename SB::m2v_elem>::value &&
+             (metal::is_same<EA, float>::value || (m2v_bf16_loads && metal::is_same<EA, bfloat>::value)) &&
+             ((detail::m2v_is_device_ptr<PA>::value && detail::m2v_is_device_ptr<PB>::value) ||
+              (detail::m2v_is_tg_ptr<PA>::value && detail::m2v_is_tg_ptr<PB>::value));
+    }
+  }
+
+  // Cooperative-tensor destination. Each eight elements of a lane's slice lie in one 16x16 tile of the simdgroup's
+  // band. The tile is multiplied as a cooperative matrix over the whole 16-wide blocks of K, then handed to the
+  // lanes through threadgroup memory: which lane holds which component of a matrix is implementation-defined, and
+  // get_multidimensional_index promises the layout of m2v_loc. The rest of K is added per lane.
+  // A tile that crosses the edge of A or B is computed per lane, without reading past the edge; its elements
+  // outside the tensors get no product. So is every tile when the threadgroup is not exactly the op's simdgroups:
+  // each simdgroup needs its own part of the threadgroup array.
+  template <typename SA, typename SB, typename SC>
+  METAL_FUNC void m2v_run_tiles(const SA& a, const SB& b, SC& c) const {
+    constexpr uint flags = (m2v_ta ? 1u : 0u) | (m2v_tb ? 2u : 0u);
+    const int kn = m2v_klen(a, b), k16 = kn & ~15;
+    const int rows = (int)(m2v_ta ? a.m2v_n0 : a.m2v_n1), cols = (int)(m2v_tb ? b.m2v_n1 : b.m2v_n0);
+    const int lane = c.m2v_lane(), first = lane & ~(M2V_SUBGROUP - 1), at = first / M2V_SUBGROUP * 256;
+    const bool matrices = k16 > 0 && a.m2v_s0 == 1 && b.m2v_s0 == 1 && (int)get_num_sub_groups() == m2v_sn;
+    for (int t = 0; t < SC::m2v_elems; t += 8) {
+      int r0, c0;  // the tile's corner: the simdgroup's first lane holds it
+      detail::m2v_loc(t, first, SC::m2v_band_w, SC::m2v_rows_per_band, r0, c0);
+      const bool whole = matrices && r0 + 16 <= rows && c0 + 16 <= cols;
+      if (whole) {
+        m2v_cm16_zero();
+        for (int k = 0; k < k16; k += 16)
+          detail::m2v_mma(a.m2v_p + (m2v_ta ? k * a.m2v_s1 + r0 : r0 * a.m2v_s1 + k), (uint)a.m2v_s1,
+                          b.m2v_p + (m2v_tb ? c0 * b.m2v_s1 + k : k * b.m2v_s1 + c0), (uint)b.m2v_s1, flags);
+        m2v_cm16_share((uint)at, (uint)(m2v_sn * 256));
+      }
+      for (int i = t; i < t + 8; i++) {
+        int r, col;
+        detail::m2v_loc(i, lane, SC::m2v_band_w, SC::m2v_rows_per_band, r, col);
+        float acc = m2v_acc ? (float)c[i] : 0.0f;
+        if (whole) acc += m2v_cm16_shared((uint)(at + (r - r0) * 16 + (col - c0)));
+        const int k1 = r < rows && col < cols ? kn : 0;
+        for (int k = whole ? k16 : 0; k < k1; k++) acc = ::fma(m2v_a(a, r, k), m2v_b(b, k, col), acc);
+        c[i] = (typename SC::m2v_elem)acc;
+      }
+    }
+  }
+#endif
+
   // Tensor destination, emulated: every lane computes and writes the mpp fragment elements m2v_loc assigns it.
   template <typename SA, typename SB, typename SC, typename BIAS, typename POST>
   METAL_FUNC void m2v_emulate(const SA& a, const SB& b, SC& c, BIAS bias, POST post) const {
@@ -489,11 +609,12 @@ struct matmul2d {
       const int lane =
           (int)get_sub_group_local_id() +
           ((t_lanes > M2V_SUBGROUP ? (int)get_sub_group_id() & (t_lanes / M2V_SUBGROUP - 1) : 0) << 5);
+      const int kn = m2v_klen(a, b);
       for (int i = 0; i < t_elems; i++) {
         int r, col;
         detail::m2v_loc(i, lane, t_band_w, t_rpb, r, col);
         float acc = m2v_acc ? (float)c.m2v_at(col, r) : 0.0f;
-        for (int k = 0; k < m2v_k; k++) {
+        for (int k = 0; k < kn; k++) {
           acc = ::fma(m2v_a(a, r, k), m2v_b(b, k, col), acc);
         }
         if constexpr (!metal::is_same<BIAS, m2v_epilogue::no_bias>::value) acc += (float)bias[col];

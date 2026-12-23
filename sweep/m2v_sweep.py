@@ -943,7 +943,8 @@ def preprocess(path, include_dirs, defs):
     key = (str(path), tuple(include_dirs), tuple(defs))
     if key in _PRE_CACHE:
         return _PRE_CACHE[key]
-    cmd = [CLANG, "--target=spir", "-x", "cl", "-cl-std=clc++2021", "-E", "-P", "-w", "-cl-no-stdinc", "-I" + str(STUB), *defs,
+    # M2V_DEFS counts here too: a kernel behind `#if __METAL_VERSION__ >= 400` has no entry point without it
+    cmd = [CLANG, "--target=spir", "-x", "cl", "-cl-std=clc++2021", "-E", "-P", "-w", "-cl-no-stdinc", "-I" + str(STUB), *M2V_DEFS, *defs,
            *[f"-I{x}" for x in include_dirs], str(path)]
     text = None
     for _ in range(8):
