@@ -24,7 +24,13 @@ SPECIALIZE (function-constant) bools become uint arguments; threadgroup arrays, 
 thread attributes and GROUPS/THREADS/AXIS/ThreadContext become OpenCL work-item queries.
 All the other entry points of a file are dropped from the translation unit of one row, so one row is one kernel.
 
-Usage: m2v_sweep.py OUTDIR [--set uzu|tf|all] [--dir PATH]... [--jobs N] [--limit N] [--only SUBSTR] [--no-spv] [--tag NAME]
+Joined sources: a Zig host builds some libraries from several files (`@embedFile("a.metal") ++ @embedFile("b.metal")`), and b.metal then
+uses what a.metal declares. The sweep reads those chains (host_join.py) from TF_ROOT, or for --dir from the checkout that holds PATH, and
+compiles the entries of b.metal from the text the host puts before it plus b.metal. The row keeps b.metal's name and gets a `joined` field
+naming the chain; the joined text is in OUTDIR/joined. A file that some host embeds from its first line is compiled alone, as before.
+--no-join compiles every file alone.
+
+Usage: m2v_sweep.py OUTDIR [--set uzu|tf|all] [--dir PATH]... [--jobs N] [--limit N] [--only SUBSTR] [--no-spv] [--no-join] [--tag NAME]
 env:   UZU_ROOT (uzu checkout), TF_ROOT (TensorFold checkout), CLANG (default clang-19), CLSPV (patched clspv; spv/val skipped if absent),
        OPT (the LLVM opt of CLANG's version), M2V_OPT (clang optimisation flags; default is the typed-GEP route of compile.sh),
        M2V_INCLUDE=DIR uses another shim include directory (a baseline run),
@@ -48,6 +54,11 @@ import sys
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))   # host_join and spv_coherent sit beside this file, whichever way this module was loaded
+import host_join
+import spv_coherent
+
 INC = pathlib.Path(os.environ.get("M2V_INCLUDE", HERE.parent / "include"))  # another shim, to measure a baseline
 CLANG = os.environ.get("CLANG", "clang-19")
 CLSPV = os.environ.get("CLSPV", str(pathlib.Path.home() / "scratch/metal2vk/clspv/build/bin/clspv"))
@@ -343,6 +354,40 @@ def builtin_collisions(text):
     return DOT_DEF.sub(lambda m: m.group(1) + "m2v_dot" + m.group(2), text)
 
 
+FLOAT_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+|'
+                           r"0[xX][0-9a-fA-F]*\.?[0-9a-fA-F]*[pP][+-]?\d+)(?![\w.])")
+
+
+def float_literals(text):
+    """A floating literal without a suffix is a float in Metal, which has no double, and a double in C++ for OpenCL: `x * 0.1`
+    would be a double product, rounded to float afterwards. Give it the suffix. Clang's -cl-single-precision-constant is not
+    enough: it is an implicit cast, and instantiating a template drops it."""
+    return FLOAT_LITERAL.sub(lambda m: m.group(1) + "f" if m.group(1) else m.group(0), text)
+
+
+# `constant` already implies const in Metal; `const constant char*` says it twice and stays as it is.
+CONSTANT_CHAR_PTR = re.compile(r"(?<!const )\bconstant\s+char(\s*\*)")
+NARROW_CAST = re.compile(r"\bstatic_cast<\s*(bfloat16_t|bfloat|float16_t|half)\s*>\s*\(")
+# `template <typename U, typename T> inline U cast_to(T val) { return static_cast<U>(val); }`: the types are not spelled at the cast.
+CAST_HELPER = re.compile(r"(\btemplate\s*<\s*typename\s+(\w+)\s*,\s*typename\s+(\w+)\s*>\s*inline\s+\2\s+\w+\s*\(\s*\3\s+(\w+)\s*\)\s*\{"
+                         r"\s*return\s+)static_cast<\s*\2\s*>(\s*\(\s*\4\s*\)\s*;\s*\})")
+BRACED_LOC = re.compile(r"\b(elem_to_loc(?:_\d_nd)?\s*(?:<[^<>]*>)?\s*\(\s*)\{([^{}]*)\}")
+
+
+def mlx_elementwise_spellings(text):
+    """Three Metal spellings C++ for OpenCL does not accept, all met in MLX's elementwise kernels:
+    - a `constant char*` points to const, so it takes a string literal (MLX's os_log constructor and log calls). Clang's
+      __constant does not imply const; spell it.
+    - half and bfloat convert to each other. Clang refuses the cast in either direction; metal::m2v_to_bfloat and
+      m2v_to_half go through float, which holds both exactly, so the value is rounded once.
+    - a braced list initializes a vector parameter: elem_to_loc({N * index.x, index.y, index.z}, ...). An OpenCL vector
+      parameter takes no list; these helpers' only list-shaped argument is the uint3 position, so name it."""
+    text = CONSTANT_CHAR_PTR.sub(r"constant const char\1", text)
+    text = BRACED_LOC.sub(r"\1uint3(\2)", text)
+    text = CAST_HELPER.sub(r"\1metal::m2v_cast<\2>\5", text)
+    return NARROW_CAST.sub(lambda m: "metal::m2v_to_%s(" % ("bfloat" if m.group(1).startswith("bfloat") else "half"), text)
+
+
 def program_const_values(text):
     """A program-scope `constant constexpr Struct NAME = {...};` (TensorFold's sampling constants) cannot be passed by
     value: the class copy constructor takes an unqualified reference and a __constant lvalue cannot bind to it. Turn
@@ -390,6 +435,12 @@ def classify(raw, tg_counter, grp_counter, thr_counter, ax_counter):
     decl, attrs = take_attrs(raw)
     atags, attrs = annotate_tags(attrs)
     tags = atags
+    # Metal 3.2 `coherent(device)`: part of no OpenCL type, so it leaves the declaration here and comes back as a
+    # decoration of the buffer in the module (process_once, spv_coherent.py)
+    coherent = re.findall(r"\bcoherent\s*\(\s*(\w+)\s*\)", decl)
+    if coherent:
+        decl = re.sub(r"\bcoherent\s*\(\s*\w+\s*\)", " ", decl).strip()
+        tags = dict(tags, coherent=sorted(set(coherent)))
     p.raw, p.attrs, p.tags = raw, attrs, tags
     p.type, p.name, p.dims = split_decl(decl)
     p.decl = decl
@@ -528,6 +579,28 @@ def tparam_names(inner):
         m = re.search(r"\(\s*\*\s*(\w+)\s*\)\s*\(", p)
         names.append(m.group(1) if m else p)
     return names
+
+
+TPARAM_DEFAULT = re.compile(r"(\S.*?)\s+(\w+)\s*=(?!=)\s*(.+)$", re.DOTALL)
+
+
+def bind_targs(inner, targs):
+    """{template parameter: argument text}. A parameter past the last given argument takes its own default, as in C++, with
+    the parameters before it filled in: MLX instantiates `template <..., int N = 1, typename IdxT = int64_t>` kernels with
+    three arguments. An unnamed parameter (`typename = void`) binds nothing."""
+    args = split_top(targs)
+    unnamed = BUILTIN_TYPES | {"typename", "class"}  # tparam_names has nothing better to call these
+    vals = {n: a for n, a in zip(tparam_names(inner), args) if n not in unnamed}
+    for p in split_top(inner)[len(args):]:
+        m = TPARAM_DEFAULT.match(p.strip())
+        if not m or m.group(2) in unnamed:
+            continue
+        value = subst(m.group(3).strip(), vals)
+        is_type = re.search(r"\b(typename|class)$", m.group(1))
+        if not is_type and re.search(r"[-+*/%|&^?<>=!~]", re.sub(r"<[^<>]*>", "", value)):
+            value = f"({value})"  # the text lands inside larger expressions
+        vals[m.group(2)] = value
+    return vals
 
 
 HOST_RE = re.compile(r"\btemplate\s*\[\[\s*host_name\s*\(\s*((?:\"[^\"]*\"\s*)+)\)\s*\]\]\s*(?:\[\[\s*kernel\s*\]\]|\bkernel\b)\s*"
@@ -817,8 +890,7 @@ def build_source(text0, blanked, entry, kname, targs, others=()):
     """-> (source text for the clang TU, wrapper source, params) or (None, None, params) when unsupported."""
     th = entry["tmpl"]
     names = tparam_names(th[1]) if th else []
-    args = split_top(targs) if targs else []
-    vals = dict(zip(names, args))
+    vals = bind_targs(th[1], targs) if th and targs else {}
     if entry["style"] == "attr":
         return build_inplace(text0, blanked, entry, kname, targs, others)
     members, tg_edits = hoist_threadgroup(blanked, entry)
@@ -887,8 +959,7 @@ def build_inplace(text0, blanked, entry, kname, targs, others):
     """Attribute-style entry -> a real __kernel function (template arguments substituted textually; nested-scope threadgroup
     declarations move to kernel scope, which OpenCL requires). Returns (source, "", params) or (None, None, params)."""
     th = entry["tmpl"]
-    names = tparam_names(th[1]) if th else []
-    vals = dict(zip(names, split_top(targs))) if targs else {}
+    vals = bind_targs(th[1], targs) if th and targs else {}
     tg, grp, thr, ax = [0], [0], [0], [0]
     params = [classify(subst(raw, vals), tg, grp, thr, ax) for raw in split_top(entry["params"])]
     for p in params:
@@ -1420,6 +1491,12 @@ inline int fz_tile(int tgx) { return tgx; }
 }
 
 
+def bool_constant_storage(ir):
+    """A constant global of type i1 -> i8, the type its loads have. clang writes the i1 when a lambda uses a `constant bool` (`@align_K.const`
+    in MLX's steel NAX kernels); clspv makes the load a bitcast between the two, which is invalid."""
+    return re.sub(r"^(@\S+ = [^\n]*\bconstant )i1 (false|true)\b", lambda m: m[1] + ("i8 1" if m[2] == "true" else "i8 0"), ir, flags=re.M)
+
+
 def missing_host_symbols(errs):
     """Identifiers the compiler reports as missing that the TensorFold host preambles provide -> group names to inject."""
     seen = set()
@@ -1635,7 +1712,8 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     if mentions_mpp(src_path, include_dirs):
         pre += '#include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"\n'
     cl.write_text(pre + VEC_ALIASES + class_conditional_operands(program_const_values(identity_deduction(vec_ctor_calls(
-        uzu_compat(builtin_collisions(function_constant_defaults(norm_decls(strip_annotate(src))))))))) + '\n#line 1 "m2v-wrapper"\n' + wsrc)
+        uzu_compat(builtin_collisions(function_constant_defaults(mlx_elementwise_spellings(float_literals(norm_decls(strip_annotate(src))))))))))) +
+        '\n#line 1 "m2v-wrapper"\n' + wsrc)
     ll = d / "ll" / (tag + ".ll")
     ll.parent.mkdir(parents=True, exist_ok=True)
     cmd = [CLANG, "--target=" + ("spir64" if psb_case(tag) else "spir"), "-x", "cl", "-cl-std=clc++2021", "-Xclang", "-finclude-default-header",
@@ -1673,6 +1751,7 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         return row, {}, [], m4
     txt = re.sub(r", !(alias\.scope|noalias) ![0-9]+", "", txt)
     txt = re.sub(r"^\s*(?:tail |musttail |notail )?call void @llvm\.experimental\.noalias\.scope\.decl\(.*\)\s*$", "", txt, flags=re.M)
+    txt = bool_constant_storage(txt)
     ll.write_text(txt)
     # the shim's bfloat is a real __bf16 on clang 20+; clspv rejects that LLVM type, so retype it to i16 first (no-op otherwise)
     if re.search(r"(?<![\w.])bfloat\b", txt):
@@ -1804,6 +1883,30 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["detail"] = "\n".join(lines[:6])[:600]
         return row, {}, [], m4
     row["spv"] = "ok"
+    kernel_args = [p for p in params if p.kernel_decl]
+    device_coherent = [n for n, p in enumerate(kernel_args) if p.tags.get("coherent") == ["device"]]
+    system_coherent = [p.name for p in kernel_args if p.tags.get("coherent") == ["system"]]
+    if device_coherent:
+        # the row says what became of the qualifier: a module that cannot carry it stays a module, and is not called coherent
+        row["coherent"] = {"args": [kernel_args[n].name for n in device_coherent]}
+        try:
+            if os.environ.get("M2V_NO_COHERENT"):   # a baseline: the module as clspv leaves it
+                raise spv_coherent.NotCoherent("M2V_NO_COHERENT is set")
+            data, _, absent = spv_coherent.decorate(spv.read_bytes(), device_coherent, len(kernel_args))
+            spv.write_bytes(data)
+            row["coherent"]["module"] = "Coherent"
+            if absent:      # clspv drops an argument the kernel never uses: no memory to mark
+                row["coherent"]["unused"] = [kernel_args[n].name for n in absent]
+        except spv_coherent.NotCoherent as e:
+            row["coherent"]["module"] = f"not expressed: {e}"
+    if system_coherent:
+        # coherent with the CPU as well: a Vulkan module has no scope above the device. Beside device-coherent arguments
+        # the row names these apart, so that "Coherent" is never read as covering them.
+        note = "not expressed: coherent(system) has no counterpart in a Vulkan module"
+        if device_coherent:
+            row["coherent"]["system"] = {"args": system_coherent, "module": note}
+        else:
+            row["coherent"] = {"args": system_coherent, "module": note}
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"
@@ -1816,46 +1919,83 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     return row, {}, [], m4
 
 
+JOINED = {}     # (set, file) -> the host chain whose text the sweep put before the file
+
+
+def host_joined(joins, name, f, rel, fincs, defs, outdir):
+    """The file as the host compiles it, when the host joins other sources before it (sweep/host_join.py).
+
+    -> (path of the joined text, include dirs, index of the file's first entry in it), or None when the host compiles the
+    file from its first line. The joined text is the chain up to and including the file; what the host joins after it is
+    left out, so an entry sees exactly the declarations it sees in the host's library."""
+    got = joins.prefix(f) if joins else None
+    if not got:
+        return None
+    label, before, members = got
+    d = pathlib.Path(outdir) / "joined" / name
+    whole = d / rel
+    whole.parent.mkdir(parents=True, exist_ok=True)
+    head = whole.with_name(whole.name + ".before")
+    head.write_text(before)
+    whole.write_text(before + f.read_text(errors="replace"))
+    incs = fincs + [m.parent for m in members if m.parent not in fincs]
+    first = [e["name"] for e in find_entries(blank_comments(preprocess(head, incs, defs)))]
+    names = [e["name"] for e in find_entries(blank_comments(preprocess(whole, incs, defs)))]
+    if names[:len(first)] != first:
+        print(f"warning: {rel}: the entries before the file differ once it is joined ({label}); compiled alone", file=sys.stderr)
+        return None
+    JOINED[(name, rel)] = label
+    return whole, incs, len(first)
+
+
 def inventory(args):
     jobs, rows = [], []
     sets = []
     if args.set in ("uzu", "all"):
         root = pathlib.Path(os.environ["UZU_ROOT"])
         k = root / "crates/uzu-engine/src/backends/metal/kernel"
-        sets.append(("uzu", k, [k, k / "generated", k / "common"], False))
+        sets.append(("uzu", k, [k, k / "generated", k / "common"], False, None))
     if args.set in ("tf", "all"):
         root = pathlib.Path(os.environ["TF_ROOT"])
         k = root / "zig/kernels/metal"
-        sets.append(("tf", k, [k, k.parent, k / "core"], False))
+        sets.append(("tf", k, [k, k.parent, k / "core"], False, root))
     for d in args.dir:
         p = pathlib.Path(d)
-        sets.append((p.name, p, [p, p.parent], True))
+        sets.append((p.name, p, [p, p.parent], True, host_join.find_root(p)))
     use_spv = not args.no_spv and pathlib.Path(CLSPV).exists()
-    for name, base, incs, flat in sets:
+    hosts = {}
+    for name, base, incs, flat, root in sets:
         files = sorted((base.glob if flat else base.rglob)("*.metal"))
         if not files:
             print(f"warning: {base} has no .metal files", file=sys.stderr)
+        if root and not args.no_join and root not in hosts:
+            hosts[root] = host_join.Joins(root)
+        joins = None if args.no_join else hosts.get(root)
         for f in files:
             rel = str(f.relative_to(base))
             if args.only and args.only not in rel:
                 continue
             fincs = incs + [f.parent, f.parent.parent]
+            first = 0
+            joined = host_joined(joins, name, f, rel, fincs, [], args.out)
+            if joined:
+                f, fincs, first = joined
             text0 = preprocess(f, fincs, ["-DDSL_ANALYZE"] if name == "uzu" else [])
             blanked = blank_comments(text0)
-            ents = find_entries(blanked)
+            ents = find_entries(blanked)[first:]
             defs = []
             if not ents:
                 rows.append({"set": name, "file": rel, "entry": "(none)", "variant": "-", "parse": "n/a", "ir": "", "spv": "", "val": "",
                              "error": "no entry point (header/library file)", "features": [], "kernel": "", "args": []})
                 continue
-            for ei, e in enumerate(ents):
+            for ei, e in enumerate(ents, first):
                 for kname, targs, err in variant_sets(e, blanked):
                     if err:
                         rows.append({"set": name, "file": rel, "entry": kname, "variant": "-", "parse": "FAIL", "ir": "", "spv": "", "val": "",
                                      "error": "wrapper: " + err, "features": ["wrapper:" + err], "kernel": "", "args": []})
                     else:
                         jobs.append((name, f, rel, ei, kname, targs, args.out, fincs, use_spv, defs, []))
-    return jobs, rows, [nm for nm, _b, _i, _f in sets]
+    return jobs, rows, [nm for nm, _b, _i, _f, _r in sets]
 
 
 def main():
@@ -1868,6 +2008,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--only", default="")
     ap.add_argument("--no-spv", action="store_true")
+    ap.add_argument("--no-join", action="store_true", help="compile every file alone, also one the host joins after other sources")
     ap.add_argument("--tag", default="")
     ap.add_argument("--retry-timeouts", metavar="RESULT.json", help="rerun only the entries whose clspv run timed out in RESULT.json and merge")
     args = ap.parse_args()
@@ -1895,6 +2036,9 @@ def main():
             if (i + 1) % 50 == 0:
                 print(f"  {i + 1}/{len(jobs)} entries, {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
     rows = kept + rows
+    for r in rows:
+        if (r["set"], r["file"]) in JOINED:
+            r["joined"] = JOINED[(r["set"], r["file"])]
     name = args.tag or "sweep"
     json.dump(rows, open(os.path.join(args.out, name + ".json"), "w"), indent=1)
     for s in setnames:

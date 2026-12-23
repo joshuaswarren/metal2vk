@@ -68,8 +68,9 @@ def run(cmd, **kw):
     return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, **kw)
 
 
-def expand(mlx_root, work):
-    """Every pinned .metal -> expanded text in work/ plus manifest rows [(file, name, origin, line)]."""
+def expand(mlx_root, work, only=None):
+    """Every pinned .metal -> expanded text in work/ plus manifest rows [(file, name, origin, line)]. `only` is a set of
+    paths below the kernels directory; other files are left out."""
     kernels = pathlib.Path(mlx_root) / "mlx/backend/metal/kernels"
     clang = os.environ.get("CLANG", "clang-19")
     with tempfile.TemporaryDirectory(prefix="m2v-mlxcore-stubs-") as stub:
@@ -80,7 +81,7 @@ def expand(mlx_root, work):
         (stub / "MetalPerformancePrimitives").mkdir()
         (stub / "MetalPerformancePrimitives" / "MetalPerformancePrimitives.h").write_text("")
         rows, bad_files = [], []
-        files = sorted(kernels.rglob("*.metal"))
+        files = sorted(f for f in kernels.rglob("*.metal") if only is None or str(f.relative_to(kernels)) in only)
         for f in files:
             rel = str(f.relative_to(kernels))
             r = run([clang, "--target=spir", "-x", "cl", "-cl-std=clc++2021", "-E", "-w", "-cl-no-stdinc",
@@ -254,6 +255,21 @@ def write_tsv(results, path, bad_files):
     print(f"entries {len(results)} valid {ok} failed {len(results) - ok + len(bad_files)}", file=sys.stderr)
 
 
+def floor_key(row):
+    """The entry's name in a coverage floor, as sweep/check_coverage.py spells it."""
+    return f"mlx/{row['work']}::{row['name']}[-]"
+
+
+def write_gate(rows, results, path):
+    """The compiled entries as the rows sweep/check_coverage.py reads."""
+    out = []
+    for row, r in zip(rows, results):
+        ok = r["compile"] == "ok" and r["spirv_val"] == "ok"
+        out.append({"set": "mlx", "file": row["work"], "entry": row["name"], "variant": "-", "spv": r["compile"],
+                    "val": "ok" if ok else "FAIL", "error": r["first_error"]})
+    path.write_text(json.dumps(out, indent=1))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--mlx", required=True, metavar="MLX_SRC", help="pinned MLX checkout (mlx/backend/metal/kernels)")
@@ -265,6 +281,9 @@ def main():
     ap.add_argument("--skip-expand", action="store_true", help="reuse work/manifest.json from an earlier expand run")
     ap.add_argument("--limit", type=int, default=0, help="compile only the first N entries (smoke run)")
     ap.add_argument("--compile-only", default="", metavar="SUBSTR", help="compile only entries whose work file or name contains SUBSTR")
+    ap.add_argument("--floor", type=pathlib.Path, metavar="FILE",
+                    help="compile only the entries this coverage floor lists and write OUT/ci.json for sweep/check_coverage.py "
+                         "instead of the results table")
     args = ap.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -285,6 +304,11 @@ def main():
         rows = [r for r in rows if args.compile_only in r["work"] or args.compile_only in r["name"]]
     if args.limit:
         rows = rows[: args.limit]
+    if args.floor:
+        listed = {ln.strip() for ln in args.floor.read_text().splitlines() if ln.strip()}
+        rows = [r for r in rows if floor_key(r) in listed]  # check_coverage.py reports a listed entry that has no row
+        write_gate(rows, compile_rows(rows, args), args.out / "ci.json")
+        return
     results = compile_rows(rows, args)
     write_tsv(results, args.results, bad_files)
 

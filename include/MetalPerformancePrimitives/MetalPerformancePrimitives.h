@@ -13,8 +13,8 @@
 //
 // run() computes each lane's destination elements as an fp32 sum (half/bfloat/4-bit inputs widen
 // exactly); cooperative-tensor sources are read with subgroup shuffles, so they are supported at
-// execution_simdgroup scope only and with 16 rows (all uses). The relaxed-precision flag is
-// accepted: the emulation always accumulates in fp32.
+// execution_simdgroup scope only. A transposed one holds the stored orientation, 16 or 32 rows.
+// The relaxed-precision flag is accepted: the emulation always accumulates in fp32.
 //
 // An int32 destination accumulates in 32-bit integers instead, modulo 2^32: fp32 is exact only up to 2^24.
 // As in MPPTensorOpsMatMul2d.h the sources are then both signed or both unsigned: int8 x int8, uint8 x uint8
@@ -244,7 +244,12 @@ METAL_FUNC void m2v_loc(int i, int lane, int band_w, int rows_per_band, int& r, 
     c = (lane >> 5) * band_w + x + (i & 3) + ((i >> 3) << 4);
   }
 }
-METAL_FUNC int m2v_owner(int r, int c, int band_w, int& i) {
+// The inverse of m2v_loc: the lane that holds element (r, c), and the element's index i in that lane's slice.
+METAL_FUNC int m2v_owner(int r, int c, int band_w, int rows_per_band, int& i) {
+  if (rows_per_band == 32) {
+    i = (c & 3) | (((r >> 3) & 3) << 2) | ((c >> 4) << 4);
+    return (c & 8) | ((c >> 2) & 1) | ((r & 3) << 1) | (((r >> 2) & 1) << 4);
+  }
   const int band = c / band_w;
   const int cc = c - band * band_w;
   i = (cc & 3) | ((r & 8) ? 4 : 0) | ((cc >> 4) << 3);
@@ -379,22 +384,26 @@ struct matmul2d {
   static constexpr int m2v_lanes = m2v_scope_lanes<SCOPE>::v;
   static constexpr int m2v_sn = m2v_scope_lanes<SCOPE>::n;
 
+  // A cooperative operand holds its matrix as stored: M x K and K x N, or K x M and N x K under the transpose flags. MLX
+  // fills a transposed operand that way (steel/gemm/nax.h, BaseNAXFrag::mma): 16-row fragments one below the other.
+  template <typename A>
+  using m2v_left = cooperative_tensor<metal::remove_addrspace_t<A>, m2v_ta ? m2v_k : m2v_m, m2v_ta ? m2v_m : m2v_k, m2v_lanes>;
+  template <typename B>
+  using m2v_right = cooperative_tensor<metal::remove_addrspace_t<B>, m2v_tb ? m2v_n : m2v_k, m2v_tb ? m2v_k : m2v_n, m2v_lanes>;
+
   template <typename A, typename B, typename C>
-  METAL_FUNC cooperative_tensor<metal::remove_addrspace_t<A>, m2v_m, m2v_k, m2v_lanes>
-  get_left_input_cooperative_tensor() const {
+  METAL_FUNC m2v_left<A> get_left_input_cooperative_tensor() const {
     return {};
   }
   template <typename A, typename B, typename C, typename L>
-  METAL_FUNC cooperative_tensor<metal::remove_addrspace_t<A>, m2v_m, m2v_k, m2v_lanes>
-  get_left_input_cooperative_tensor(const L& src) const {
-    using out = cooperative_tensor<metal::remove_addrspace_t<A>, m2v_m, m2v_k, m2v_lanes>;
+  METAL_FUNC m2v_left<A> get_left_input_cooperative_tensor(const L& src) const {
+    using out = m2v_left<A>;
     out r;
     for (int i = 0; i < out::m2v_elems; i++) r[i] = (typename out::m2v_elem)src[i];
     return r;
   }
   template <typename A, typename B, typename C>
-  METAL_FUNC cooperative_tensor<metal::remove_addrspace_t<B>, m2v_k, m2v_n, m2v_lanes>
-  get_right_input_cooperative_tensor() const {
+  METAL_FUNC m2v_right<B> get_right_input_cooperative_tensor() const {
     return {};
   }
   template <typename A, typename B, typename C>
@@ -764,14 +773,30 @@ struct matmul2d {
   // source reads: (r, k) from the left operand, (k, c) from the right one; tensor views read
   // memory (the transpose flags pick the stored orientation), cooperative tensors read the
   // owning lane's element through a subgroup shuffle
+  //
+  // A shuffle returns what the other lane passed, so all lanes have to pass the same element of their slice. VARY has the bits
+  // of the element index that differ between lanes: none for an untransposed operand, whose (r, k) or (k, c) differ between
+  // lanes only by the lane's home position. The transpose turns two column bits of the left operand (r & 3) and one row bit of
+  // the right one (c & 8) into home position, and those bits are tried in turn.
+  template <int VARY, typename N, typename S>
+  METAL_FUNC N m2v_fetch(const S& s, int r, int c) const {
+    int i;
+    const uint l = (uint)detail::m2v_owner(r, c, S::m2v_band_w, S::m2v_rows_per_band, i);
+    if constexpr (VARY == 0) {
+      return sub_group_shuffle((N)s.m2v_v[i], l);
+    } else {
+      N out = (N)0;
+      for (int j = 0; j <= VARY; j += VARY & -VARY) {
+        const N v = sub_group_shuffle((N)s.m2v_v[(i & ~VARY) | j], l);
+        if ((i & VARY) == j) out = v;
+      }
+      return out;
+    }
+  }
   template <typename N = float, typename S>
   METAL_FUNC N m2v_a(const S& a, int r, int k) const {
     if constexpr (detail::m2v_is_coop<S>::value) {
-      static_assert(S::m2v_rows == 16, "cooperative left source needs 16 rows");
-      const int ar = m2v_ta ? k : r, ac = m2v_ta ? r : k;
-      int i, l;
-      l = detail::m2v_owner(ar, ac, S::m2v_band_w, i);
-      return sub_group_shuffle((N)a.m2v_v[i], (uint)l);
+      return m2v_fetch<m2v_ta ? 3 : 0, N>(a, m2v_ta ? k : r, m2v_ta ? r : k);
     } else {
       return a.template m2v_at<N>(m2v_ta ? r : k, m2v_ta ? k : r);
     }
@@ -779,10 +804,7 @@ struct matmul2d {
   template <typename N = float, typename S>
   METAL_FUNC N m2v_b(const S& b, int k, int c) const {
     if constexpr (detail::m2v_is_coop<S>::value) {
-      const int br = m2v_tb ? c : k, bc = m2v_tb ? k : c;
-      int i, l;
-      l = detail::m2v_owner(br, bc, S::m2v_band_w, i);
-      return sub_group_shuffle((N)b.m2v_v[i], (uint)l);
+      return m2v_fetch<m2v_tb ? 4 : 0, N>(b, m2v_tb ? c : k, m2v_tb ? k : c);
     } else {
       return b.template m2v_at<N>(m2v_tb ? k : c, m2v_tb ? c : k);
     }

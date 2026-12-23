@@ -14,17 +14,24 @@ constexpr mem_flags operator|(mem_flags a, mem_flags b) { return (mem_flags)((in
 constexpr mem_flags operator&(mem_flags a, mem_flags b) { return (mem_flags)((int)a & (int)b); }
 
 // ---- thread fences with a scope (Metal 3.2) ----
-// A memory barrier, never a control barrier: a kernel may fence in one thread only (`if (t == 0) atomic_thread_fence(...)`).
-enum thread_scope {
-  thread_scope_thread = memory_scope_work_item,
-  thread_scope_simdgroup = memory_scope_sub_group,
-  thread_scope_threadgroup = memory_scope_work_group,
-  thread_scope_device = memory_scope_device
-};
+// A fence orders this thread's accesses to the memory `f` names against the threads in `scope`. It does not wait for another thread,
+// so it is OpenCL's atomic_work_item_fence (SPIR-V OpMemoryBarrier), not barrier(): a kernel may take a fence in one thread only
+// (`if (last) atomic_thread_fence(...)`), and a control barrier that part of a threadgroup never reaches is undefined.
+// A fence against the thread itself orders nothing, and neither does a relaxed one (Vulkan rejects it) or one that names no memory.
+enum thread_scope { thread_scope_thread = 0, thread_scope_simdgroup = 1, thread_scope_threadgroup = 2, thread_scope_device = 3 };
 METAL_FUNC void atomic_thread_fence(mem_flags f, memory_order order, thread_scope scope = thread_scope_device) {
-  // a relaxed fence orders nothing, and Vulkan rejects an OpMemoryBarrier without an order
-  if (order != memory_order_relaxed) atomic_work_item_fence(m2v_fence_bits(f), order, (memory_scope)scope);
+  if (scope == thread_scope_thread || order == memory_order_relaxed) return;
+  const cl_mem_fence_flags flags = (((int)f & mem_device) ? CLK_GLOBAL_MEM_FENCE : 0) |
+                                   (((int)f & (mem_threadgroup | mem_threadgroup_imageblock)) ? CLK_LOCAL_MEM_FENCE : 0);
+  if (flags == 0) return;
+  atomic_work_item_fence(flags, order, scope == thread_scope_device ? memory_scope_device
+                                       : scope == thread_scope_threadgroup ? memory_scope_work_group : memory_scope_sub_group);
 }
+
+// ---- coherent(device) (Metal 3.2): memory operations on the buffer are visible to threads of other threadgroups once they are
+// synchronized. The qualifier is part of no OpenCL type, so it expands to nothing here; the sweep reads it from the entry's
+// parameters and decorates the buffer `Coherent` in the module (sweep/spv_coherent.py). coherent(group) is Metal's default.
+#define coherent(scope)
 
 // ---- integer bit functions (Metal integer functions with no OpenCL spelling) ----
 template <typename T> METAL_FUNC T extract_bits(T v, uint offset, uint bits) {
@@ -274,6 +281,9 @@ template <typename T> METAL_FUNC T __metal_fmax3(T x, T y, T z, int) { return ::
 template <typename T> METAL_FUNC T __metal_fmin3(T x, T y, T z, int) { return ::fmin(::fmin(x, y), z); }
 template <typename T> METAL_FUNC T __metal_fmedian3(T x, T y, T z, int) { return __metal_fmax(__metal_fmin(x, y, 0), __metal_fmin(__metal_fmax(x, y, 0), z, 0), 0); }
 METAL_FUNC uint __metal_get_thread_index_in_simdgroup() { return get_sub_group_local_id(); }
+// The argument is a type tag: the result has its type (MLX's steel NAX headers pass ushort()).
+METAL_FUNC ushort __metal_get_thread_index_in_simdgroup(ushort) { return (ushort)get_sub_group_local_id(); }
+METAL_FUNC uint __metal_get_thread_index_in_simdgroup(uint) { return get_sub_group_local_id(); }
 METAL_FUNC uint __metal_get_simdgroup_size(ushort) { return get_sub_group_size(); }
 template <typename T> METAL_FUNC T __metal_simd_broadcast(T x, ushort l) { return simd_broadcast(x, l); }
 template <typename T> METAL_FUNC T __metal_simd_shuffle(T x, ushort l) { return simd_shuffle(x, l); }
@@ -405,6 +415,9 @@ template <typename T> METAL_FUNC T __metal_fmax3(T x, T y, T z, int) { return ::
 template <typename T> METAL_FUNC T __metal_fmin3(T x, T y, T z, int) { return ::fmin(::fmin(x, y), z); }
 template <typename T> METAL_FUNC T __metal_fmedian3(T x, T y, T z, int) { return __metal_fmax(__metal_fmin(x, y, 0), __metal_fmin(__metal_fmax(x, y, 0), z, 0), 0); }
 METAL_FUNC uint __metal_get_thread_index_in_simdgroup() { return get_sub_group_local_id(); }
+// The argument is a type tag: the result has its type (MLX's steel NAX headers pass ushort()).
+METAL_FUNC ushort __metal_get_thread_index_in_simdgroup(ushort) { return (ushort)get_sub_group_local_id(); }
+METAL_FUNC uint __metal_get_thread_index_in_simdgroup(uint) { return get_sub_group_local_id(); }
 METAL_FUNC uint __metal_get_simdgroup_size(ushort) { return get_sub_group_size(); }
 template <typename T> METAL_FUNC T __metal_simd_broadcast(T x, ushort l) { return simd_broadcast(x, l); }
 template <typename T> METAL_FUNC T __metal_simd_shuffle(T x, ushort l) { return simd_shuffle(x, l); }

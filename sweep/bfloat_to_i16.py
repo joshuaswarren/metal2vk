@@ -8,7 +8,7 @@ plus integer bit twiddling:
 
   fpext bfloat %x to float   ->  zext i16 %x to i32; shl i32 .., 16; bitcast i32 .. to float
                                  (bf16 is a truncated float32, so widening is exact)
-  fptrunc float %x to bfloat ->  bitcast float .. to i32; (u + 0x7fff + ((u >> 16) & 1)) >> 16;
+  fptrunc float %x to bfloat ->  bitcast float .. to i32; NaN ? 0x7fc0 : (u + 0x7fff + ((u >> 16) & 1)) >> 16;
                                  trunc to i16 (round to nearest even, byte-identical to the
                                  formula the pre-typedef shim struct used)
   fadd/fsub/fmul/fdiv/frem/fneg bfloat  ->  widen both operands, float op, narrow (a bf16 op is
@@ -52,7 +52,9 @@ def widen_value(dst, tok, lanes, out):
 
 
 def narrow_value(dst, tok, lanes, out):
-    """Emit code making an i16-bits value named dst out of a float operand (register or constant)."""
+    """Emit code making an i16-bits value named dst out of a float operand (register or constant). A NaN becomes 0x7FC0: the
+    rounding add would carry a payload of ones through the exponent into the sign (NaN to -0.0) and round a tiny payload away
+    (NaN to infinity). The test is on the bits, because a Vulkan driver may assume that no float is a NaN."""
     v32, v16 = (("i32", "i16") if not lanes else (f"<{lanes} x i32>", f"<{lanes} x i16>"))
     sf = f"<{lanes} x float>" if lanes else "float"
     s16 = splat(lanes, "i32 16") if lanes else "16"
@@ -64,7 +66,12 @@ def narrow_value(dst, tok, lanes, out):
     out.append(f"  %n{dst}a = add {v32} %n{dst}u, {s32767}\n")
     out.append(f"  %n{dst}r = add {v32} %n{dst}a, %n{dst}l\n")
     out.append(f"  %n{dst}t = lshr {v32} %n{dst}r, {s16}\n")
-    out.append(f"  %{dst} = trunc {v32} %n{dst}t to {v16}\n")
+    out.append(f"  %n{dst}b = trunc {v32} %n{dst}t to {v16}\n")
+    vec = (lambda t, v: splat(lanes, f"{t} {v}")) if lanes else (lambda t, v: str(v))
+    out.append(f"  %n{dst}m = and {v32} %n{dst}u, {vec('i32', 0x7FFFFFFF)}\n")
+    out.append(f"  %n{dst}c = icmp ugt {v32} %n{dst}m, {vec('i32', 0x7F800000)}\n")
+    i1 = f"<{lanes} x i1>" if lanes else "i1"
+    out.append(f"  %{dst} = select {i1} %n{dst}c, {v16} {vec('i16', 0x7FC0)}, {v16} %n{dst}b\n")
 
 
 def f64_hex(bits16):
@@ -84,11 +91,11 @@ def widen_tok(tok, name, lanes, out, typed=False):
         const = f64_hex(int(tok[3:], 16))
         const = splat(lanes, f"float {const}") if lanes else const
         return f"float {const}" if typed else const
-    m = re.fullmatch(r"[-+]?(inf|nan)(?:\(0x[0-9A-Fa-f]+\))?", tok)
+    m = re.fullmatch(r"[-+]?(inf|[qs]?nan)(?:\(0x[0-9A-Fa-f]+\))?", tok)
     if m:
         # clang 23 spells the infinity and NaN constants literally; hex float constants must carry the exact
         # f64 pattern, so both go through the bit widening like any other constant.
-        bits16 = 0x7FC0 if m.group(1) == "nan" else 0x7F80
+        bits16 = 0x7F80 if m.group(1) == "inf" else 0x7FC0
         if tok.startswith("-"):
             bits16 |= 0x8000
         const = f64_hex(bits16)
@@ -121,8 +128,10 @@ def arg_tokens(rest):
 
 
 def bf16_bits(dec):
-    """The bf16 bit pattern of a decimal float spelling (exact: LLVM prints bf16 values, which widen losslessly)."""
+    """The bf16 bit pattern of a float spelling (exact: LLVM prints bf16 values, which widen losslessly); any NaN is 0x7FC0."""
     import struct
+    if "nan" in dec:
+        return 0x7FC0
     f = struct.unpack(">I", struct.pack(">f", float(dec)))[0]
     if f != f:
         return 0x7FC0
@@ -249,7 +258,9 @@ def main():
         # spelled as decimal floats or bare 0xHhhhh. Skip literals carrying an explicit float type keyword.
         ln = re.sub(r"(?<![\w.])(?<!float )(?<!double )(?<!half )0xH([0-9A-Fa-f]{4})\b",
                     lambda mm: str(int(mm.group(1), 16)), ln)
-        ln = re.sub(r"(?<![\w.])(?<!float )(?<!double )(?<!half )(-?\d+\.\d+e[+-]\d+|-?\d+\.\d+|-?inf|nan)(?![\w.])",
+        # clang 23 signs its literals (`+inf`) and names NaNs `+qnan`, `+snan(0x1)` or `+nan(0x3F)`; all of it is the literal.
+        ln = re.sub(r"(?<![\w.])(?<!float )(?<!double )(?<!half )"
+                    r"(-?\d+\.\d+e[+-]\d+|-?\d+\.\d+|[-+]?inf|[-+]?[qs]?nan(?:\(0x[0-9A-Fa-f]+\))?)(?![\w.(])",
                     lambda mm: str(bf16_bits(mm.group(1))), ln)
         if bare.search(ln.split(";")[0]):
             die(f"unhandled bfloat reference after the rewrite: {ln.strip()}")

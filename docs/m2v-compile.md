@@ -112,7 +112,7 @@ Top-level fields of `<stem>.json`:
 | `uses_cooperative_matrix` | bool | the `CooperativeMatrixKHR` capability is present |
 | `workgroup_size_spec_constant_ids` | int[3] or null | the three spec ids for the x, y, z workgroup size when the size is spec-constant driven |
 | `push_constant_regions` | object | clspv's own push-constant blocks, name to `{"offset", "size"}`; the pipeline's push-constant range must cover these plus every `pod_push_constant` argument |
-| `toolchain` | object | the cache fingerprint: `clang`, `opt`, `clspv` version strings; `clspv_sha256`, `include_sha256`, `clspv_patches_sha256`, `sources_sha256` (64 hex each); `native_builtins` (`none` or `fma`) |
+| `toolchain` | object | the cache fingerprint: `clang`, `opt`, `clspv` version strings; `clspv_sha256`, `include_sha256`, `clspv_patches_sha256`, `pipeline_sha256` (the `sweep/*.py` passes), `sources_sha256` (64 hex each); `native_builtins` (`none` or `fma`) |
 
 `kernel`:
 
@@ -259,7 +259,7 @@ The key is `sha256` over: the MSL text, the requested `--name` (empty when absen
 (clang, opt and clspv versions, the clspv binary hash, sha256 of the `include/` tree, sha256 of `clspv-patches/`,
 and one hash over every regular file below the MSL's own directory and below its parent).
 The source-tree hash skips symlinks. It also skips the output and cache directories, but only when they are subdirectories below a hashed root (the MSL's directory or its parent). If `--out` or `--cache` is one of those two roots itself, its files are hashed, so the generated `.spv` and `.json` files change the next key. Keep the output and cache directories different from both roots.
-The key also includes the include directory paths and compile flags (`M2V_OPT`, `M2V_DEFS`); the native-builtins choice is in the fingerprint, so `none` and `fma` never share an entry.
+The key also includes the include directory paths and compile flags (`M2V_OPT`, `M2V_DEFS`, and whether `M2V_NO_COHERENT` is set); the native-builtins choice is in the fingerprint, so `none` and `fma` never share an entry.
 
 Layout under the cache directory:
 

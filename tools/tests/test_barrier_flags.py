@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Barriers, fences and simd_broadcast_first keep Metal's meaning in the instructions the shim picks. Each mistake checked here gives a
-module that still passes spirv-val, so only the instruction itself shows it.
+"""Barriers and simd_broadcast_first keep Metal's meaning in the instructions the shim picks. A barrier that forgets a memory and a
+broadcast from an inactive lane both pass spirv-val, so only the instruction itself shows the mistake. test_coherent_device.py has the
+fences; the relaxed one is here.
 
   ShimIR     the OpenCL builtin calls clang emits for the shim. Needs CLANG.
   FrontDoor  the same calls through m2v-compile, read back from the SPIR-V. Needs CLANG, OPT and CLSPV.
@@ -28,21 +29,15 @@ FLAGS = {
     # never 0: Vulkan rejects an ordered barrier that names no storage class
     "mem_flags::mem_none": LOCAL,
 }
-SEQ_CST, ACQUIRE = 5, 2  # memory_order
-SUBGROUP, WORKGROUP, DEVICE = 4, 1, 2  # OpenCL memory_scope
 
 KERNEL = """#include <metal_stdlib>
 using namespace metal;
-[[kernel]] void fences(device uint* out [[buffer(0)]], threadgroup uint* tg [[threadgroup(0)]],
-                       uint t [[thread_index_in_threadgroup]]) {
+[[kernel]] void barriers(device uint* out [[buffer(0)]], threadgroup uint* tg [[threadgroup(0)]],
+                         uint t [[thread_index_in_threadgroup]]) {
   tg[t] = out[t];
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
   simdgroup_barrier(mem_flags::mem_device);
-  if (t == 0) {
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-    out[0] = tg[1];
-  }
-  if (t & 1) out[t] = simd_broadcast_first(t);
+  if (t & 1) out[t] = simd_broadcast_first(tg[t ^ 1]);
 }
 """
 
@@ -71,16 +66,6 @@ class ShimIR(unittest.TestCase):
             with self.subTest(call=call):
                 self.assertEqual(calls(*(f"{call}({flags})" for flags in FLAGS)), [[(builtin, [bits])] for bits in FLAGS.values()])
 
-    def test_a_fence_is_not_a_control_barrier(self):
-        # one thread may fence alone (`if (t == 0) atomic_thread_fence(...)`): a control barrier there waits for threads that never come
-        self.assertEqual(calls(*(f"atomic_thread_fence({flags}, memory_order_seq_cst)" for flags in FLAGS)),
-                         [[("atomic_work_item_fence", [bits, SEQ_CST, DEVICE])] for bits in FLAGS.values()])
-
-    def test_a_fence_keeps_its_order_and_scope(self):
-        scopes = {"simdgroup": SUBGROUP, "threadgroup": WORKGROUP, "device": DEVICE}
-        self.assertEqual(calls(*(f"atomic_thread_fence(mem_flags::mem_device, memory_order_acquire, thread_scope_{s})" for s in scopes)),
-                         [[("atomic_work_item_fence", [GLOBAL, ACQUIRE, value])] for value in scopes.values()])
-
     def test_a_relaxed_fence_is_nothing(self):
         # it orders nothing, and Vulkan rejects an OpMemoryBarrier without an order
         self.assertEqual(calls("atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed)"), [[]])
@@ -97,24 +82,22 @@ class FrontDoor(unittest.TestCase):
         clang, opt, clspv = (harness.tool(*t) for t in (("CLANG", "clang"), ("OPT", "opt"), ("CLSPV", "clspv")))
         val, dis = harness.tool("SPIRV_VAL", "spirv-val"), harness.tool("SPIRV_DIS", "spirv-dis")
         with tempfile.TemporaryDirectory() as td:
-            src = pathlib.Path(td) / "fences.metal"
+            src = pathlib.Path(td) / "barriers.metal"
             src.write_text(KERNEL)
             env = dict(os.environ, CLANG=clang, OPT=opt, CLSPV=clspv,
                        PATH=os.pathsep.join([str(pathlib.Path(val).parent), os.environ["PATH"]]))
             r = subprocess.run([sys.executable, str(ROOT / "tools/m2v-compile"), "--msl", str(src), "--out", td,
                                 "--cache", str(pathlib.Path(td) / "cache")], env=env, capture_output=True, text=True, timeout=600)
-            spv = pathlib.Path(td) / "fences.spv"
+            spv = pathlib.Path(td) / "barriers.spv"
             self.assertTrue(spv.exists(), r.stdout + r.stderr)
             r = subprocess.run([val, "--target-env", "vulkan1.3", str(spv)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             text = subprocess.run([dis, "--no-color", str(spv)], capture_output=True, text=True, check=True).stdout
         const = {name: int(value) for name, value in re.findall(r"(%\S+) = OpConstant %\S+ (\d+)\n", text)}
 
-        def operands(op):
-            return [[const[a] for a in line.split()] for line in re.findall(rf"^ *{op} (.*)$", text, re.M)]
-        # scopes: 1 device, 2 workgroup, 3 subgroup; semantics: 0x8 acquire-release, 0x40 uniform (device), 0x100 workgroup memory
-        self.assertEqual(operands("OpControlBarrier"), [[2, 2, 0x148], [3, 3, 0x48]])
-        self.assertEqual(operands("OpMemoryBarrier"), [[1, 0x48]])
+        barriers = [[const[a] for a in line.split()] for line in re.findall(r"^ *OpControlBarrier (.*)$", text, re.M)]
+        # scopes: 2 workgroup, 3 subgroup; semantics: 0x8 acquire-release, 0x40 uniform (device), 0x100 workgroup memory
+        self.assertEqual(barriers, [[2, 2, 0x148], [3, 3, 0x48]])
         self.assertEqual(text.count(" = OpGroupNonUniformBroadcastFirst "), 1)
 
 
