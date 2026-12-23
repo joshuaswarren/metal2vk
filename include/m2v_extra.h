@@ -14,9 +14,16 @@ constexpr mem_flags operator|(mem_flags a, mem_flags b) { return (mem_flags)((in
 constexpr mem_flags operator&(mem_flags a, mem_flags b) { return (mem_flags)((int)a & (int)b); }
 
 // ---- thread fences with a scope (Metal 3.2) ----
-enum thread_scope { thread_scope_thread = 0, thread_scope_simdgroup = 1, thread_scope_threadgroup = 2, thread_scope_device = 3 };
-METAL_FUNC void atomic_thread_fence(mem_flags f, memory_order, thread_scope = thread_scope_device) {
-  barrier(((int)f & mem_device) ? CLK_GLOBAL_MEM_FENCE : CLK_LOCAL_MEM_FENCE);
+// A memory barrier, never a control barrier: a kernel may fence in one thread only (`if (t == 0) atomic_thread_fence(...)`).
+enum thread_scope {
+  thread_scope_thread = memory_scope_work_item,
+  thread_scope_simdgroup = memory_scope_sub_group,
+  thread_scope_threadgroup = memory_scope_work_group,
+  thread_scope_device = memory_scope_device
+};
+METAL_FUNC void atomic_thread_fence(mem_flags f, memory_order order, thread_scope scope = thread_scope_device) {
+  // a relaxed fence orders nothing, and Vulkan rejects an OpMemoryBarrier without an order
+  if (order != memory_order_relaxed) atomic_work_item_fence(m2v_fence_bits(f), order, (memory_scope)scope);
 }
 
 // ---- integer bit functions (Metal integer functions with no OpenCL spelling) ----

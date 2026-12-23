@@ -262,8 +262,13 @@ template <int N> struct vec_sel<bfloat, N, false> {
 template <typename T, typename U> METAL_FUNC T as_type(U u) { return __builtin_bit_cast(T, u); }
 
 enum mem_flags { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_threadgroup_imageblock = 4 };
-METAL_FUNC void threadgroup_barrier(mem_flags f) { barrier((f & mem_device) ? CLK_GLOBAL_MEM_FENCE : CLK_LOCAL_MEM_FENCE); }
-METAL_FUNC void simdgroup_barrier(mem_flags) { sub_group_barrier(CLK_LOCAL_MEM_FENCE); }
+// Every memory the flags name. mem_none becomes the local fence: Vulkan rejects an ordered barrier that names no storage class.
+METAL_FUNC cl_mem_fence_flags m2v_fence_bits(mem_flags f) {
+  const uint bits = ((f & mem_device) ? CLK_GLOBAL_MEM_FENCE : 0) | ((f & mem_threadgroup) ? CLK_LOCAL_MEM_FENCE : 0);
+  return bits ? bits : CLK_LOCAL_MEM_FENCE;
+}
+METAL_FUNC void threadgroup_barrier(mem_flags f) { barrier(m2v_fence_bits(f)); }
+METAL_FUNC void simdgroup_barrier(mem_flags f) { sub_group_barrier(m2v_fence_bits(f)); }
 
 // ---- scalar math ----
 template <typename T> METAL_FUNC T abs(T x) { return x < T(0) ? T(-x) : x; }
@@ -370,7 +375,14 @@ METAL_FUNC uint simd_prefix_exclusive_sum(uint x) { return sub_group_scan_exclus
 M2V_SHUF(simd_shuffle, sub_group_shuffle, lane)
 M2V_SHUF(simd_shuffle_xor, sub_group_shuffle_xor, mask)
 M2V_SHUF(simd_broadcast, sub_group_broadcast, lane)
-template <typename T> METAL_FUNC T simd_broadcast_first(T x) { return simd_broadcast(x, (ushort)0); }
+// not lane 0: under a branch lane 0 may be inactive, and a broadcast from an inactive lane is undefined
+template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_broadcast_first(T x) { return sub_group_broadcast_first(x); }
+METAL_FUNC half simd_broadcast_first(half x) { return (half)sub_group_broadcast_first((float)x); }  // OpenCL has no half overload
+template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_broadcast_first(V x) {
+  V r;
+  for (int i = 0; i < (int)__builtin_vectorelements(V); i++) r[i] = simd_broadcast_first(x[i]);
+  return r;
+}
 
 // ---- matrix<T, C, R>: MSL's register-resident column-major matrix, C columns of R-element vectors ----
 // ggml's mul_mm / mul_mv_ext / flash-attn families stage tiles through float4x4 / half2x4 / bfloat4x4 and reinterpret
