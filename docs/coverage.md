@@ -49,6 +49,7 @@ files, compiled with `M2V_DEFS="-D__METAL_VERSION__=400 -DM2V_MPP_COOPMAT"`, cla
 | main 6493408, which has the MLX elementwise work of #162 | 214 of 393 (54.5%) |
 | main e77a867 (#166), where `signbit(v)` is ambiguous | 193 of 393 (49.1%) |
 | main 95ad138 (#168) with `signbit` a template | 215 of 393 (54.7%) |
+| with a struct copied out of `constant` memory (`sweep/constant_copy.py`) | 230 of 393 (58.5%) |
 
 Three of these rows are other work passing through this set. #162 made two entries valid (`qwen3_5/fused.metal::qwen35_argmax` and
 `qwen4/qsa_splitk_adapt.metal::qwen4_qsa_splitk_merge`: invalid at cd880ea, valid at b6c1f6e), and #168 one
@@ -95,25 +96,33 @@ No entry becomes valid by that alone: all 41 stop at a later error, which the ta
 largest class below. In the opt-in 64-bit mode (`M2V_PSB_CASES=qwen4_moe_exl3`) 34 of the 36 give valid SPIR-V, but a module of that mode
 has no buffer variable to decorate, so it does not state the coherence the kernels rely on.
 
-The other 181 entries of the 212 row, by first error (the later rows have not been counted this way):
+A struct copied out of `constant` memory was the first error of 21 entries: `Args a` by value, fed from `constant Args& args`
+(`qwen4/q8_proj.metal`, `bf16_proj.metal`), and `const Slot s = slots[i];` with `constant Slot* slots` (`inkling2_exl3/dflash2_fuse_b.metal`).
+The driver now wraps these copies in the shim's `m2v_constant_value()` (see "A struct copied out of `constant` memory" in
+[how-it-works.md](how-it-works.md)). 15 of the 21 are valid. The other 6 stop at a later error, which the table counts: 4 at
+`OpConvertUToPtr` and 2 at the pointer rewrite. No entry that was valid before stops being valid.
+`tools/tests/test_constant_struct_copy.py` runs `cases/constant_struct_copy.metal` on the CPU against an exact reference and compiles it to a
+module spirv-val accepts.
+
+The other 163 entries of the last row, by first error:
 
 | entries | first error | where the fix is |
 |---|---|---|
-| 69 | clspv: no SPIR-V type for a private array or struct of pointers (`qwen4/moe_exl3_nax_fused.metal`, `moe_exl3_nax.metal`, `moe_exl3.metal` and five more files) | IR pre-pass or clspv |
-| 21 | a struct copied out of `constant` memory, by value or as `const Slot s = SLOTS[i];`: the copy constructor cannot bind it (`qwen4/q8_proj.metal`, `bf16_proj.metal`, `inkling2_exl3/dflash2_fuse_b.metal`) | driver source pass |
-| 17 | clspv gives up on a pointer rewrite (`qwen4/safetensors_moe.metal`, `safetensors_moe_fp8.metal`, the tfq6 files of `zig/src/families/qwen4`) | clspv |
+| 70 | spirv-val: `OpConvertUToPtr` without its capability, in 12 files (`qwen4/moe_exl3_nax_fused.metal`, `moe_exl3_nax.metal`, `moe_exl3.metal` and nine more). These kernels keep buffer pointers or device addresses in a struct. Until #168 most of them stopped in clspv, at the private struct of pointers | not tried on the set: the opt-in 64-bit mode has the capability |
+| 19 | clspv gives up on a pointer rewrite (`qwen4/safetensors_moe.metal`, `safetensors_moe_fp8.metal`, `inkling2_exl3/dflash2_fuse_b.metal`, the tfq6 files of `zig/src/families/qwen4`) | clspv |
 | 10 | `packed_ushort4` | shim |
 | 10 | a `threadgroup` array declared inside a block (`metal_nax_q8_dense.metal`): OpenCL allows it only at the top of a kernel | driver source pass |
 | 9 | `frag<bfloat>(a, b)`: excess elements in scalar initializer (`inkling2_exl3/fp8_fused_nax.metal`) | shim |
 | 7 | spirv-val: the result type of an `OpPtrAccessChain` does not match (the tfq6 files of `zig/src/families/qwen4`) | clspv |
 | 6 | a Metal 4 tensor diagnostic that the driver reports as refused (`qwen4/int8_exl3_prefill.metal`, `gdn_chunk_nax.metal`) | not diagnosed |
 | 5 | a `threadgroup` variable with an initializer, declared in the kernel body (`moe_route_group_nax16.metal`) | driver source pass |
+| 4 | clspv: no SPIR-V type for a private array or struct of pointers (`qwen4/moe_exl3_nax_fused.metal`) | IR pre-pass or clspv |
 | 4 | `?:` between a device vector and a thread vector (`bfloat4`) | shim or driver source pass |
 | 4 | spirv-val: loop header with more than one back edge | clspv |
 | 4 | the literal suffix of `0.0bf` (`inkling2_exl3/loop_prefill_fuse.metal`) | driver source pass |
 | 3 | `frexp` (`drama3/gdn.metal`) | shim |
 | 3 | a header the host writes at run time (`qwen4/moe_nvfp4.metal`) | not in the sources |
-| 9 | seven other errors, 1 or 2 entries each | |
+| 5 | four other errors, 1 or 2 entries each | |
 
 ## Failure classes
 
