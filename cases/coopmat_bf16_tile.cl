@@ -4,6 +4,8 @@
 //                  time, a 64x64 tile over four simdgroups, B stored [N, K], a per-element epilogue that narrows to bfloat
 //   gemm_bf16_tg   threadgroup bfloat operands, accumulate, K = 32
 //   gemm_f32_rt    f32 operands, one simdgroup, run-time K
+//   gemm_bf16_slices  the K loop of the Qwen4 dense kernels: 64-column slices with static extents, slice<64, 16>(k0, 0),
+//                  accumulated in one cooperative tensor
 #include "metal_stdlib"
 #include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"
 using namespace metal;
@@ -62,5 +64,20 @@ __kernel __attribute__((reqd_work_group_size(32, 1, 1))) void gemm_f32_rt(
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     const auto idx = acc.get_multidimensional_index(i);
     y[idx[1] * 32 + idx[0]] = acc[i];
+  }
+}
+
+__kernel __attribute__((reqd_work_group_size(32, 1, 1))) void gemm_bf16_slices(
+    __global bfloat* x, __global bfloat* w, __global float* y, uint k) {
+  tensor<device bfloat, E2, tensor_inline> tx(x, E2(k, 16)), tw(w, E2(k, 16));
+  constexpr auto desc =
+      matmul2d_descriptor(16, 16, dynamic_length_v<int>, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto acc = op.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+  for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+  for (uint k0 = 0; k0 + 64 <= k; k0 += 64) op.run(tx.slice<64, 16>(k0, 0), tw.slice<64, 16>(k0, 0), acc);
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    const auto idx = acc.get_multidimensional_index(i);
+    y[idx[1] * 16 + idx[0]] = acc[i];
   }
 }

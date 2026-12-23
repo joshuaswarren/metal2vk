@@ -206,6 +206,13 @@ struct tensor {
     r.m2v_n1 = m2v_n1 - oy;
     return r;
   }
+  // slice<E0, E1>(x, y): the slice with static extents. dynamic_extent keeps what is left of that axis.
+  template <auto E0, auto E1> METAL_FUNC tensor slice(long long ox, long long oy) const {
+    tensor r = slice(ox, oy);
+    if constexpr ((unsigned long)E0 != dynamic_extent) r.m2v_n0 = (long long)E0;
+    if constexpr ((unsigned long)E1 != dynamic_extent) r.m2v_n1 = (long long)E1;
+    return r;
+  }
 
   template <typename N = float> METAL_FUNC N m2v_at(long long x, long long y) const {
     if constexpr (m2v_q4) {

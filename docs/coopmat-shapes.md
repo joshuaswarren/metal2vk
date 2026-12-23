@@ -104,6 +104,8 @@ index. Under `-DM2V_MPP_COOPMAT` its five kernels lower to cooperative matrices 
 
 K comes from the operands when the descriptor leaves it dynamic (`dynamic_length_v<int>` or `int(dynamic_extent)`):
 the inner extent of A, or of B when A is a cooperative tensor. This holds on every path, with or without the flag.
+A slice with static extents, `x.slice<64, 16>(k0, 0)`, has those extents, so a kernel that walks K in blocks multiplies
+one block per call; `dynamic_extent` in a position keeps what is left of that axis.
 
 For tensor operands that are both f32 or both bfloat, in the same kind of memory with innermost stride 1, each
 simdgroup computes the 16x16 tiles of its own band (clspv-patches/apply-coopmat-bf16-tile.py):
