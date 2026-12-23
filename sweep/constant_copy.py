@@ -160,14 +160,15 @@ def _brought(before, after, path, touched):
     """The errors of `after` that a round brought to what it wrapped: at one of the `touched` lines of `path`, or with the helper named in the
     error or its notes (an error inside the helper is located in the shim), other than a failed copy and other than an error `before` already
     had."""
-    def message(head):
-        return re.sub(r"\d+", "N", head["msg"])
+    def where(head):
+        # a round adds no line, so an error it did not bring is at the line it was at, with its message but for a number in it
+        return head["file"], head["line"], re.sub(r"\d+", "N", head["msg"])
 
-    had = {message(head) for head, _ in _blocks(before)}
+    had = {where(head) for head, _ in _blocks(before)}
     out = []
     for head, notes in _blocks(after):
         ours = (head["file"] == str(path) and int(head["line"]) in touched) or any(_IN_HELPER.search(t) for t in (head["msg"], *notes))
-        if ours and _copy(head, notes) is None and message(head) not in had:
+        if ours and _copy(head, notes) is None and where(head) not in had:
             out.append(head.group(0))
     return out
 

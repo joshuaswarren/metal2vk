@@ -352,6 +352,14 @@ class Rounds(unittest.TestCase):
         cc = Compiler(self.path, [(1, self.first + old), (1, self.first + old), (1, again), (1, again)])
         self.assertEqual(constant_copy.compile(self.path, cc), (1, again, 1))
 
+    def test_an_error_another_line_had_is_new_at_the_wrapped_line(self):
+        # the message is one the compile already had, but at line 2: at line 4 the round brought it
+        old = self.error(2, "use of undeclared identifier 'x'")
+        new = self.error(4, "use of undeclared identifier 'x'")
+        cc = Compiler(self.path, [(1, self.first + old), (1, self.first + old), (1, old + new)])
+        self.assertEqual(constant_copy.compile(self.path, cc), (1, self.first + old, 0))
+        self.assertEqual(self.path.read_text(), TEXT)
+
     def test_only_the_last_round_is_undone(self):
         bad = self.error(5, "expected expression")
         cc = Compiler(self.path, [(1, self.first), (1, self.first), (1, self.second), (1, bad), (1, "plain")])
@@ -647,6 +655,30 @@ class Shim(unittest.TestCase):
                 self.assertNotEqual(rc, 0)
                 self.assertIn(constant_copy.MARK, out)
                 self.assertEqual(cl.read_text(), text)
+
+    def test_a_copy_is_wrapped_beside_an_error_the_pass_does_not_touch(self):
+        # a table of a struct with a constructor cannot be written in `constant` memory at all; the copy out of it is still a copy
+        td = pathlib.Path(self.dir.name)
+        cl = td / "beside.cl"
+        cl.write_text("""#include <metal_stdlib>
+using namespace metal;
+struct Seg { uint a; Seg(uint v) : a(v) {} };
+constant Seg SEGS[1] = {{11u}};
+kernel void k(device uint* out) { Seg s = SEGS[0]; out[0] = s.a; }
+""")
+        run = host_compiler(self.clang, cl)
+
+        def errors(out):
+            return [ln.split(" error: ")[1] for ln in out.splitlines() if " error: " in ln]
+
+        before = errors(run(())[1])
+        rc, out, wrapped = constant_copy.compile(cl, run)
+        self.assertEqual((rc, wrapped), (1, 1))
+        self.assertIn("Seg s = m2v_constant_value(SEGS[0]);", cl.read_text())
+        # the table's error was there first and is all that is left
+        self.assertEqual(len(before), 2)
+        self.assertEqual(errors(out), before[:1])
+        self.assertIn("'__constant Seg'", before[0])
 
     def test_the_copies_of_the_case_are_wrapped(self):
         # four by-value arguments, the row's record and the table's record in the kernel, the row's record in the template; and the shapes
