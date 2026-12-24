@@ -118,8 +118,11 @@ class Reduce(base.Kernels):
         self.check("reduce", [case("sum", "float32", 1, 1000, 1000, 64), case("sum", "int32", 3, 400, 37, 96), case("sum", "uint8", 2, 300, 300, 32),
                               case("sum", "int64", 2, 500, 499, 64), case("sum", "bfloat16", 1, 130, 130, 64), case("prod", "float32", 2, 300, 200, 64),
                               case("prod", "float16", 1, 257, 257, 64), case("prod", "int32", 1, 600, 600, 32), case("min", "float32", 2, 333, 332, 64),
-                              case("max", "int8", 1, 1025, 1025, 64), case("min", "bfloat16", 2, 90, 90, 32), case("max", "uint64", 1, 200, 200, 64),
-                              case("and", "bool_", 3, 200, 150, 64), case("or", "bool_", 3, 200, 200, 32)])
+                              case("max", "int8", 1, 1025, 1025, 64), case("min", "bfloat16", 2, 90, 90, 32),
+                              case("max", "uint64", 1, 200, 200, 64), case("and", "bool_", 3, 200, 150, 64), case("or", "bool_", 3, 200, 200, 32),
+                              # edges the list never touches: a tail row of one element, and a row_size of
+                              # one, where every row reduces to itself
+                              case("max", "bfloat16", 3, 130, 1, 64), case("min", "int32", 2, 1, 1, 32)])
 
     def test_rows(self):
         def simple(op, t, m, k, size):
@@ -149,7 +152,11 @@ class Reduce(base.Kernels):
             simple("prod", "int32", 5, 400, 64), nested("looped", "sum", "float32", 1, (3,), 5, 200, 64), nested("looped", "min", "int32", 2, (3, 4), 6, 100, 64),
             nested("looped", "sum", "float16", 5, (3, 2, 2), 4, 90, 32), nested("small", "sum", "float32", 1, (5,), 64, 7, 32),
             nested("small", "max", "bfloat16", 2, (2, 3), 32, 9, 32), nested("small", "sum", "int32", 2, (5, 9), 7, 13, 32),
-            nested("small", "or", "bool_", 5, (3, 5, 4), 6, 11, 32)])
+            nested("small", "or", "bool_", 5, (3, 5, 4), 6, 11, 32),
+            # one output row (out_size 1), the first float16 and bool simple rows, and the
+            # each_lane cutoff: 8 non-row reductions put a lane on an output, 9 do not
+            simple("min", "float16", 33, 130, 32), simple("max", "uint8", 1, 64, 32), simple("or", "bool_", 34, 65, 64),
+            nested("small", "max", "int32", 1, (8,), 33, 5, 32), nested("small", "min", "bfloat16", 1, (9,), 33, 5, 32)])
 
     def test_columns(self):
         def case(kind, op, t, ndims, outer, m, r, s):
@@ -187,7 +194,12 @@ class Reduce(base.Kernels):
             case("small", "and", "bool_", 2, (5,), 3, 6, 8),
             case("looped", "sum", "float32", 2, (3,), 2, 50, 40), case("looped", "or", "bool_", 2, (3,), 2, 40, 33), case("looped", "max", "bfloat16", 5, (2, 3), 2, 11, 32),
             case("longcolumn", "sum", "int32", 2, (4,), 3, 300, 6), case("longcolumn", "max", "float32", 2, (2,), 2, 600, 31),
-            case("2pass", "sum", "float32", 2, (3,), 2, 100, 40), case("2pass", "sum", "bfloat16", 2, (2,), 1, 150, 32)])
+            case("2pass", "sum", "float32", 2, (3,), 2, 100, 40), case("2pass", "sum", "bfloat16", 2, (2,), 1, 150, 32),
+            # a column block narrower than the four-lane minimum (tx becomes 1), fewer rows than the
+            # 8 the kernel packs per lane, a single reduction row, longcolumn with fewer than 32
+            # row blocks, and a 2pass bool result
+            case("small", "max", "float16", 1, (2,), 4, 2, 3), case("small", "min", "float16", 2, (5,), 3, 1, 10),
+            case("longcolumn", "min", "int32", 2, (2,), 3, 1, 32), case("2pass", "or", "bool_", 2, (3,), 2, 100, 40)])
 
 
 if __name__ == "__main__":
