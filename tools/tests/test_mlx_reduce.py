@@ -43,11 +43,17 @@ def sample(op, t, shape):
         return rng.integers(0 if unsigned else -1, 2, shape)
     if op == "prod":
         x = np.where(rng.random(shape) < 0.5, 1, 1 if unsigned else -1)
-        return np.where(rng.random(shape) < 2 / shape[-1], 2, x) if t in ("float32", "int32", "uint32", "int64") else x
+        # A factor of 2 is exact in every type the kernel runs: without one, a prod only ever multiplies units.
+        return np.where(rng.random(shape) < 2 / shape[-1], 2, x)
     if op in ("and", "or"):  # a few elements decide some of the results
         return np.where(rng.random(shape) < 0.01, op == "or", op == "and").astype(np.int64)
     if t == "uint64":
         return rng.integers(0, 2**64, shape, dtype=np.uint64)
+    if "int" in t:
+        # min/max order over each integer type's whole range: a kernel that truncates or flips the
+        # sign only shows it near the extremes, and a range of [-100, 100] never reaches one.
+        info = np.iinfo(t)
+        return rng.integers(info.min, info.max, shape, dtype=t)
     return rng.integers(0 if unsigned else -100, 101, shape)
 
 
@@ -132,6 +138,32 @@ class Reference(unittest.TestCase):
         self.assertEqual(x.dtype, np.uint64)
         self.assertTrue((x < 2**63).any() and (x >= 2**63).any())
 
+    def test_every_integer_min_fixture_reaches_the_types_extremes(self):
+        # A [-100, 100] range never orders near a type's bounds: a kernel that truncates to 32 bits or
+        # flips the sign comparison only shows it there.
+        for t in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32"):
+            with self.subTest(type=t):
+                x = sample("min", t, (1, 200))
+                info = np.iinfo(t)
+                self.assertEqual(x.dtype, np.dtype(t))
+                self.assertTrue((x > info.max // 2).any(), t)
+                if info.min:
+                    self.assertTrue((x < info.min // 2).any(), t)
+                else:
+                    self.assertTrue((x < info.max // 4).any(), t)
+
+    def test_prod_fixtures_multiply_a_non_unit_factor_on_every_type(self):
+        # A prod of only -1/1 exercises no multiplication at all; a factor of 2 is exact in every type.
+        for t in ("bool_", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64",
+                  "float16", "float32", "bfloat16"):
+            with self.subTest(type=t):
+                self.assertTrue((sample("prod", t, (2, 500)) == 2).any(), t)
+
+    def test_the_reference_wraps_wide_products_like_the_kernel(self):
+        reduce = Reduce().reduced
+        self.assertEqual(reduce(np.array([2] * 64, np.uint64), "prod", "uint64", 0), np.uint64(0))
+        self.assertEqual(reduce(np.array([2] * 63, np.int64), "prod", "int64", 0), np.int64(-(2**63)))
+
 
 class Reduce(base.Kernels):
     FILES = ("reduce",)
@@ -171,7 +203,10 @@ class Reduce(base.Kernels):
                               case("sum", "int64", 2, 500, 499, 64), case("sum", "bfloat16", 1, 130, 130, 64), case("prod", "float32", 2, 300, 200, 64),
                               case("prod", "float16", 1, 257, 257, 64), case("prod", "int32", 1, 600, 600, 32), case("min", "float32", 2, 333, 332, 64),
                               case("max", "int8", 1, 1025, 1025, 64), case("min", "bfloat16", 2, 90, 90, 32), case("max", "uint64", 1, 200, 200, 64),
-                              case("and", "bool_", 3, 200, 150, 64), case("or", "bool_", 3, 200, 200, 32)])
+                              case("and", "bool_", 3, 200, 150, 64), case("or", "bool_", 3, 200, 200, 32),
+                              case("min", "int64", 2, 300, 250, 64), case("max", "int64", 2, 300, 250, 64),
+                              case("min", "uint64", 1, 200, 200, 64), case("prod", "int8", 2, 200, 150, 64),
+                              case("prod", "uint64", 2, 100, 90, 64)])
 
     def test_rows(self):
         def simple(op, t, m, k, size):
