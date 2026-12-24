@@ -25,8 +25,14 @@ template <typename E, typename B> METAL_FUNC metal::enable_if_t<is_rec<B>::value
   for (int i = 0; i < B::m2v_n; i++) t[n++] = (E)(float)v[i];
 }
 template <typename S0, typename... S> METAL_FUNC constexpr S0 mk_first(S0 s0, S...) { return s0; }
+// A packed vector of three is a class: it enters as the plain vector, in its own element type.
+template <typename S> struct is_packed3 : metal::false_type {};
+template <typename T> struct is_packed3<metal::m2v_packed3<T>> : metal::true_type {};
+template <typename S> METAL_FUNC constexpr S flat(S s) { return s; }
+template <typename T> METAL_FUNC metal::vec<T, 3> flat(metal::m2v_packed3<T> s) { return s; }
 template <typename V, typename... S> METAL_FUNC constexpr V mk(S... s) {
-  if constexpr (sizeof...(S) == 1) return mk1<V>(s...);
+  if constexpr ((is_packed3<S>::value || ...)) return mk<V>(flat(s)...);
+  else if constexpr (sizeof...(S) == 1) return mk1<V>(s...);
   else if constexpr ((int)__builtin_vectorelements(V) == 1) {
     // Metal's one-lane vectors take the first argument of a widening ctor.
     V r{};

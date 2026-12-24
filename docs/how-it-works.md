@@ -124,7 +124,9 @@ The pass leaves a conditional between two classes, between pointers into two add
 
 ### Packed vectors and tables of vectors
 
-A packed vector has the alignment of its element in Metal. `struct { float scale; packed_float2 origin; }` holds `origin` at byte 4. An OpenCL vector is aligned to its size, which would put it at byte 8, and a host that fills the struct by Metal's rules would then be read wrong without any error. The named types of the shim (`packed_float2`, `packed_half4` and so on) say their alignment; the template `packed_vec<T, N>` still has the one of the vector. `bfloat3` has 8 bytes, the size of `half3`.
+A packed vector has the alignment of its element in Metal. `struct { float scale; packed_float2 origin; }` holds `origin` at byte 4. An OpenCL vector is aligned to its size, which would put it at byte 8, and a host that fills the struct by Metal's rules would then be read wrong without any error. The shim's packed types say their alignment, the named ones (`packed_float2`, `packed_half4` and so on) and the template `packed_vec<T, N>` alike. `bfloat3` has 8 bytes, the size of `half3`.
+
+A packed vector of three is an array of three elements in a class, because the vector has the size of four. `packed_half3` has 6 bytes and `packed_float3` 12. It converts to and from the plain vector, which has the arithmetic: `float3(p[i]) * 2.0f`, `p[i] = v`, `p[i][2] = x`. Two forms Metal takes do not compile: `p[i].x`, and an operator without the conversion (`p[i] * 2.0f`).
 
 `bfloat2`, `bfloat3` and `bfloat4` keep the alignment of one bfloat, where Metal gives them 4, 8 and 8 bytes. Kernels load them from pointers at any element, and the smaller alignment is true for all of them. A struct that a host fills and that holds a `bfloat4` after a smaller member needs explicit padding.
 
@@ -134,13 +136,15 @@ The constructors (`uint2(a, b)`) are `constexpr`, so a table of vectors at progr
 
 ### Moving a value between lanes
 
-Every lane takes part in a shuffle. `simd_shuffle_and_fill_up(x, f, d)` gives lane `l` the value of lane `l - d`, and the first `d` lanes get `f`. Written as `l >= d ? shuffle(x, l - d) : f`, the shuffle is inside a branch that the first `d` lanes do not enter, and lane `d` reads lane 0 from there. SPIR-V leaves the result of a shuffle from an inactive lane undefined, and `spirv-val` does not see it. The shim gives a lane without a source its own index, shuffles in all lanes and picks afterwards. The same holds for the fill down, the rotations and the prefix products.
+Every lane takes part in a shuffle. `simd_shuffle_and_fill_up(x, f, d)` gives lane `l` the value of lane `l - d`, and the first `d` lanes get `f`. Written as `l >= d ? shuffle(x, l - d) : f`, the shuffle is inside a branch that the first `d` lanes do not enter, and lane `d` reads lane 0 from there. SPIR-V leaves the result of a shuffle from an inactive lane undefined, and `spirv-val` does not see it. The shim gives a lane without a source its own index, shuffles in all lanes and picks afterwards. The same holds for the fill down and the rotations.
 
 A bfloat changes lanes as its 16 bits in a 32-bit integer, so a NaN keeps its payload.
 
 clspv has no bitwise subgroup reduction. `simd_or`, `simd_and` and `simd_xor` are eight `sub_group_reduce_add`, one for each bit of a byte: a byte of the sum counts the lanes that have the bit. An addition skips inactive lanes, as Metal's functions do. A butterfly of shuffles would read them.
 
-`cases/subgroup_lanes.metal` has all of these, and `tools/tests/test_subgroup_lanes.py` runs one thread per lane, in which a shuffle that only some lanes reach is an error.
+clspv has no subgroup product and no quad operation either, and an addition does not give them. `simd_product`, the prefix products, `quad_sum`, `quad_max` and `quad_min` ask for the ballot of the running lanes first. The products are a butterfly of shuffles when every lane runs, and otherwise a loop over the lanes that do. A quad reduction folds in the neighbour, then the other pair by whichever of its two lanes runs. With all lanes running the additions and multiplications are the same ones in the same order as without the ballot.
+
+`cases/subgroup_lanes.metal` has all of these, and `tools/tests/test_subgroup_lanes.py` runs one thread per lane, in which a shuffle that only some lanes reach, or that reads a lane that has returned, is an error.
 
 ### A threadgroup array declared inside a block
 

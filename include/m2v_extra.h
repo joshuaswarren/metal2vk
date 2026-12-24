@@ -98,7 +98,8 @@ template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffl
 #else
 #define M2V_SIMD_RED_BF(NAME, BUILTIN) METAL_FUNC bfloat NAME(bfloat x) { return bfloat(BUILTIN((float)x)); }
 #endif
-#define M2V_SIMD_RED(NAME, BUILTIN)                                                                                    \
+// A third argument stands before the loop over a vector's elements.
+#define M2V_SIMD_RED(NAME, BUILTIN, ...)                                                                               \
   template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> NAME(T x) {                                      \
     static_assert(sizeof(T) <= 4, "simd reductions and scans on 64-bit types are not supported: the value would be truncated to 32 bits"); \
     using W = conditional_t<__is_integral(T), conditional_t<__is_signed(T), int, uint>, float>;                        \
@@ -107,19 +108,64 @@ template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffl
   M2V_SIMD_RED_BF(NAME, BUILTIN)                                                                                       \
   template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V) && !is_same_v<V, bfloat>, V> NAME(V x) {            \
     V r;                                                                                                               \
+    __VA_ARGS__                                                                                                        \
     for (int i = 0; i < m2v_count<V>::value; i++) r[i] = NAME(x[i]);                                                   \
     return r;                                                                                                          \
   }
 M2V_SIMD_RED(simd_sum, sub_group_reduce_add)
 M2V_SIMD_RED(simd_max, sub_group_reduce_max)
 M2V_SIMD_RED(simd_min, sub_group_reduce_min)
-// clspv has no subgroup multiply. Every lane folds in the lane whose index differs in one bit, bit by bit, so all lanes end with the
-// product of all of them. That needs a full subgroup, which Metal's simd_product does not (inactive lanes are skipped there).
+// ---- the lanes that run, for the operations clspv has no subgroup instruction for ----
+// Bit i % 32 of word i / 32 is lane i. A lane that has returned, or that is on the other side of a branch, has no bit. Metal skips such a
+// lane, and SPIR-V leaves a shuffle that reads it undefined, so the operations below ask before they read. Two words, as in simd_ballot.
+METAL_FUNC uint2 m2v_running() { return sub_group_ballot(1).xy; }
+METAL_FUNC bool m2v_runs(uint2 run, uint l) { return (((l < 32u ? run.x : run.y) >> (l & 31u)) & 1u) != 0u; }
+METAL_FUNC bool m2v_all_run(uint2 run) { return ::popcount(run.x) + ::popcount(run.y) == (uint)get_sub_group_size(); }
+// The product over the lanes that run. When all of them do, every lane folds in the lane whose index differs in one bit, bit by bit.
+// Otherwise each running lane is read in turn: every lane sees the same ballot, so all of them take the same way.
 template <typename T> METAL_FUNC T m2v_simd_product(T x) {
-  for (uint o = (uint)get_sub_group_size() >> 1; o; o >>= 1) x *= sub_group_shuffle_xor(x, o);
-  return x;
+  const uint2 run = m2v_running();
+  const uint n = get_sub_group_size();
+  T r = T(1);
+  if (m2v_all_run(run)) {
+    r = x;
+    for (uint o = n >> 1; o; o >>= 1) r *= m2v_shuffle_xor(r, o);
+  } else {
+    for (uint i = 0u; i < n; i++)
+      if (m2v_runs(run, i)) r *= m2v_shuffle(x, i);
+  }
+  return r;
 }
-M2V_SIMD_RED(simd_product, m2v_simd_product)
+// The product over the running lanes below this one, and with OWN over this one too: Hillis-Steele when all lanes run.
+template <bool OWN, typename T> METAL_FUNC T m2v_simd_prefix_product(T x) {
+  const uint2 run = m2v_running();
+  const uint n = get_sub_group_size(), l = get_sub_group_local_id();
+  T r = T(1);
+  if (m2v_all_run(run)) {
+    for (uint o = 1u; o < n; o <<= 1) {
+      const T y = m2v_shuffle(x, l >= o ? l - o : l);
+      if (l >= o) x *= y;
+    }
+    if (OWN) {
+      r = x;
+    } else {
+      const T y = m2v_shuffle(x, l ? l - 1u : l);
+      if (l) r = y;
+    }
+  } else {
+    for (uint i = 0u; i < n; i++) {
+      if (m2v_runs(run, i)) {
+        const T y = m2v_shuffle(x, i);
+        if (OWN ? i <= l : i < l) r *= y;
+      }
+    }
+  }
+  return r;
+}
+// Too long to be unrolled unasked, and clspv cannot index a private bfloat vector by a variable.
+M2V_SIMD_RED(simd_product, m2v_simd_product, _Pragma("clang loop unroll(full)"))
+M2V_SIMD_RED(simd_prefix_inclusive_product, m2v_simd_prefix_product<true>, _Pragma("clang loop unroll(full)"))
+M2V_SIMD_RED(simd_prefix_exclusive_product, m2v_simd_prefix_product<false>, _Pragma("clang loop unroll(full)"))
 M2V_SIMD_RED(simd_prefix_inclusive_sum, sub_group_scan_inclusive_add)
 M2V_SIMD_RED(simd_prefix_exclusive_sum, sub_group_scan_exclusive_add)
 
@@ -149,6 +195,16 @@ template <bool XOR> METAL_FUNC uint m2v_simd_bits(uint x) {
 M2V_SIMD_BITS(simd_or, m2v_simd_bits<false>(x))
 M2V_SIMD_BITS(simd_and, ~m2v_simd_bits<false>(~x))
 M2V_SIMD_BITS(simd_xor, m2v_simd_bits<true>(x))
+// The same on the bits of any type of 1, 2, 4 or 8 bytes: MLX's bf16_math.h takes the exclusive or of floats and of 64-bit integers.
+template <typename T> METAL_FUNC T m2v_simd_xor_bits(T x) {
+  if constexpr (sizeof(T) == 8) {
+    const uint2 v = as_type<uint2>(x);
+    return as_type<T>((uint2){m2v_simd_bits<true>(v.x), m2v_simd_bits<true>(v.y)});
+  } else {
+    using I = conditional_t<sizeof(T) == 1, uchar, conditional_t<sizeof(T) == 2, ushort, uint>>;
+    return as_type<T>((I)m2v_simd_bits<true>((uint)as_type<I>(x)));
+  }
+}
 
 // ---- simd votes: the subgroup vote and ballot instructions (OpGroupNonUniformAny/All/Elect/Ballot) ----
 // Bit i of a vote is thread i of the simdgroup. A Vulkan ballot is four 32-bit words; Metal's is 64 bits wide.
@@ -177,18 +233,35 @@ METAL_FUNC simd_vote simd_ballot(bool expr) {
 METAL_FUNC simd_vote simd_active_threads_mask() { return simd_ballot(true); }
 
 // ---- quad (4-lane) operations ----
-template <typename T> METAL_FUNC T quad_sum(T x) {
-  T y = x + simd_shuffle_xor(x, (ushort)1);
-  return y + simd_shuffle_xor(y, (ushort)2);
+// A quad is the four lanes whose index differs in its two low bits. Each lane first folds in its neighbour, then the other pair by a lane
+// of it that runs: after the first step both lanes of a pair hold the pair's result. A lane that does not run is neither read nor counted.
+struct m2v_op_add { template <typename T> static METAL_FUNC T of(T a, T b) { return (T)(a + b); } };
+struct m2v_op_max { template <typename T> static METAL_FUNC T of(T a, T b) { return max(a, b); } };
+struct m2v_op_min { template <typename T> static METAL_FUNC T of(T a, T b) { return min(a, b); } };
+template <typename OP, typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> m2v_quad_fold(T x, uint l, uint near, uint far) {
+  const T a = m2v_shuffle(x, near);
+  if (near != l) x = OP::of(x, a);
+  const T b = m2v_shuffle(x, far);
+  if (far != l) x = OP::of(x, b);
+  return x;
 }
-template <typename T> METAL_FUNC T quad_max(T x) {
-  T y = max(x, simd_shuffle_xor(x, (ushort)1));
-  return max(y, simd_shuffle_xor(y, (ushort)2));
+template <typename OP, typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> m2v_quad_fold(V x, uint l, uint near, uint far) {
+  V r;
+  // the loop must not survive, as in the products above
+#pragma clang loop unroll(full)
+  for (int i = 0; i < m2v_count<V>::value; i++) r[i] = m2v_quad_fold<OP>(x[i], l, near, far);
+  return r;
 }
-template <typename T> METAL_FUNC T quad_min(T x) {
-  T y = min(x, simd_shuffle_xor(x, (ushort)1));
-  return min(y, simd_shuffle_xor(y, (ushort)2));
+template <typename OP, typename T> METAL_FUNC T m2v_quad(T x) {
+  const uint2 run = m2v_running();
+  const uint l = get_sub_group_local_id();
+  const uint near = m2v_runs(run, l ^ 1u) ? l ^ 1u : l;
+  const uint far = m2v_runs(run, l ^ 2u) ? l ^ 2u : m2v_runs(run, l ^ 3u) ? l ^ 3u : l;
+  return m2v_quad_fold<OP>(x, l, near, far);
 }
+template <typename T> METAL_FUNC T quad_sum(T x) { return m2v_quad<m2v_op_add>(x); }
+template <typename T> METAL_FUNC T quad_max(T x) { return m2v_quad<m2v_op_max>(x); }
+template <typename T> METAL_FUNC T quad_min(T x) { return m2v_quad<m2v_op_min>(x); }
 
 // ---- simdgroup_load / simdgroup_store (Metal 3): the Apple 8x8 fragment layout over any device or threadgroup pointer ----
 template <typename T, typename P> METAL_FUNC void simdgroup_load(simdgroup_matrix<T, 8, 8>& dst, P src, size_t ld) {
@@ -297,7 +370,7 @@ M2V_BUILTIN1(sqrt, ::sqrt) M2V_BUILTIN1(rsqrt, ::rsqrt) M2V_BUILTIN1(tanh, ::tan
 
 // ---- The rest of Apple's internals MLX's bf16_math.h and steel nax.h call: the trailing int is Metal's
 // fast-math flag (one precision here) and arity follows the internal spellings. The simd forms the OpenCL
-// headers lack are butterflies / Hillis-Steele over sub_group_shuffle, exact for a power-of-two simdgroup.
+// headers lack are the shim's own above, which skip the lanes that do not run.
 #define M2V_BUILTIN2(N, F) template <typename T> METAL_FUNC T __metal_##N(T x, T y, int) { return F(x, y); }
 M2V_BUILTIN1(acos, ::acos) M2V_BUILTIN1(acosh, ::acosh) M2V_BUILTIN1(asin, ::asin) M2V_BUILTIN1(asinh, ::asinh)
 M2V_BUILTIN1(atan, ::atan) M2V_BUILTIN1(atanh, ::atanh) M2V_BUILTIN1(ceil, ::ceil) M2V_BUILTIN1(cosh, ::cosh) M2V_BUILTIN1(sinh, ::sinh) M2V_BUILTIN1(tan, ::tan)
@@ -329,10 +402,10 @@ template <typename T> METAL_FUNC T __metal_simd_max(T x) { return simd_max(x); }
 template <typename T> METAL_FUNC T __metal_simd_min(T x) { return simd_min(x); }
 template <typename T> METAL_FUNC T __metal_simd_prefix_inclusive_sum(T x) { return simd_prefix_inclusive_sum(x); }
 template <typename T> METAL_FUNC T __metal_simd_prefix_exclusive_sum(T x) { return simd_prefix_exclusive_sum(x); }
-template <typename T> METAL_FUNC T __metal_simd_product(T x) { for (uint o = (uint)get_sub_group_size() >> 1; o; o >>= 1) x *= sub_group_shuffle_xor(x, o); return x; }
-template <typename T> METAL_FUNC T __metal_simd_xor(T x) { using I = conditional_t<sizeof(T) <= 2, short, conditional_t<sizeof(T) == 8, long, int>>; I v = __builtin_astype(x, I); for (uint o = (uint)get_sub_group_size() >> 1; o; o >>= 1) v ^= sub_group_shuffle_xor(v, o); return __builtin_astype(v, T); }
-template <typename T> METAL_FUNC T __metal_simd_prefix_inclusive_product(T x) { const uint l = get_sub_group_local_id(); for (uint o = 1u; o < (uint)get_sub_group_size(); o <<= 1) { const T y = sub_group_shuffle(x, l >= o ? l - o : l); if (l >= o) x *= y; } return x; }
-template <typename T> METAL_FUNC T __metal_simd_prefix_exclusive_product(T x) { const uint l = get_sub_group_local_id(); T i = __metal_simd_prefix_inclusive_product(x); const T y = sub_group_shuffle(i, l ? l - 1 : l); return l ? y : (T)1; }
+template <typename T> METAL_FUNC T __metal_simd_product(T x) { return m2v_simd_product(x); }
+template <typename T> METAL_FUNC T __metal_simd_xor(T x) { return m2v_simd_xor_bits(x); }
+template <typename T> METAL_FUNC T __metal_simd_prefix_inclusive_product(T x) { return m2v_simd_prefix_product<true>(x); }
+template <typename T> METAL_FUNC T __metal_simd_prefix_exclusive_product(T x) { return m2v_simd_prefix_product<false>(x); }
 // ---- simd_shuffle_and_fill / rotate: no OpenCL builtin; exact for a power-of-two simdgroup over sub_group_shuffle.
 // Metal: fill puts `filling` where the shift reads past the block edge; rotate wraps around the block edge. Every lane takes part
 // in the shuffle, and a lane without a source reads itself: under `in ? shuffle(x, l - d) : f` lane l - d can be on the other side
@@ -363,19 +436,6 @@ template <typename T> METAL_FUNC T __metal_simd_shuffle_rotate_down(T x, ushort 
 template <typename T> METAL_FUNC T __metal_simd_shuffle_rotate_down(T x, ushort d) { return simd_shuffle_rotate_down(x, d); }
 
 } // namespace metal
-
-// packed_* vector constructors
-#define packed_char4(...) m2v::mk<packed_char4>(__VA_ARGS__)
-#define packed_uchar4(...) m2v::mk<packed_uchar4>(__VA_ARGS__)
-#define packed_short4(...) m2v::mk<packed_short4>(__VA_ARGS__)
-#define packed_int4(...) m2v::mk<packed_int4>(__VA_ARGS__)
-#define packed_ushort4(...) m2v::mk<packed_ushort4>(__VA_ARGS__)
-#define packed_uint2(...) m2v::mk<packed_uint2>(__VA_ARGS__)
-#define packed_uint4(...) m2v::mk<packed_uint4>(__VA_ARGS__)
-#define packed_float2(...) m2v::mk<packed_float2>(__VA_ARGS__)
-#define packed_float4(...) m2v::mk<packed_float4>(__VA_ARGS__)
-#define packed_half2(...) m2v::mk<packed_half2>(__VA_ARGS__)
-#define packed_half4(...) m2v::mk<packed_half4>(__VA_ARGS__)
 
 #else
 // ---- bfloat vectors (storage + conversion; arithmetic goes through float) ----
@@ -442,7 +502,7 @@ M2V_BUILTIN1(sqrt, ::sqrt) M2V_BUILTIN1(rsqrt, ::rsqrt) M2V_BUILTIN1(tanh, ::tan
 
 // ---- The rest of Apple's internals MLX's bf16_math.h and steel nax.h call: the trailing int is Metal's
 // fast-math flag (one precision here) and arity follows the internal spellings. The simd forms the OpenCL
-// headers lack are butterflies / Hillis-Steele over sub_group_shuffle, exact for a power-of-two simdgroup.
+// headers lack are the shim's own above, which skip the lanes that do not run.
 #define M2V_BUILTIN2(N, F) template <typename T> METAL_FUNC T __metal_##N(T x, T y, int) { return F(x, y); }
 M2V_BUILTIN1(acos, ::acos) M2V_BUILTIN1(acosh, ::acosh) M2V_BUILTIN1(asin, ::asin) M2V_BUILTIN1(asinh, ::asinh)
 M2V_BUILTIN1(atan, ::atan) M2V_BUILTIN1(atanh, ::atanh) M2V_BUILTIN1(ceil, ::ceil) M2V_BUILTIN1(cosh, ::cosh) M2V_BUILTIN1(sinh, ::sinh) M2V_BUILTIN1(tan, ::tan)
@@ -474,10 +534,10 @@ template <typename T> METAL_FUNC T __metal_simd_max(T x) { return simd_max(x); }
 template <typename T> METAL_FUNC T __metal_simd_min(T x) { return simd_min(x); }
 template <typename T> METAL_FUNC T __metal_simd_prefix_inclusive_sum(T x) { return simd_prefix_inclusive_sum(x); }
 template <typename T> METAL_FUNC T __metal_simd_prefix_exclusive_sum(T x) { return simd_prefix_exclusive_sum(x); }
-template <typename T> METAL_FUNC T __metal_simd_product(T x) { for (uint o = (uint)get_sub_group_size() >> 1; o; o >>= 1) x *= sub_group_shuffle_xor(x, o); return x; }
-template <typename T> METAL_FUNC T __metal_simd_xor(T x) { using I = conditional_t<sizeof(T) <= 2, short, conditional_t<sizeof(T) == 8, long, int>>; I v = __builtin_astype(x, I); for (uint o = (uint)get_sub_group_size() >> 1; o; o >>= 1) v ^= sub_group_shuffle_xor(v, o); return __builtin_astype(v, T); }
-template <typename T> METAL_FUNC T __metal_simd_prefix_inclusive_product(T x) { const uint l = get_sub_group_local_id(); for (uint o = 1u; o < (uint)get_sub_group_size(); o <<= 1) { const T y = sub_group_shuffle(x, l >= o ? l - o : l); if (l >= o) x *= y; } return x; }
-template <typename T> METAL_FUNC T __metal_simd_prefix_exclusive_product(T x) { const uint l = get_sub_group_local_id(); T i = __metal_simd_prefix_inclusive_product(x); const T y = sub_group_shuffle(i, l ? l - 1 : l); return l ? y : (T)1; }
+template <typename T> METAL_FUNC T __metal_simd_product(T x) { return m2v_simd_product(x); }
+template <typename T> METAL_FUNC T __metal_simd_xor(T x) { return m2v_simd_xor_bits(x); }
+template <typename T> METAL_FUNC T __metal_simd_prefix_inclusive_product(T x) { return m2v_simd_prefix_product<true>(x); }
+template <typename T> METAL_FUNC T __metal_simd_prefix_exclusive_product(T x) { return m2v_simd_prefix_product<false>(x); }
 // ---- simd_shuffle_and_fill / rotate: no OpenCL builtin; exact for a power-of-two simdgroup over sub_group_shuffle.
 // Metal: fill puts `filling` where the shift reads past the block edge; rotate wraps around the block edge. Every lane takes part
 // in the shuffle, and a lane without a source reads itself: under `in ? shuffle(x, l - d) : f` lane l - d can be on the other side
@@ -509,20 +569,44 @@ template <typename T> METAL_FUNC T __metal_simd_shuffle_rotate_down(T x, ushort 
 
 } // namespace metal
 
+#endif
+
+namespace metal {
+// The struct vectors above already have the size and the alignment Metal gives the packed ones, but for the padding of bfloat3.
+typedef bfloat2 packed_bfloat2;
+typedef packed_vec<bfloat, 3> packed_bfloat3;
+typedef bfloat4 packed_bfloat4;
+static_assert(sizeof(packed_bfloat2) == 4 && sizeof(packed_bfloat3) == 6 && sizeof(packed_bfloat4) == 8, "a packed vector is its elements");
+static_assert(alignof(packed_bfloat2) == 2 && alignof(packed_bfloat3) == 2 && alignof(packed_bfloat4) == 2, "a packed vector is its elements");
+} // namespace metal
+
 // packed_* vector constructors
+#define packed_char2(...) m2v::mk<packed_char2>(__VA_ARGS__)
 #define packed_char4(...) m2v::mk<packed_char4>(__VA_ARGS__)
+#define packed_uchar2(...) m2v::mk<packed_uchar2>(__VA_ARGS__)
 #define packed_uchar4(...) m2v::mk<packed_uchar4>(__VA_ARGS__)
+#define packed_short2(...) m2v::mk<packed_short2>(__VA_ARGS__)
 #define packed_short4(...) m2v::mk<packed_short4>(__VA_ARGS__)
-#define packed_int4(...) m2v::mk<packed_int4>(__VA_ARGS__)
+#define packed_ushort2(...) m2v::mk<packed_ushort2>(__VA_ARGS__)
 #define packed_ushort4(...) m2v::mk<packed_ushort4>(__VA_ARGS__)
+#define packed_int2(...) m2v::mk<packed_int2>(__VA_ARGS__)
+#define packed_int4(...) m2v::mk<packed_int4>(__VA_ARGS__)
 #define packed_uint2(...) m2v::mk<packed_uint2>(__VA_ARGS__)
 #define packed_uint4(...) m2v::mk<packed_uint4>(__VA_ARGS__)
 #define packed_float2(...) m2v::mk<packed_float2>(__VA_ARGS__)
 #define packed_float4(...) m2v::mk<packed_float4>(__VA_ARGS__)
 #define packed_half2(...) m2v::mk<packed_half2>(__VA_ARGS__)
 #define packed_half4(...) m2v::mk<packed_half4>(__VA_ARGS__)
-
-#endif
+// three elements: a class, made from the vector (a macro's own name is not expanded again)
+#define packed_char3(...) packed_char3(m2v::mk<metal::vec<char, 3>>(__VA_ARGS__))
+#define packed_uchar3(...) packed_uchar3(m2v::mk<metal::vec<uchar, 3>>(__VA_ARGS__))
+#define packed_short3(...) packed_short3(m2v::mk<metal::vec<short, 3>>(__VA_ARGS__))
+#define packed_ushort3(...) packed_ushort3(m2v::mk<metal::vec<ushort, 3>>(__VA_ARGS__))
+#define packed_int3(...) packed_int3(m2v::mk<metal::vec<int, 3>>(__VA_ARGS__))
+#define packed_uint3(...) packed_uint3(m2v::mk<metal::vec<uint, 3>>(__VA_ARGS__))
+#define packed_float3(...) packed_float3(m2v::mk<metal::vec<float, 3>>(__VA_ARGS__))
+#define packed_half3(...) packed_half3(m2v::mk<metal::vec<half, 3>>(__VA_ARGS__))
+#define packed_bfloat3(...) packed_bfloat3(bfloat3(__VA_ARGS__))
 
 // float2(bfloat2) and friends
 namespace m2v {
