@@ -51,6 +51,7 @@ files, compiled with `M2V_DEFS="-D__METAL_VERSION__=400 -DM2V_MPP_COOPMAT"`, cla
 | main 95ad138 (#168) with `signbit` a template | 215 of 393 (54.7%) |
 | with a struct copied out of `constant` memory (`sweep/constant_copy.py`) | 230 of 393 (58.5%) |
 | with the bfloat and threadgroup forms below, and a pointer phi with a null left alone (`sweep/pointer_phi_to_index.py`) | 266 of 393 (67.7%) |
+| with an overflow check through `mul_hi` and flat threadgroup vectors (`sweep/mul_overflow_check.py`, `sweep/threadgroup_vectors_to_scalars.py`) | 269 of 393 (68.4%) |
 
 Three of these rows are other work passing through this set. #162 made two entries valid (`qwen3_5/fused.metal::qwen35_argmax` and
 `qwen4/qsa_splitk_adapt.metal::qwen4_qsa_splitk_merge`: invalid at cd880ea, valid at b6c1f6e), and #168 one
@@ -134,20 +135,24 @@ for the 306 entries of the MLX floor. `tools/tests/test_bfloat_forms.py` and `to
 `cases/bfloat_forms.metal` and `cases/threadgroup_block.metal` on the CPU against exact references and compile them to modules
 spirv-val accepts.
 
-The other 127 entries of the last row, by first error:
+Three more entries are valid with two rewrites of the IR: `q4_sf_plan` (`qwen4/safetensors_moe.metal`), which checks
+`ulong(a) * b > 0xFFFFFFFF`, and `tf_inkling2_loop_gates_zeta_r4` and `_otf` (`inkling2_exl3/loop_prefill_fuse.metal`), which address a
+`threadgroup bfloat4` array by element. `extents<int, 128, 64>`, extents written in the type, is in the shim. No entry becomes valid by
+that: the 4 of `qwen4/int8_exl3_prefill.metal` stop at a later error, which the table counts.
+
+The other 124 entries of the last row, by first error:
 
 | entries | first error | where the fix is |
 |---|---|---|
-| 74 | spirv-val: `OpConvertUToPtr` without its capability, in 13 files (`qwen4/moe_exl3_nax_fused.metal`, `moe_exl3_nax.metal`, `moe_exl3.metal` and ten more). These kernels keep buffer pointers or device addresses in a struct. Until #168 most of them stopped in clspv, at the private struct of pointers | not tried on the set: the opt-in 64-bit mode has the capability |
+| 76 | spirv-val: `OpConvertUToPtr` without its capability, in 13 files (`qwen4/moe_exl3_nax_fused.metal`, `moe_exl3_nax.metal`, `moe_exl3.metal` and ten more). These kernels keep buffer pointers or device addresses in a struct. Until #168 most of them stopped in clspv, at the private struct of pointers | not tried on the set: the opt-in 64-bit mode has the capability |
 | 20 | clspv gives up on a pointer rewrite (`qwen4/safetensors_moe.metal`, `safetensors_moe_fp8.metal`, `inkling2_exl3/dflash2_fuse_b.metal`, `qwen4/qsa_flash_nax.metal`, the tfq6 files of `zig/src/families/qwen4`) | clspv |
 | 7 | spirv-val: the result type of an `OpPtrAccessChain` does not match (the tfq6 files of `zig/src/families/qwen4`) | clspv |
-| 6 | `extents<int32_t, 16, 16>`, extents written in the type; the shim has `dextents` only. The driver reports these as refused, since the diagnostic names a Metal 4 tensor type (`qwen4/int8_exl3_prefill.metal`, `gdn_chunk_nax.metal`) | shim (`MetalPerformancePrimitives.h`) |
+| 2 | a 32x32 product over 4 SIMD-groups, 8 rows for each: the shim's tiles have 16 or 32 rows (`gdn_chunk_wy`, in `qwen4/gdn_chunk_nax.metal` and `engines/mlx_tf/kernels/gdn_chunk_nax.metal`). The driver reports these as refused, since the diagnostic names a Metal 4 tensor type | shim (`MetalPerformancePrimitives.h`) |
 | 5 | a `threadgroup` variable with an initializer, declared in the kernel body (`moe_route_group_nax16.metal`). Whether Metal stores the value once for the threadgroup or in every thread that passes is not settled | a Metal run that tells the two apart, then a driver source pass |
-| 4 | clspv: no SPIR-V type for a private array or struct of pointers (`qwen4/moe_exl3_nax_fused.metal`) | IR pre-pass or clspv |
+| 6 | clspv: no SPIR-V type for a private array or struct of pointers (`qwen4/moe_exl3_nax_fused.metal`, `int8_exl3_prefill.metal`) | IR pre-pass or clspv |
 | 4 | spirv-val: loop header with more than one back edge | clspv |
 | 3 | a header the host writes at run time (`qwen4/moe_nvfp4.metal`) | not in the sources |
-| 2 | spirv-val: an `OpAccessChain` into threadgroup memory indexes past a scalar (`inkling2_exl3/loop_prefill_fuse.metal`) | clspv or an IR pre-pass |
-| 2 | two other errors in clspv, 1 entry each (`qwen4/loop4hc.metal`, `qwen4/safetensors_moe.metal`) | |
+| 1 | clspv: a GEP whose address space does not match its type (`qwen4/loop4hc.metal`) | clspv |
 
 ## Failure classes
 
