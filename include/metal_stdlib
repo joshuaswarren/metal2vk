@@ -181,45 +181,51 @@ template <typename T, int N> using vec = T __attribute__((ext_vector_type(N)));
 #else
 template <typename T, int N> using vec = typename vec_sel<T, N>::type;
 #endif
-template <typename T, int N> using packed_vec = vec<T, N>;
 typedef vec<short, 2> bool2;
 typedef vec<short, 3> bool3;
 typedef vec<short, 4> bool4;
 // A packed vector has its element's alignment in Metal: `struct { float a; packed_float2 b; }` holds b at byte 4, and the pointer of
 // `*reinterpret_cast<device const packed_ushort4*>(w + k)` is at any element. An OpenCL vector is aligned to its size, which would
-// put b at byte 8, so each packed type says its alignment.
-#define M2V_PACKED(T, N)                                                                                               \
-  typedef vec<T, N> packed_##T##N __attribute__((aligned(sizeof(T))));                                                 \
-  static_assert(sizeof(packed_##T##N) == N * sizeof(T) && alignof(packed_##T##N) == sizeof(T), "a packed vector is its elements");
-M2V_PACKED(char, 4)
-M2V_PACKED(uchar, 4)
-M2V_PACKED(short, 4)
-M2V_PACKED(ushort, 4)
-M2V_PACKED(int, 4)
-M2V_PACKED(uint, 2)
-M2V_PACKED(uint, 4)
-M2V_PACKED(float, 2)
-M2V_PACKED(float, 4)
-M2V_PACKED(half, 2)
-M2V_PACKED(half, 4)
-#undef M2V_PACKED
-// OpenCL uint3 has 16-byte size/alignment; Metal packed_uint3 is 12 bytes
-// aligned to a scalar. Keep its storage layout explicit for 12-byte strides.
-// Storage and indexing only: no vector arithmetic on this type.
-// Scalar uint storage intentionally keeps copies trivial. Indexing requires i in [0, 2], as in Metal.
-struct packed_uint3 {
-  uint values[3];
-#define M2V_PACKED_UINT3_INDEX(AS) \
-  METAL_FUNC uint operator[](int i) const AS { return values[i]; }
-  M2V_PACKED_UINT3_INDEX()
-  M2V_PACKED_UINT3_INDEX(__global)
-  M2V_PACKED_UINT3_INDEX(__constant)
-  M2V_PACKED_UINT3_INDEX(__local)
-#undef M2V_PACKED_UINT3_INDEX
+// put b at byte 8, so each packed type says its alignment. The attribute sits on a member of a class: on an alias template it is lost.
+template <typename T, int N> struct m2v_packed { typedef vec<T, N> type __attribute__((aligned(sizeof(T)))); };
+// Three elements are an array, because a vector of three has the size of four. It converts to and from the vector, which has the
+// arithmetic. The members are spelled for each address space, as an unqualified one takes private objects only.
+template <typename T> struct m2v_packed3 {
+  T values[3];
+  METAL_FUNC m2v_packed3() = default;
+  METAL_FUNC m2v_packed3(vec<T, 3> v) { for (int i = 0; i < 3; i++) values[i] = v[i]; }
+#define M2V_PACKED3(AS)                                                                                                \
+  METAL_FUNC T operator[](int i) const AS { return values[i]; }                                                        \
+  METAL_FUNC operator vec<T, 3>() const AS { vec<T, 3> r; for (int i = 0; i < 3; i++) r[i] = values[i]; return r; }
+  M2V_PACKED3()
+  M2V_PACKED3(__global)
+  M2V_PACKED3(__constant)
+  M2V_PACKED3(__local)
+#undef M2V_PACKED3
+#define M2V_PACKED3(AS)                                                                                                \
+  METAL_FUNC AS T& operator[](int i) AS { return values[i]; }                                                          \
+  /* a template, so that a packed value on the right keeps the plain copy */                                           \
+  template <typename V, enable_if_t<is_same_v<V, vec<T, 3>>, int> = 0> METAL_FUNC AS m2v_packed3& operator=(V v) AS {  \
+    for (int i = 0; i < 3; i++) values[i] = v[i];                                                                      \
+    return *this;                                                                                                      \
+  }
+  M2V_PACKED3(__private)
+  M2V_PACKED3(__global)
+  M2V_PACKED3(__local)
+#undef M2V_PACKED3
 };
-static_assert(sizeof(packed_uint3) == 12 && alignof(packed_uint3) == 4,
-              "packed_uint3 must retain scalar-aligned three-word storage");
-
+template <typename T> struct m2v_packed<T, 3> { typedef m2v_packed3<T> type; };
+template <typename T, int N> using packed_vec = typename m2v_packed<T, N>::type;
+// The assertion is needed beside what it checks: it instantiates the class, and clang refuses a kernel parameter that points to a class
+// template nobody has instantiated yet.
+#define M2V_PACKED(T, N)                                                                                               \
+  typedef packed_vec<T, N> packed_##T##N;                                                                              \
+  static_assert(sizeof(packed_##T##N) == N * sizeof(T) && alignof(packed_##T##N) == sizeof(T), "a packed vector is its elements");
+#define M2V_PACKED_ALL(T) M2V_PACKED(T, 2) M2V_PACKED(T, 3) M2V_PACKED(T, 4)
+M2V_PACKED_ALL(char) M2V_PACKED_ALL(uchar) M2V_PACKED_ALL(short) M2V_PACKED_ALL(ushort)
+M2V_PACKED_ALL(int) M2V_PACKED_ALL(uint) M2V_PACKED_ALL(half) M2V_PACKED_ALL(float)
+#undef M2V_PACKED_ALL
+#undef M2V_PACKED
 // ---- bfloat16: Metal's 16-bit float storage with exact widening, round-to-nearest-even narrowing ----
 #if defined(__clang__) && __clang_major__ >= 20
 // clang 20+ gives SPIR a real arithmetic __bf16, so Metal's promotion rules hold exactly: a conditional of

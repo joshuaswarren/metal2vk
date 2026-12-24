@@ -1,5 +1,6 @@
-// The bitwise reductions over a simdgroup with lanes that have already returned, and the lane moves of bfloat and bfloat vectors.
-// tools/tests/test_subgroup_lanes.py runs both kernels on the CPU against a reference and compiles them to SPIR-V.
+// The bitwise reductions, the products and the quad reductions over a simdgroup with lanes that have already returned, and the lane moves
+// of bfloat and bfloat vectors. tools/tests/test_subgroup_lanes.py runs the kernels on the CPU against a reference and compiles them to
+// SPIR-V.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -76,4 +77,34 @@ kernel void simd_bfloat_moves(device const ushort* x [[buffer(0)]],
   r.word[10] = __metal_simd_prefix_inclusive_product(factor);
   r.word[11] = __metal_simd_prefix_exclusive_product(factor);
   out[row * p.cols + lane] = r;
+}
+
+// One FoldRow per lane that runs. A lane whose value is all ones returns first, so any set of lanes can be missing, also inside a quad.
+kernel void simd_fold_rows(device const uint* x [[buffer(0)]],
+                           device MoveRow* out [[buffer(1)]],
+                           constant LaneArgs& p [[buffer(2)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  if (row >= p.rows || lane < p.first || lane >= p.first + p.cols) return;
+  const uint at = row * p.cols + (lane - p.first);
+  const uint v = x[at];
+  if (v == 0xFFFFFFFFu) return;
+  MoveRow r;
+  const uint factor = v | 1u;  // odd, so no product of them is 0 modulo 2^32
+  r.word[0] = simd_product(factor);
+  r.word[1] = simd_prefix_inclusive_product(factor);
+  r.word[2] = simd_prefix_exclusive_product(factor);
+  r.word[3] = quad_sum(v);
+  r.word[4] = quad_max(v);
+  r.word[5] = quad_min(v);
+  const float small = float(v & 15u) - 4.0f;  // every sum of four of them is exact in bfloat
+  r.word[6] = as_type<uint>(quad_sum(small));
+  const bfloat4 q = quad_sum(bfloat4(bfloat(small), bfloat(-small), bfloat(1.0f), bfloat(float(lane & 3u))));
+  r.word[7] = two(q[0], q[1]);
+  r.word[8] = two(q[2], q[3]);
+  r.word[9] = as_type<uint>(__metal_simd_xor(as_type<float>(v)));
+  const uint2 wide = as_type<uint2>(__metal_simd_xor(as_type<ulong>(uint2(v, v * 0x9E3779B9u))));
+  r.word[10] = wide.x ^ (wide.y << 7 | wide.y >> 25);
+  r.word[11] = uint(__metal_simd_xor(ushort(v))) | uint(as_type<ushort>(quad_max(bfloat(small)))) << 16;
+  out[at] = r;
 }

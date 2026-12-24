@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""simd_or, simd_and and simd_xor, the lane moves of bfloat (shuffles, broadcasts, fills, rotations, on scalars and vectors) and the
-prefix products.
+"""simd_or, simd_and and simd_xor, the lane moves of bfloat (shuffles, broadcasts, fills, rotations, on scalars and vectors), the
+products and the quad reductions.
 
 cases/subgroup_lanes.metal has a kernel for each group, checked two ways:
 
   Shim       the kernels compiled for this machine and run with one thread per lane. A subgroup operation is a meeting of the
              lanes that are still running, so a lane that returned early is inactive, as on a GPU: its value must not reach a
-             reduction, and a shuffle that only some lanes reach is an error, because SPIR-V leaves a shuffle from an inactive
-             lane undefined. The words are compared with a reference written in Python on the bit patterns.
+             reduction, and a shuffle that reads it, or that only some lanes reach, is an error, because SPIR-V leaves a shuffle
+             from an inactive lane undefined. The words are compared with a reference written in Python on the bit patterns.
   FrontEnd   the LLVM IR for the SPIR target. A bfloat has to change lanes as an integer: through float, a device may change a
              NaN. This machine cannot show that, because x86 itself moves a bfloat by way of float. Needs CLANG and OPT.
   FrontDoor  tools/m2v-compile on the .metal source gives spirv-val clean modules. Needs CLANG, OPT and CLSPV.
@@ -33,14 +33,15 @@ ROOT = HERE.parent.parent
 CASE = ROOT / "cases" / "subgroup_lanes.metal"
 sys.path.insert(0, str(HERE))
 import test_coopmat_epilogue as harness
-from test_layouts import require_spir_bfloat
+from test_layouts import BF16_NARROWING, require_spir_bfloat
 
 # clang predeclares these for SPIR targets only, and the shim's templates look them up where they are defined. Without nomerge the x86
 # backend joins the calls at the end of two branches into one, and a shuffle that only some lanes reach would go unseen.
-DECLS = "".join(f"__attribute__((nomerge)) uint sub_group_{f};\n" for f in (
-    "shuffle(uint, uint)", "shuffle_xor(uint, uint)", "broadcast(uint, uint)", "broadcast_first(uint)"))
+DECLS = "".join(f"__attribute__((nomerge)) {f};\n" for f in (
+    "uint sub_group_shuffle(uint, uint)", "float sub_group_shuffle(float, uint)", "uint sub_group_shuffle_xor(uint, uint)",
+    "uint sub_group_broadcast(uint, uint)", "uint sub_group_broadcast_first(uint)"))
 
-DRIVER = r"""
+DRIVER = BF16_NARROWING + r"""
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -52,14 +53,9 @@ typedef unsigned uint;
 struct LaneArgs { uint rows, first, cols; };
 struct BitRow { uint word[6]; };
 struct MoveRow { uint word[12]; };
-// The compiler's float-to-bfloat narrowing, which x86 calls to move a bfloat. Nearest even, and a NaN keeps its upper 16 bits.
-extern "C" _Float16 __truncsfbf2(float f) {
-  uint u; std::memcpy(&u, &f, 4);
-  const unsigned short b = (u & 0x7FFFFFFFu) > 0x7F800000u ? u >> 16 : (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
-  _Float16 r; std::memcpy(&r, &b, 2); return r;
-}
 extern "C" void simd_bit_rows(const uint* x, BitRow* out, const LaneArgs* p, uint row, uint lane);
 extern "C" void simd_bfloat_moves(const unsigned short* x, MoveRow* out, const LaneArgs* p, uint row, uint lane);
+extern "C" void simd_fold_rows(const uint* x, MoveRow* out, const LaneArgs* p, uint row, uint lane);
 
 // A simdgroup is one thread per lane. An operation is a meeting: a lane leaves its operand and waits until every lane that
 // is still running has left one too. A lane that has returned is inactive, and nobody waits for it.
@@ -105,7 +101,22 @@ static uint from(const Seats& s, uint l) {
 uint get_sub_group_size() { return size; }
 uint get_sub_group_local_id() { return lane; }
 uint sub_group_shuffle(uint v, uint l) { return from(meet(CALL, v), l); }
+float sub_group_shuffle(float v, uint l) {
+  uint bits;
+  std::memcpy(&bits, &v, 4);
+  bits = from(meet(CALL, bits), l);
+  std::memcpy(&v, &bits, 4);
+  return v;
+}
 uint sub_group_shuffle_xor(uint v, uint mask) { return from(meet(CALL, v), lane ^ mask); }
+typedef uint uint4 __attribute__((vector_size(16)));
+uint4 sub_group_ballot(int pred) {
+  const Seats s = meet(CALL, pred != 0);
+  uint4 b = {0, 0, 0, 0};
+  for (uint l = 0; l < size; l++) if (s.here[l] && s.value[l]) b[l / 32] |= 1u << l % 32;
+  return b;
+}
+uint popcount(uint v) { return __builtin_popcount(v); }
 uint sub_group_broadcast(uint v, uint l) { return from(meet(CALL, v), l); }
 uint sub_group_broadcast_first(uint v) {
   const Seats s = meet(CALL, v);
@@ -129,19 +140,21 @@ float sub_group_reduce_add(float v) {
 }
 
 int main(int, char** argv) {
-  const bool moves = atoi(argv[1]);
+  enum { BITS, MOVES, FOLDS };
+  const int kernel = atoi(argv[1]);
   const LaneArgs p = {(uint)atoi(argv[2]), (uint)atoi(argv[3]), (uint)atoi(argv[4])};
   size = atoi(argv[5]);
   std::vector<uint> x(p.rows * p.cols);
   if (fread(x.data(), 4, x.size(), stdin) != x.size()) return 2;
   std::vector<unsigned short> half(x.begin(), x.end());
-  std::vector<uint> out(moves ? p.rows * p.cols * 12 : p.rows * 6, 0xDEADBEEFu);
+  std::vector<uint> out(kernel == BITS ? p.rows * 6 : p.rows * p.cols * 12, 0xDEADBEEFu);
   for (uint row = 0; row <= p.rows; row++) {  // one simdgroup past the last row
     running = size;
     std::vector<std::thread> lanes;
     for (uint l = 0; l < size; l++) lanes.emplace_back([&, row, l] {
       lane = l;
-      if (moves) simd_bfloat_moves(half.data(), (MoveRow*)out.data(), &p, row, l);
+      if (kernel == MOVES) simd_bfloat_moves(half.data(), (MoveRow*)out.data(), &p, row, l);
+      else if (kernel == FOLDS) simd_fold_rows(x.data(), (MoveRow*)out.data(), &p, row, l);
       else simd_bit_rows(x.data(), (BitRow*)out.data(), &p, row, l);
       std::lock_guard<std::mutex> lock(m);
       if (--running && waiting == running) conclude();
@@ -205,8 +218,51 @@ def move_reference(row, lane):
             math.prod(2 * i + 3 for i in range(lane + 1)) & M32, math.prod(2 * i + 3 for i in range(lane)) & M32]
 
 
+GONE = M32  # a lane with this value returns before the first operation
+
+
+def fold_rows(cols, seed):
+    """Every lane runs; one is missing; one is left; half of them; and one lane gone from each quad."""
+    rng = random.Random(seed)
+    lone = rng.randrange(cols)
+
+    def row(runs):
+        return [rng.randrange(M32) if runs(i) else GONE for i in range(cols)]
+    return [row(lambda i: True), row(lambda i: i != lone), row(lambda i: i == lone), row(lambda i: rng.random() < 0.5),
+            row(lambda i: i % 4 != 3), row(lambda i: i % 4 != 1), row(lambda i: i % 4 == 2), row(lambda i: i % 8 < 4)]
+
+
+def fold_reference(row, first):
+    """The words simd_fold_rows writes for each value of a row, None for a lane that returned."""
+    def bf(v):
+        b = struct.unpack("<I", struct.pack("<f", float(v)))[0]
+        assert b & 0xFFFF == 0, "the value is not exact in bfloat"
+        return b >> 16
+
+    def product(vals):
+        return functools.reduce(lambda a, b: a * b & M32, vals, 1)
+    run = {first + i: v for i, v in enumerate(row) if v != GONE}
+    odd = functools.reduce(operator.xor, run.values(), 0)
+    high = functools.reduce(operator.xor, (v * 0x9E3779B9 & M32 for v in run.values()), 0)
+    out = []
+    for lane in range(first, first + len(row)):
+        if lane not in run:
+            out.append(None)
+            continue
+        quad = {k: run[k] for k in range(lane & ~3, (lane & ~3) + 4) if k in run}
+        small = [float((v & 15) - 4) for v in quad.values()]
+        total, minus = (functools.reduce(operator.add, vals) for vals in (small, [-v for v in small]))  # floats: zeros keep their sign
+        out.append([product(v | 1 for v in run.values()), product(v | 1 for k, v in run.items() if k <= lane),
+                    product(v | 1 for k, v in run.items() if k < lane),
+                    sum(quad.values()) & M32, max(quad.values()), min(quad.values()),
+                    bf(total) << 16, bf(total) | bf(minus) << 16, bf(len(quad)) | bf(sum(k & 3 for k in quad)) << 16,
+                    odd, odd ^ (high << 7 & M32 | high >> 25), odd & 0xFFFF | bf(max(small)) << 16])
+    return out
+
+
 # (lanes in a simdgroup, first lane with a value, values in a row)
 SHAPES = [(32, 0, 32), (32, 5, 20), (32, 31, 1), (64, 0, 64), (64, 30, 33)]
+BITS, MOVES, FOLDS = range(3)  # the driver's numbers for the kernels
 
 
 class Shim(unittest.TestCase):
@@ -217,22 +273,31 @@ class Shim(unittest.TestCase):
         with mock.patch.object(harness, "SHIM_HEAD", DECLS + harness.SHIM_HEAD):
             cls.exe = harness.build_shim(pathlib.Path(cls.dir.name), CASE.read_text(), DRIVER)["emulated"]
 
-    def run_rows(self, moves, rows, first, size):
+    def run_rows(self, kernel, rows, first, size):
         cols = len(rows[0])
         raw = b"".join(struct.pack(f"<{cols}I", *r) for r in rows)
-        r = subprocess.run([str(self.exe), str(int(moves)), str(len(rows)), str(first), str(cols), str(size)], input=raw,
+        r = subprocess.run([str(self.exe), str(kernel), str(len(rows)), str(first), str(cols), str(size)], input=raw,
                            capture_output=True, timeout=300, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
-        words, width = [int(w, 16) for w in r.stdout.split()], 12 if moves else 6
+        words, width = [int(w, 16) for w in r.stdout.split()], 6 if kernel == BITS else 12
         return [words[i:i + width] for i in range(0, len(words), width)]
 
     def test_bitwise_reductions_skip_inactive_lanes(self):
         for seed, (size, first, cols) in enumerate(SHAPES):
             rows = bit_rows(cols, seed)
-            out = self.run_rows(False, rows, first, size)
+            out = self.run_rows(BITS, rows, first, size)
             for i, row in enumerate(rows):
                 with self.subTest(size=size, first=first, cols=cols, row=i):
                     self.assertEqual([f"{w:08x}" for w in out[i]], [f"{w:08x}" for w in bit_reference(row, first)])
+
+    def test_products_and_quads_skip_inactive_lanes(self):
+        for seed, (size, first, cols) in enumerate(SHAPES):
+            rows = fold_rows(cols, seed)
+            out = self.run_rows(FOLDS, rows, first, size)
+            for i, row in enumerate(rows):
+                for k, want in enumerate(fold_reference(row, first)):
+                    with self.subTest(size=size, first=first, cols=cols, row=i, lane=first + k):
+                        self.assertEqual([f"{w:08x}" for w in out[i * cols + k]], [f"{w:08x}" for w in want or [0xDEADBEEF] * 12])
 
     def test_bfloat_moves_keep_every_bit(self):
         rng = random.Random(7)
@@ -240,7 +305,7 @@ class Shim(unittest.TestCase):
             rows = [[rng.getrandbits(16) for _ in range(size)],
                     [0x7F81 + i for i in range(size)],   # signalling NaNs, one payload per lane
                     [0xFF80 | i for i in range(size)]]   # -inf and negative NaNs
-            out = self.run_rows(True, rows, 0, size)
+            out = self.run_rows(MOVES, rows, 0, size)
             for i, row in enumerate(rows):
                 for lane in range(size):
                     with self.subTest(size=size, row=i, lane=lane):
@@ -274,14 +339,14 @@ class FrontEnd(unittest.TestCase):
 
 
 class FrontDoor(unittest.TestCase):
-    def test_both_kernels_are_valid_spirv(self):
+    def test_the_kernels_are_valid_spirv(self):
         clang, opt, clspv = (harness.tool(*t) for t in (("CLANG", "clang"), ("OPT", "opt"), ("CLSPV", "clspv")))
         val, dis = harness.tool("SPIRV_VAL", "spirv-val"), harness.tool("SPIRV_DIS", "spirv-dis")
         with tempfile.TemporaryDirectory() as td:
             env = dict(os.environ, CLANG=clang, OPT=opt, CLSPV=clspv,
                        PATH=os.pathsep.join([str(pathlib.Path(val).parent), os.environ["PATH"]]))
             text = {}
-            for name in ("simd_bit_rows", "simd_bfloat_moves"):
+            for name in ("simd_bit_rows", "simd_bfloat_moves", "simd_fold_rows"):
                 r = subprocess.run([sys.executable, str(ROOT / "tools/m2v-compile"), "--msl", str(CASE), "--name", name, "--out", td,
                                     "--cache", str(pathlib.Path(td) / "cache")], env=env, capture_output=True, text=True, timeout=600,
                                    check=False)
@@ -295,6 +360,8 @@ class FrontDoor(unittest.TestCase):
         self.assertNotIn("OpGroupNonUniformShuffle", text["simd_bit_rows"])
         self.assertIn("OpGroupNonUniformShuffle", text["simd_bfloat_moves"])
         self.assertIn("OpGroupNonUniformBroadcastFirst", text["simd_bfloat_moves"])
+        # the lanes that run are asked for before any of them is read
+        self.assertRegex(text["simd_fold_rows"], r"(?s)OpGroupNonUniformBallot .*OpGroupNonUniformShuffle")
 
 
 if __name__ == "__main__":

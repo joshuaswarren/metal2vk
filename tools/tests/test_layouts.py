@@ -5,9 +5,11 @@
              Metal's rules, so a member at another offset is read wrong without any error. The expected numbers are written out
              here from the Metal specification's tables: a packed vector has the alignment of its element, and a vector of three
              has the size of a vector of four. Needs CLANG, version 22 or later.
+  Packed     cases/packed_vectors.metal on this machine, on bytes laid out by hand: a member or an element at another offset gives other
+             numbers, and a write that is too wide reaches the next triple. Needs CLANG and a C++ compiler.
   Extents    cases/static_extents.metal on this machine: one product through `extents<int, W, H>` and the same through dextents.
              Both must equal the reference and leave every element outside the destination alone. Needs CLANG and a C++ compiler.
-  FrontDoor  tools/m2v-compile on that case gives spirv-val clean modules. Needs CLANG, OPT and CLSPV.
+  FrontDoor  tools/m2v-compile on those cases gives spirv-val clean modules. Needs CLANG, OPT and CLSPV.
 
 None of this is a GPU run. A missing tool skips its layer, or fails it when M2V_REQUIRE_E2E is set.
 """
@@ -23,6 +25,7 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 CASE = ROOT / "cases" / "static_extents.metal"
+PACKED_CASE = ROOT / "cases" / "packed_vectors.metal"
 sys.path.insert(0, str(HERE))
 import test_coopmat_epilogue as harness
 
@@ -30,9 +33,9 @@ SPIR = ["--target=spir", "-x", "cl", "-cl-std=clc++2021", "-Xclang", "-finclude-
         "-w", "-fsyntax-only", f"-I{ROOT / 'include'}"]
 
 # type: (size, alignment)
-PACKED = {"packed_char4": (4, 1), "packed_uchar4": (4, 1), "packed_short4": (8, 2), "packed_ushort4": (8, 2), "packed_int4": (16, 4),
-          "packed_uint2": (8, 4), "packed_uint3": (12, 4), "packed_uint4": (16, 4), "packed_float2": (8, 4), "packed_float4": (16, 4),
-          "packed_half2": (4, 2), "packed_half4": (8, 2)}
+ELEMENTS = {"char": 1, "uchar": 1, "short": 2, "ushort": 2, "int": 4, "uint": 4, "half": 2, "bfloat": 2, "float": 4}
+PACKED = {spelling.format(ty, n): (n * size, size) for ty, size in ELEMENTS.items() for n in (2, 3, 4)
+          for spelling in ("packed_{}{}", "packed_vec<{}, {}>")}
 SIZES = {"bfloat": 2, "bfloat2": 4, "bfloat3": 8, "bfloat4": 8, "half2": 4, "half3": 8, "half4": 8, "float3": 16, "uint3": 16}
 
 
@@ -65,15 +68,28 @@ class Layout(unittest.TestCase):
 
     def test_a_packed_vector_is_aligned_to_its_element(self):
         lines = []
-        for ty, (size, align) in PACKED.items():
+        for i, (ty, (size, align)) in enumerate(PACKED.items()):
             # after one byte, the member is at the next multiple of its element's size, and an array of them has no gaps
-            lines += [f"struct S_{ty} {{ uchar tag; {ty} v; }};",
+            lines += [f"struct S{i} {{ uchar tag; {ty} v; }};",
                       f"static_assert(sizeof({ty}) == {size} && alignof({ty}) == {align} && sizeof({ty}[3]) == {3 * size});",
-                      f"static_assert(__builtin_offsetof(S_{ty}, v) == {align} && sizeof(S_{ty}) == {align + size});"]
+                      f"static_assert(__builtin_offsetof(S{i}, v) == {align} && sizeof(S{i}) == {align + size});"]
         lines += ["struct Args { float scale; packed_float2 origin; uint n; packed_half4 bias; ushort k; packed_uint4 ids; };",
                   "static_assert(__builtin_offsetof(Args, origin) == 4 && __builtin_offsetof(Args, n) == 12);",
                   "static_assert(__builtin_offsetof(Args, bias) == 16 && __builtin_offsetof(Args, k) == 24);",
                   "static_assert(__builtin_offsetof(Args, ids) == 28 && sizeof(Args) == 44);"]
+        ok, err = compiles("\n".join(lines))
+        self.assertTrue(ok, err[-3000:])
+
+    def test_packed_vectors_convert_and_copy(self):
+        # in and out of the plain vector, between address spaces, by element, and in the constructors of longer vectors
+        lines = []
+        for ty in ELEMENTS:
+            wide = f"{ty}3" if ty != "bfloat" else "bfloat3"
+            lines += [f"kernel void k_{ty}(device packed_{ty}3* p, threadgroup packed_{ty}3* t, constant packed_{ty}3& c, uint i) {{",
+                      f"  {wide} v = {wide}(p[i]); p[i] = packed_{ty}3(v); t[0] = p[i]; p[i + 1] = t[0]; packed_{ty}3 own = p[i];",
+                      f"  own[0] = c[1]; p[i + 2] = own; p[i + 3] = packed_{ty}3({ty}(1), {ty}(2), {ty}(3)); p[i][2] = own[0];",
+                      f"  packed_{ty}2 two = packed_{ty}2({ty}(1), {ty}(2)); p[i + 4][0] = two[1]; }}"]
+        lines += ["kernel void longer(device packed_float3* p, device float4* o) { o[0] = float4(p[0], 1.0f); p[1] = o[0].xyz * 2.0f; }"]
         ok, err = compiles("\n".join(lines))
         self.assertTrue(ok, err[-3000:])
 
@@ -107,6 +123,48 @@ class Layout(unittest.TestCase):
         self.assertIn("a dynamic extent needs dextents", err)
 
 
+# The compiler's float-to-bfloat narrowing, which x86 calls to move a bfloat. Nearest even, and a NaN keeps its upper 16 bits.
+BF16_NARROWING = r"""
+extern "C" _Float16 __truncsfbf2(float f) {
+  unsigned u; __builtin_memcpy(&u, &f, 4);
+  const unsigned short b = (u & 0x7FFFFFFFu) > 0x7F800000u ? u >> 16 : (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+  _Float16 r; __builtin_memcpy(&r, &b, 2); return r;
+}
+"""
+PACKED_DRIVER = BF16_NARROWING + r"""
+#include <cstdio>
+#include <vector>
+typedef unsigned uint;
+extern "C" void packed_rows(const void* p, const void* x, void* out, void* steps, uint i);
+int main(int, char** argv) {
+  alignas(16) char p[36], x[48];
+  if (fread(p, 1, 36, stdin) != 36 || fread(x, 1, 48, stdin) != 48) return 2;
+  std::vector<unsigned char> out(96, 0xEE), steps(48, 0xEE);
+  for (uint i = 0; i < 8; i++) packed_rows(p, x, out.data(), steps.data(), i);
+  fwrite(out.data(), 1, 96, stdout);
+  fwrite(steps.data(), 1, 48, stdout);
+}
+"""
+
+
+class Packed(unittest.TestCase):
+    def test_every_byte_is_where_metal_has_it(self):
+        require_spir_bfloat()
+        tag, bias, scale, origin, step, count = 0.5, (1.0, 2.0, 4.0, 8.0), 2.0, (100.0, 200.0, 300.0), (0.25, 0.75, 9.0), 6
+        x = [[float(3 * i + k - 7) for k in range(3)] for i in range(8)]
+        args = struct.pack("<e4e2xf3f3eH", tag, *bias, scale, *origin, *step, count)
+        self.assertEqual(len(args), 36)
+        raw = args + b"".join(struct.pack("<f", v)[2:] for row in x for v in row)  # small whole numbers: exact in bfloat
+        with tempfile.TemporaryDirectory() as td:
+            exe = harness.build_shim(pathlib.Path(td), PACKED_CASE.read_text(), PACKED_DRIVER)["emulated"]
+            r = subprocess.run([str(exe)], input=raw, capture_output=True, timeout=120, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = b"".join(struct.pack("<3f", *(v * scale + o for v, o in zip(row, origin))) for row in x[:count])
+        steps = b"".join(struct.pack("<3e", step[0] + bias[i & 3], step[1], tag) for i in range(count))
+        self.assertEqual(r.stdout[:96].hex(" ", 12), out.ljust(96, b"\xEE").hex(" ", 12))
+        self.assertEqual(r.stdout[96:].hex(" ", 6), steps.ljust(48, b"\xEE").hex(" ", 6))
+
+
 class Extents(unittest.TestCase):
     A, B, D = (48, 32), (20, 48), (24, 40)  # (width, rows) of the case's tensors
 
@@ -137,14 +195,14 @@ class Extents(unittest.TestCase):
 
 
 class FrontDoor(unittest.TestCase):
-    def test_both_kernels_are_valid_spirv(self):
+    def test_the_kernels_are_valid_spirv(self):
         clang, opt, clspv = (harness.tool(*t) for t in (("CLANG", "clang"), ("OPT", "opt"), ("CLSPV", "clspv")))
         val = harness.tool("SPIRV_VAL", "spirv-val")
         with tempfile.TemporaryDirectory() as td:
             env = dict(os.environ, CLANG=clang, OPT=opt, CLSPV=clspv,
                        PATH=os.pathsep.join([str(pathlib.Path(val).parent), os.environ["PATH"]]))
-            for name in ("static_extents", "dynamic_extents"):
-                r = subprocess.run([sys.executable, str(ROOT / "tools/m2v-compile"), "--msl", str(CASE), "--name", name, "--out", td,
+            for case, name in ((CASE, "static_extents"), (CASE, "dynamic_extents"), (PACKED_CASE, "packed_rows")):
+                r = subprocess.run([sys.executable, str(ROOT / "tools/m2v-compile"), "--msl", str(case), "--name", name, "--out", td,
                                     "--cache", str(pathlib.Path(td) / "cache")], env=env, capture_output=True, text=True, timeout=600,
                                    check=False)
                 spv = pathlib.Path(td) / f"{name}.spv"
