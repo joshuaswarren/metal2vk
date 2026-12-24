@@ -2,11 +2,19 @@
 """Gate for `squeal run <group> --base <ref> --wait --json` output in CI.
 
 Exit codes:
-  0 - every selected test file passed (or none was selected): the classic
-      lane loop may be skipped.
+  0 - Squeal's own code is 0, every changed path selected a test file, no
+      selected file failed and at least one passed: the classic suite may
+      be skipped.
   1 - a selected test file failed: the job fails without a fallback run.
-  3 - inconclusive (daemon, store, timeout or usage trouble): the caller
-      falls back to the classic full lane loop.
+  3 - anything else, and the caller falls back to the classic full suite.
+      Either the selected files do not vouch for the diff (Squeal's code is
+      not 0, a changed path selects no test file, nothing was selected,
+      every selected file was skipped) or the report cannot be used
+      (daemon, store, timeout or usage trouble).
+
+Not covered: Squeal 0.1.812 gives the verdict "passed" to a test file whose
+every test was skipped, and the report carries no test counts, so a
+selection of such files still exits 0 with no test run.
 """
 
 import json
@@ -62,9 +70,35 @@ def main() -> int:
             file=sys.stderr,
         )
         return 3
+    passed = sum(1 for _, verdict in verdicts if verdict == "passed")
+    if not passed:
+        # Every selected file has the verdict "skipped": no test ran, so
+        # even a clean code 0 proves nothing. Only the classic suite can.
+        print("squeal gate: every selected test file was skipped; "
+              "falling back to the classic suite", file=sys.stderr)
+        return 3
+    unmatched = report.get("unmatched")
+    if unmatched:
+        # A changed path selected no test file (the shim header, a sweep
+        # script, a workflow): Squeal reports code 3 for the run, and the
+        # files that did run say nothing about that path.
+        named = (", ".join(str(path) for path in unmatched[:5])
+                 if isinstance(unmatched, list) else repr(unmatched))
+        print("squeal gate: changed paths that select no test file: "
+              f"{named}; falling back to the classic suite", file=sys.stderr)
+        return 3
+    if report.get("code") != 0:
+        # The selected files passed but Squeal's own verdict for the run is
+        # not a clean 0: the gate does not claim more than Squeal does.
+        print(f"squeal gate: squeal's own code is {report.get('code')!r}; "
+              "falling back to the classic suite", file=sys.stderr)
+        return 3
     print(
+        f"squeal gate: {passed} of {len(verdicts)} selected test file(s) "
+        "passed and the rest were skipped; skipping the classic suite"
+        if passed < len(verdicts) else
         f"squeal gate: {len(verdicts)} selected test file(s) passed; "
-        "skipping the full lane loop"
+        "skipping the classic suite"
     )
     return 0
 
