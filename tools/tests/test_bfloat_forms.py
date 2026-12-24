@@ -188,7 +188,7 @@ class Constructors(unittest.TestCase):
                      "inline void k_loop(thread frag<float> (&acc)[TM][2], const device bfloat* x);\n",
                      "inline void k_loop(thread frag<float>(&acc)[2], int k);\n",
                      "inline void rows(thread tfp::frag<float> (*acc)[2], int k);\n",
-                     "  frag<float> (*make)(float) = nullptr;\n"):
+                     "  frag<float> (*make)(float, float) = nullptr;\n"):
             with self.subTest(text):
                 self.assertEqual(routed(text), text)
 
@@ -202,8 +202,10 @@ class Constructors(unittest.TestCase):
         for text in ("x = refrag<bfloat>(a, b);\n", "x = frag2<bfloat>(a, b);\n", "x = other<frag<bfloat> >(a, b);\n"):
             with self.subTest(text):
                 self.assertEqual(routed(text), text)
-        # a comparison that happens to start like template arguments
-        self.assertEqual(m2v_sweep.alias_template_ctor_calls("ok = frag < n && (a > b);", "frag"), "ok = frag < n && (a > b);")
+        # comparisons that happen to start like template arguments, the second with a call after its `>`
+        for text in ("ok = frag < n && (a > b);", "ok = frag < n && (a > (b, c));", "ok = frag < n; t = a > (b, c);", "ok = frag < f(a) > (b, c);"):
+            with self.subTest(text):
+                self.assertEqual(m2v_sweep.alias_template_ctor_calls(text, "frag"), text)
 
     def test_the_passes_can_run_again(self):
         once = routed("x = tfp::frag<bfloat>(v0, v1);\n  const tfp::frag<bfloat> b0(lo, hi);\n")

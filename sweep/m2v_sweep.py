@@ -342,15 +342,14 @@ def argument_count(args):
     return count + 1 if args.strip() else 0
 
 
-# `frag<float> (&acc)[TM][2]`, `frag<float> (*rows)[2]`: a reference or a pointer to an array, where the parenthesis belongs to the name
-ARRAY_DECLARATOR = re.compile(r"\s*\(\s*(?:&|\*\s*\w+\s*\)\s*[\[(])")
-
-
 def alias_template_ctor_calls(text, name):
     """`NAME<args>(x, y)` and `ns::NAME<args>(x, y)` -> `m2v::mk<NAME<args> >(x, y)` for one alias template of a vector. The template
-    arguments are read to their closing `>`; a name that is not followed by `<args>(` is a type in a declaration and stays, and so does
-    one whose parenthesis opens a declarator (`thread frag<float> (&acc)[TM][2]`, a parameter of TensorFold's NAX helpers). A call
-    with one argument stays too: it is a cast, which clang takes for a scalar, and the kernels that compile today have many."""
+    arguments are read to their closing `>`; a name that is not followed by `<args>(` is a type in a declaration and stays.
+
+    Only a parenthesis that holds two arguments or more is a constructor call. One argument is a cast, which clang takes for a scalar;
+    the kernels that compile today have many (`frag<float>(0)`), and their text must not change. One name in parentheses is also what a
+    declarator looks like (`thread frag<float> (&acc)[TM][2]`, a parameter of TensorFold's NAX helpers), and none is a conversion
+    operator (`operator frag<T>() const`). A call the pass has routed is not read again: `mk<NAME<args> >(` has the `>` in between."""
     out, pos = [], 0
     for m in re.finditer(r"(?:\b[A-Za-z_]\w*\s*::\s*)*\b%s\s*<" % re.escape(name), text):
         if m.start() < pos:
@@ -359,10 +358,7 @@ def alias_template_ctor_calls(text, name):
         if gt < 0 or re.search(r"[;{}()]", text[m.end():gt]):   # not template arguments: `a < b` with this name on the left
             continue
         paren = re.match(r"\s*\(", text[gt + 1:])
-        before = text[:m.start()].rstrip()
-        if not paren or before.endswith(("operator", "m2v::mk<")) or ARRAY_DECLARATOR.match(text, gt + 1):
-            continue
-        close = balanced(text, gt + paren.end())
+        close = balanced(text, gt + paren.end()) if paren else -1
         if close < 0 or argument_count(text[gt + 1 + paren.end():close]) < 2:
             continue
         out.append(text[pos:m.start()] + "m2v::mk<" + text[m.start():gt + 1] + " >(")
