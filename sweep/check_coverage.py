@@ -14,7 +14,9 @@ import sys
 
 
 def key(r):
-    return f"{r['set']}/{r['file']}::{r['entry']}[{r['variant']}]"
+    # every writer (m2v_sweep.py, mlx_core_run.py) stamps a variant, "-" when the entry has
+    # none; a hand-made row without the field reads as that default instead of a KeyError
+    return f"{r['set']}/{r['file']}::{r['entry']}[{r.get('variant', '-')}]"
 
 
 def main():

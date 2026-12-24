@@ -108,6 +108,23 @@ class CoverageGateTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=30, check=False)
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
+    def test_new_valid_entries_are_reported_without_failing(self):
+        result = self.run_gate([row("kept"), row("fresh")], ["uzu/kernel.metal::kept[-]"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("1 entries are valid now and not in the floor", result.stdout)
+        self.assertIn("run with --update", result.stdout)
+        self.assertEqual(self.floor.read_text().splitlines(), ["uzu/kernel.metal::kept[-]"])
+
+    def test_a_row_without_a_variant_reads_as_the_bare_entry(self):
+        # every writer stamps variant ("-" when the entry has none); a hand-made row without
+        # the field must not crash the gate with a KeyError traceback
+        result = self.run_gate([{"set": "uzu", "file": "kernel.metal", "entry": "kept",
+                                 "parse": "ok", "spv": "ok", "val": "ok", "error": ""}],
+                               ["uzu/kernel.metal::kept[-]"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("1 of 1 entries", result.stdout)
+
     def test_update_replaces_floor_with_sorted_valid_entries(self):
         result = self.run_gate([
             row("zeta"), row("broken", val="FAIL", error="invalid module"), row("alpha"),
