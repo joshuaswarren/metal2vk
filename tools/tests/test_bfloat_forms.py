@@ -291,8 +291,9 @@ kernel void fills(device const float* in, device float* out) {
   }
   const packed_ushort4 made = packed_ushort4(as_type<ushort4>(float2(f, 2.0f)));
   const packed_uint2 pair = packed_uint2(7u, 9u);
+  const packed_ushort4 four = packed_ushort4(ushort(1), ushort(2), ushort(3), ushort(4));
   out[48] = float(made.y) + float(made.w) * 4.0f;
-  out[49] = float(pair.x * 16u + pair.y);
+  out[49] = float(pair.x * 16u + pair.y) + float(four.x + four.y * 2 + four.z * 4 + four.w * 8) * 1000.0f;
 }
 
 kernel void parts(device const float* in, device float* out, device int* exponents) {
@@ -466,9 +467,9 @@ extern "C" float2 m2v_host_frexp2(float2 x, int2* e) { float2 m; for (int i = 0;
 
     def test_a_packed_vector_is_built_like_its_vector(self):
         self.run_case(1, 1, 8, 1, 3.0)
-        # the upper halves of the floats 3.0 and 2.0; then 7 * 16 + 9
+        # the upper halves of the floats 3.0 and 2.0; then 7 * 16 + 9, and 1 + 2 * 2 + 3 * 4 + 4 * 8 a thousand times
         self.assertEqual(self.filled[48], float(0x4040 + 0x4000 * 4))
-        self.assertEqual(self.filled[49], 121.0)
+        self.assertEqual(self.filled[49], 121.0 + 49000.0)
 
     def test_frexp_and_modf_take_a_reference_or_a_pointer(self):
         for scalar in (10.5, -0.375, 0.0, 1024.0):
