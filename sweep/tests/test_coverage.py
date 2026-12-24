@@ -34,6 +34,16 @@ class CoverageGateTests(unittest.TestCase):
             command.append("--update")
         return subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
 
+    def test_empty_sweep_fails_without_rewriting_the_floor(self):
+        floor = ["uzu/kernel.metal::kept[-]"]
+        for update in (False, True):
+            with self.subTest(update=update):
+                result = self.run_gate([], floor, update=update)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("no sweep entries", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(self.floor.read_text().splitlines(), floor)
+
     def test_only_floor_entries_must_be_valid(self):
         floor = ["uzu/kernel.metal::kept[-]"]
         result = self.run_gate([row("kept"), row("new", val="FAIL", error="invalid module")], floor)

@@ -46,6 +46,8 @@ def sample(op, t, shape):
         return np.where(rng.random(shape) < 2 / shape[-1], 2, x) if t in ("float32", "int32", "uint32", "int64") else x
     if op in ("and", "or"):  # a few elements decide some of the results
         return np.where(rng.random(shape) < 0.01, op == "or", op == "and").astype(np.int64)
+    if t == "uint64":
+        return rng.integers(0, 2**64, shape, dtype=np.uint64)
     return rng.integers(0 if unsigned else -100, 101, shape)
 
 
@@ -87,6 +89,23 @@ class Rewrites(unittest.TestCase):
         self.assertFalse(calls(f.format("a", "b") + f.format("b", "a2")))
 
 
+class Reference(unittest.TestCase):
+    def test_uint64_min_and_max_across_the_high_bit(self):
+        x = np.array([[0, 2**64 - 1], [2**63, 2**63 - 1]], dtype=np.uint64)
+        reduce = Reduce().reduced
+        np.testing.assert_array_equal(
+            reduce(x, "min", "uint64", 1), np.array([0, 2**63 - 1], dtype=np.uint64)
+        )
+        np.testing.assert_array_equal(
+            reduce(x, "max", "uint64", 1), np.array([2**64 - 1, 2**63], dtype=np.uint64)
+        )
+
+    def test_uint64_kernel_fixture_has_values_on_both_sides_of_the_high_bit(self):
+        x = sample("max", "uint64", (1, 200))
+        self.assertEqual(x.dtype, np.uint64)
+        self.assertTrue((x < 2**63).any() and (x >= 2**63).any())
+
+
 class Reduce(base.Kernels):
     FILES = ("reduce",)
     kernel_class = nax.Threadgroups
@@ -103,8 +122,8 @@ class Reduce(base.Kernels):
 
     def reduced(self, x, op, t, axis):
         """NumPy's result in the kernel's result type. An integer product may wrap, as in the kernel."""
-        x = x.astype(np.float64 if "float" in t else np.int64)
-        return REDUCE[op](x, axis)
+        dtype = np.float64 if "float" in t else np.uint64 if t == "uint64" else np.int64
+        return REDUCE[op](x.astype(dtype), axis)
 
     def test_all(self):
         def case(op, t, rows, n, last, size):
