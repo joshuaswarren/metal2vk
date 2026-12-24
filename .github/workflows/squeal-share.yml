@@ -2,11 +2,11 @@ name: Squeal CI share
 
 # Publish Squeal test results to refs/squeal/<commit> so pull-request jobs
 # import a baseline (squeal.config.json sets shared.ref: refs/squeal).
-# `ci record` writes per-file parts for Vitest and node:test runs only; for
-# the pytest project it records environment metadata. Impact-scoped
-# selection on PRs comes from `squeal run pytest --base`, which needs no
-# exported parts — exports keep `ci select`/`ci proof` and future runners
-# fed.
+# `squeal run pytest` records each test file's result through the daemon;
+# `squeal export` writes the passing set for `ci select`/`ci proof` and the
+# daemons that import refs/squeal on pull requests.
+# A pull request that changes this job runs it too, without the publish step,
+# so a change to the recipe is proven before it reaches main.
 on:
   push:
     branches: [main]
@@ -17,6 +17,11 @@ on:
       - "bench/**"
       - "sweep/**"
       - "cases/**"
+  pull_request:
+    paths:
+      - ".github/workflows/squeal-share.yml"
+      - "tools/ci/ci-squeal-install.sh"
+      - "squeal.config.json"
 
 permissions:
   contents: write
@@ -45,23 +50,42 @@ jobs:
       - name: keep build dirs out of squeal's change list
         run: |
           { echo ".venv/"; echo "squeal-parts/"; echo "squeal-results-*.json.gz"; echo "squeal-run.json"; } >> .git/info/exclude
-      - name: record the tests/ suite
-        # Same invocation as collectors.yml's classic leg, inside the
-        # project venv squeal.config.json declares. The exit code stays
-        # the suite's, so a red main does not publish.
+      - name: record the tools/tests suite
+        id: record
+        # `squeal run pytest` runs the whole "pytest" check group of
+        # squeal.config.json through the daemon, the path the PR job narrows
+        # with `--base`, and stores each test file's result where worktree
+        # daemons read it after importing refs/squeal. `ci record` writes
+        # parts for Vitest and node:test only: under pytest squeal-parts/
+        # stayed empty, the export wrote no file and `ci publish` failed
+        # ENOENT on every push, so refs/squeal was never published. The exit
+        # code is carried in an output, not raised: a red suite still exports
+        # what passed, and the last step fails the job on it.
+        env:
+          SQUEAL_RUN_WAIT_MS: "1500000"   # 25 min inside the job's 30
         run: |
           export PATH="$PWD/.venv/bin:$PATH"
-          node "$SQUEAL_CLI" ci record --out squeal-parts/ -- python -m pytest -q tools/tests
-      - name: export
-        run: |
-          if [ -d squeal-parts ] && [ -n "$(ls -A squeal-parts 2>/dev/null)" ]; then
-            node "$SQUEAL_CLI" ci export --parts squeal-parts/ --out "squeal-results-${GITHUB_SHA::8}.json.gz"
+          rc=0
+          if node "$SQUEAL_CLI" start; then
+            node "$SQUEAL_CLI" run pytest --wait "$SQUEAL_RUN_WAIT_MS" || rc=$?
           else
-            echo "no per-file parts recorded; exporting environment only"
-            node "$SQUEAL_CLI" ci export --parts squeal-parts/ --out "squeal-results-${GITHUB_SHA::8}.json.gz" || true
+            rc=3
           fi
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+      - name: export
+        # `squeal export` writes the worktree's passing results: a test file
+        # with a failure is left out, so a red main still publishes what it
+        # proved and the files it did not stay on every PR's run list.
+        if: always()
+        run: |
+          node "$SQUEAL_CLI" export --out "squeal-results-${GITHUB_SHA::8}.json.gz"
+          test -s "squeal-results-${GITHUB_SHA::8}.json.gz"
       - name: publish to refs/squeal
+        if: always() && github.event_name == 'push'
         run: node "$SQUEAL_CLI" ci publish "squeal-results-${GITHUB_SHA::8}.json.gz"
       - name: stop squeal daemon
         if: always()
         run: node "$SQUEAL_CLI" stop >/dev/null 2>&1 || true
+      - name: fail when the suite did not pass
+        if: steps.record.outputs.rc != '' && steps.record.outputs.rc != '0'
+        run: exit ${{ steps.record.outputs.rc }}
