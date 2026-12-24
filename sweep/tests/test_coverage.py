@@ -44,6 +44,13 @@ class CoverageGateTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(self.floor.read_text().splitlines(), floor)
 
+    def test_all_failed_rows_cannot_erase_the_floor_on_update(self):
+        floor = ["uzu/kernel.metal::kept[-]"]
+        result = self.run_gate([row("kept", val="FAIL", error="invalid module")], floor, update=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no valid sweep entries", result.stderr)
+        self.assertEqual(self.floor.read_text().splitlines(), floor)
+
     def test_only_floor_entries_must_be_valid(self):
         floor = ["uzu/kernel.metal::kept[-]"]
         result = self.run_gate([row("kept"), row("new", val="FAIL", error="invalid module")], floor)
