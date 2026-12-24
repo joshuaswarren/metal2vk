@@ -208,6 +208,13 @@ typedef vec<float, 2> packed_float2;
 typedef vec<float, 4> packed_float4;
 typedef vec<half, 2> packed_half2;
 typedef vec<half, 4> packed_half4;
+// A packed vector has its element's alignment in Metal, and the kernels that read bfloat or half bits in place rely on it: the pointer of
+// `*reinterpret_cast<device const packed_ushort4*>(w + k)` is at any element. These two say so, and a load through them is aligned to
+// the element. The packed types above keep the alignment of the OpenCL vector.
+typedef vec<ushort, 4> packed_ushort4 __attribute__((aligned(2)));
+typedef vec<uint, 2> packed_uint2 __attribute__((aligned(4)));
+static_assert(sizeof(packed_ushort4) == 8 && alignof(packed_ushort4) == 2, "packed_ushort4 is four ushorts at any ushort");
+static_assert(sizeof(packed_uint2) == 8 && alignof(packed_uint2) == 4, "packed_uint2 is two uints at any uint");
 
 // ---- bfloat16: Metal's 16-bit float storage with exact widening, round-to-nearest-even narrowing ----
 #if defined(__clang__) && __clang_major__ >= 20
@@ -339,6 +346,10 @@ METAL_FUNC bool isfinite(bfloat x) { return ::isfinite((float)x); }
 // widens to the float one, sign and all.
 template <typename = void> METAL_FUNC bool signbit(float x) { return (as_uint(x) >> 31) != 0u; }
 template <typename = void> METAL_FUNC bool signbit(bfloat x) { return (as_uint((float)x) >> 31) != 0u; }
+// Metal's frexp and modf give their second result through a reference (`frexp(a, ex)` with `int ex`); OpenCL's take a
+// pointer. No reference binds the pointer of the OpenCL spelling `frexp(a, &ex)`, so that call stays the builtin's.
+template <typename T, typename E> METAL_FUNC T frexp(T x, E& exponent) { return ::frexp(x, &exponent); }
+template <typename T, typename I> METAL_FUNC T modf(T x, I& whole) { return ::modf(x, &whole); }
 // Metal's math on bfloat returns bfloat. Compute in float and narrow round-to-nearest-even; the OpenCL
 // builtins under the templates above have no bfloat overload, so ::N(bfloat) is ambiguous.
 // Apple's library has none of these overloads, so kernels define their own in namespace metal (MLX's custom

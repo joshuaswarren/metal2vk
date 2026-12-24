@@ -15,6 +15,15 @@ each such expression in m2v_constant_value(), the shim's copy of the object's by
 compile() runs the compiler again. The class has no declaration to fix: a constructor from `__constant` added to the
 struct would end its aggregate initialization.
 
+The same helper gives a conditional its operands. Metal's `c ? *(const device bfloat4*)p : bfloat4(z)` has the value of
+the operand it picks; in C++ for OpenCL two operands of one class in different address spaces have no common type, and
+clang reports
+
+    k.cl:6:29:{6:31-6:63}{6:66-6:87}: error: incompatible operand types ('const __global bfloat4' and 'bfloat4')
+
+with the range of each operand. An operand whose type names an address space or `const` is an object, and it is wrapped:
+both operands are then values of the class, and only the one that is picked is read.
+
 Two things keep this from making an entry worse. Only a diagnostic of exactly this shape is acted on, and only where it
 is in the generated text itself: a location in a header or in the driver's wrapper is left as the error it is. And a
 round after which the compiler reports a new error at a wrapped expression is undone, so the entry fails with the
@@ -28,6 +37,8 @@ HELPER = "m2v_constant_value"
 FLAG = "-fdiagnostics-print-source-range-info"
 # In clang's output when a compile may hold such a copy: compile() asks for the ranges only then.
 MARK = "cannot bind reference in address space '__constant'"
+# The same for a conditional between two objects of one class.
+OPERANDS_MARK = "incompatible operand types ('"
 # How often compile() compiles again. clang reports one failed copy per call: of two such arguments it names the first, and the second
 # once the first compiles. So a call needs as many rounds as it has such arguments.
 ROUNDS = 8
@@ -40,6 +51,10 @@ _SHAPES = (
     (re.compile(r"no matching constructor for initialization of '(?P<type>[^']*)'$"), "candidate constructor (the implicit copy constructor)", 1, 0),
     (re.compile(r"no viable overloaded '='$"), "candidate function (the implicit copy assignment operator)", 2, 1),
 )
+# the two operand types of a conditional, each with the type it is an alias of when clang prints one
+_OPERANDS = re.compile(r"incompatible operand types \('(?P<a>[^']*)'(?: \(aka '(?P<aka_a>[^']*)'\))? and '(?P<b>[^']*)'(?: \(aka '(?P<aka_b>[^']*)'\))?\)$")
+_QUALIFIER = re.compile(r"\b(?:const|volatile|__global|__local|__constant|__private|__generic)\b")
+_SPACE = re.compile(r"\b__(?:global|local|constant|private|generic)\b")
 
 
 def _blocks(diagnostics):
@@ -52,6 +67,28 @@ def _blocks(diagnostics):
         elif out:
             out[-1][1].append(ln)
     return out
+
+
+def _operands(head):
+    """The ranges of the operands of a conditional that need wrapped: the objects, when clang could not give two operands of one class a
+    common type because of where they live. () for any other error."""
+    m = _OPERANDS.match(head["msg"])
+    ranges = [tuple(int(x) for x in rng) for rng in _RANGE.findall(head["ranges"] or "")]
+    # a conditional that a macro writes has the macro's call as the range of both operands: there is no operand in the text to wrap
+    if not m or len(ranges) != 2 or not (ranges[0][2:] <= ranges[1][:2] or ranges[1][2:] <= ranges[0][:2]):
+        return ()
+    types = (m["aka_a"] or m["a"], m["aka_b"] or m["b"])
+    bare = [" ".join(_QUALIFIER.sub(" ", t).split()) for t in types]
+    # two classes, or pointers into two address spaces: no copy gives those a common type. And one type twice is another error.
+    if bare[0] != bare[1] or types[0] == types[1] or re.search(r"[*&\[(]", bare[0]) or not any(_SPACE.search(t) for t in types):
+        return ()
+    return tuple(rng for rng, t, b in zip(ranges, types, bare) if t != b)
+
+
+def _wraps(head, notes):
+    """The ranges of the expressions that one error needs wrapped, () when it is neither a failed copy nor such a conditional."""
+    rng = _copy(head, notes)
+    return (rng,) if rng else _operands(head)
 
 
 def _copy(head, notes):
@@ -71,12 +108,13 @@ def _copy(head, notes):
 
 def failed_copies(diagnostics, path):
     """The source ranges (line, col, end line, end col; 1-based, end exclusive) of the expressions in `path` that clang could not copy out of
-    `constant` memory, in the order reported and without repeats (a template reports one location once per instantiation)."""
+    `constant` memory, and of the operands of a conditional it could not give a common type, in the order reported and without repeats
+    (a template reports one location once per instantiation)."""
     out = []
     for head, notes in _blocks(diagnostics):
-        rng = _copy(head, notes) if head["file"] == str(path) else None
-        if rng and rng not in out:
-            out.append(rng)
+        for rng in _wraps(head, notes) if head["file"] == str(path) else ():
+            if rng not in out:
+                out.append(rng)
     return out
 
 
@@ -168,7 +206,7 @@ def _brought(before, after, path, touched):
     out = []
     for head, notes in _blocks(after):
         ours = (head["file"] == str(path) and int(head["line"]) in touched) or any(_IN_HELPER.search(t) for t in (head["msg"], *notes))
-        if ours and _copy(head, notes) is None and where(head) not in had:
+        if ours and not _wraps(head, notes) and where(head) not in had:
             out.append(head.group(0))
     return out
 
@@ -180,7 +218,7 @@ def compile(path, run):
     Returns run(())'s result for the text as it then is, and how many copies were wrapped. A round that brings a new error to an expression
     it wrapped is undone."""
     rc, out = run(())
-    if rc == 0 or MARK not in out:
+    if rc == 0 or (MARK not in out and OPERANDS_MARK not in out):
         return rc, out, 0
     ranged = run((FLAG,))[1]
     wrapped = 0

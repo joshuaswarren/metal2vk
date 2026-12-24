@@ -46,6 +46,7 @@ entries that compile are never touched. report.py counts refused separately, not
 """
 import argparse
 import concurrent.futures as cf
+import fractions
 import hashlib
 import json
 import os
@@ -306,6 +307,8 @@ def vec_ctor_calls(text):
     same-length vectors, element list otherwise), which is exactly Metal's semantics.
     - `vec<T, N>(x)` spellings: rewritten outright (the alias cannot carry constructors).
     - `NAME(x)` for aliases declared as `using NAME = vec<...>` in the same text.
+    - `NAME<T>(x, y)` for alias templates (`template <typename T> using frag = vec<T, 8>;`), also behind a namespace
+      (`tfp::frag<bfloat>(lo, hi)`): Apple's vec is a class with constructors, this alias names a vector without any.
     - `static_cast<floatN>(x)` / `static_cast<vec<...> >(x)` / alias static_casts (single argument by construction).
     A `vec<...>(` preceded by the `operator` keyword is a conversion-operator DECLARATION (MLX's complex.h
     `operator vec<T, 2>() const`), not a call; rewriting it would make the declaration ill-formed, so it stays."""
@@ -318,8 +321,29 @@ def vec_ctor_calls(text):
     for n in sorted(names):
         text = re.sub(r"\b%s\(" % n, lambda m, n=n: m.group(0) if text[:m.start()].rstrip().endswith("operator")
                       else "m2v::mk<%s>(" % n, text)
+        text = alias_template_ctor_calls(text, n)
     text = STATIC_VEC_CAST.sub(lambda m: "m2v::mk<" + m.group(1) + ">", text)
     return text
+
+
+def alias_template_ctor_calls(text, name):
+    """`NAME<args>(` and `ns::NAME<args>(` -> `m2v::mk<NAME<args> >(` for one alias template of a vector. The template arguments are
+    read to their closing `>`; a name that is not followed by `<args>(` is a type in a declaration and stays."""
+    out, pos = [], 0
+    for m in re.finditer(r"(?:\b[A-Za-z_]\w*\s*::\s*)*\b%s\s*<" % re.escape(name), text):
+        if m.start() < pos:
+            continue
+        gt = balanced(text, m.end() - 1, "<", ">")
+        if gt < 0 or re.search(r"[;{}()]", text[m.end():gt]):   # not template arguments: `a < b` with this name on the left
+            continue
+        paren = re.match(r"\s*\(", text[gt + 1:])
+        before = text[:m.start()].rstrip()
+        if not paren or before.endswith(("operator", "m2v::mk<")):
+            continue
+        out.append(text[pos:m.start()] + "m2v::mk<" + text[m.start():gt + 1] + " >(")
+        pos = gt + 1 + paren.end()
+    out.append(text[pos:])
+    return "".join(out)
 
 
 IDENTITY_DEDUC = re.compile(r"\bthread (\w+)\s*\*\s*(\w+)\s*,\s*const \1 (\w+)([,)])")
@@ -350,13 +374,19 @@ DECLARED_PARAMETER = re.compile(r"(?:const|thread|device|constant|threadgroup|(?
 
 def vec_declarations(text):
     """`short2 offset(a, b);` -> `short2 offset = short2(a, b);`. OpenCL's vectors have no constructor to call, so clang reads the list as
-    the initializer of one scalar. A function declaration (`float2 f(float x);`) stays."""
+    the initializer of one scalar. A function declaration (`float2 f(float x);`) stays. The same for an alias template of a vector:
+    `const tfp::frag<bfloat> b0(lo, hi);` -> `const tfp::frag<bfloat> b0 = tfp::frag<bfloat>(lo, hi);`, which vec_ctor_calls then
+    routes through m2v::mk."""
     def rewrite(m):
         args = re.split(r",(?![^()]*\))", m[4][1:-1])
         if not m[4][1:-1].strip() or any(DECLARED_PARAMETER.fullmatch(a.strip()) for a in args):
             return m[0]
         return f"{m[1]}{m[2]} {m[3]} = {m[2]}{m[4]};"
-    return VEC_PAREN_DECL.sub(rewrite, text)
+    text = VEC_PAREN_DECL.sub(rewrite, text)
+    for n in sorted(set(VEC_ALIAS_DECL.findall(text))):
+        decl = re.compile(r"(?m)^([ \t]*(?:const )?)((?:[A-Za-z_]\w*::)*%s<[\w:, ]*>) (\w+)(\((?:[^();]|\([^();]*\))*\));" % re.escape(n))
+        text = decl.sub(rewrite, text)
+    return text
 
 
 PROGRAM_CONST_CLASS = re.compile(r"(?m)^constant constexpr ([A-Za-z_]\w*) ([A-Za-z_]\w*) = (\{.*?\});")
@@ -393,6 +423,36 @@ def float_literals(text):
     would be a double product, rounded to float afterwards. Give it the suffix. Clang's -cl-single-precision-constant is not
     enough: it is an implicit cast, and instantiating a template drops it."""
     return FLOAT_LITERAL.sub(lambda m: m.group(1) + "f" if m.group(1) else m.group(0), text)
+
+
+BFLOAT_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|(?<![\w.])(?:(\d+)\.(\d*)|\.(\d+)|(\d+)(?=[eE]))(?:[eE]([+-]?\d+))?bf(?![\w.])')
+
+
+def bfloat_bits(value):
+    """The bfloat nearest to a rational number that is not negative, ties to even, as its 16 bits. A bfloat is the upper half of a
+    float: 8 exponent bits, 7 fraction bits."""
+    if value == 0:
+        return 0
+    e = value.numerator.bit_length() - value.denominator.bit_length()   # floor(log2(value)), or one more
+    if fractions.Fraction(2) ** e > value:
+        e -= 1
+    scaled = value / fractions.Fraction(2) ** (max(e, -126) - 7)   # in units of the last fraction bit; a subnormal's unit is fixed
+    m = round(scaled)   # Python rounds a Fraction half to even
+    bits = m if e < -126 else ((e + 127) << 7) + (m - 128)   # m of 256 carries into the exponent, m of 128 is the first normal
+    return min(bits, 0x7F80)   # past the largest number: infinity
+
+
+def bfloat_literals(text):
+    """`0.0bf`, Metal's literal of type bfloat. clang has no such suffix. The value is rounded here, once, from the decimal digits: through
+    a float literal it would be rounded twice, and `1.0039063bf` would become 1.0 (the float nearest to it is the tie between two
+    bfloats). The literal becomes its bits, read by the shim's numeric_limits<bfloat>::from_bits, which is constexpr."""
+    def repl(m):
+        if m.group(0)[0] == '"':
+            return m.group(0)
+        whole, frac = (m.group(1), m.group(2)) if m.group(1) is not None else ("0", m.group(3)) if m.group(3) is not None else (m.group(4), "")
+        value = fractions.Fraction(int(whole + frac), 10 ** len(frac)) * fractions.Fraction(10) ** int(m.group(5) or 0)
+        return "metal::numeric_limits<metal::bfloat>::from_bits(0x%04X)" % bfloat_bits(value)
+    return BFLOAT_LITERAL.sub(repl, text)
 
 
 # `constant` already implies const in Metal; `const constant char*` says it twice and stays as it is.
@@ -821,7 +881,8 @@ def subst(s, vals):
     return s
 
 
-TG_DECL = re.compile(r"\bthreadgroup\b([^;{}()=]*?);")
+# A declaration has no parenthesis outside its array bounds (a parameter list has); a bound may hold them: `part[(S - 1) * 8 * 32]`.
+TG_DECL = re.compile(r"\bthreadgroup\b((?:[^;{}()=\[\]]|\[[^;{}=\[\]]*\])*?);")
 
 
 def tg_decls(text):
@@ -893,6 +954,60 @@ def local_constants_in(dims, before):
     return dims
 
 
+INT_TOKEN = re.compile(r"\s*(?:(\d+)[uU]?(?![\w.])|([-+*()]))")
+
+
+def literal_product(expr):
+    """The value of an expression written in decimal integer literals, `+`, `-`, `*` and parentheses, or None for any other text."""
+    toks, pos = [], 0
+    while expr[pos:].strip():
+        m = INT_TOKEN.match(expr, pos)
+        if not m or (m.group(1) and len(m.group(1)) > 1 and m.group(1)[0] == "0"):   # an octal literal is not read
+            return None
+        toks.append(int(m.group(1)) if m.group(1) else m.group(2))
+        pos = m.end()
+    toks.reverse()   # pop() takes the next token
+
+    def atom():
+        t = toks.pop() if toks else None
+        if isinstance(t, int):
+            return t
+        if t in ("-", "+"):
+            v = atom()
+            return None if v is None else (-v if t == "-" else v)
+        if t == "(":
+            v = total()
+            return v if v is not None and toks and toks.pop() == ")" else None
+        return None
+
+    def product():
+        v = atom()
+        while v is not None and toks and toks[-1] == "*":
+            toks.pop()
+            w = atom()
+            v = None if w is None else v * w
+        return v
+
+    def total():
+        v = product()
+        while v is not None and toks and toks[-1] in ("+", "-"):
+            op = toks.pop()
+            w = product()
+            v = None if w is None else (v + w if op == "+" else v - w)
+        return v
+
+    value = total()
+    return None if toks else value
+
+
+def no_empty_arrays(dims):
+    """Array dimensions with a bound of zero made one. Metal accepts `threadgroup float part[(S - 1) * 8 * 32];` for S = 1, in a branch
+    that S = 1 never takes; OpenCL has no array of no elements, also not in dead code. No index of the Metal array is valid, so
+    nothing a valid kernel does reads or writes the one element. Only a bound that literal_product() reads is changed: a template
+    argument is a literal by now, and any other bound is left to the compiler."""
+    return re.sub(r"\[([^\[\]]*)\]", lambda m: "[1]" if literal_product(m.group(1)) == 0 else m.group(0), dims)
+
+
 def hoist_threadgroups_inplace(body, taken):
     """Nested-scope threadgroup declarations in a generated kernel body -> declarations at the top of the kernel scope (OpenCL
     allows __local variables only in the outermost scope of a kernel; Metal allows them in any scope, one declaration being one
@@ -912,7 +1027,7 @@ def hoist_threadgroups_inplace(body, taken):
                 k += 1
                 unm = f"{nm}__{k}"
             used.add(unm)
-            hoisted.append(f"threadgroup {ty} {unm}{local_constants_in(dm, blanked[:s])};")
+            hoisted.append(f"threadgroup {ty} {unm}{no_empty_arrays(local_constants_in(dm, blanked[:s]))};")
             if unm != nm:
                 repl.append(f"auto& {nm} = {unm};")
         edits.append((s, e, " ".join(repl)))
@@ -1711,6 +1826,16 @@ def compile_entry(src_path, name=None, outdir=None, include_dirs=None, setname="
     return row, paths
 
 
+def rewrite_source(src):
+    """The source passes, in the order the driver runs them: the Metal spellings that C++ for OpenCL does not take, respelled. Each pass
+    says in its own text what it changes and why."""
+    for rewrite in (strip_annotate, norm_decls, bfloat_literals, float_literals, mlx_elementwise_spellings, function_constant_defaults,
+                    builtin_collisions, uzu_compat, vec_declarations, vec_ctor_calls, wrapped_deduction, identity_deduction,
+                    program_const_values, class_conditional_operands):
+        src = rewrite(src)
+    return src
+
+
 def mentions_mpp(path, include_dirs, seen=None):
     """The wrapper must prepend the real MetalPerformancePrimitives header when the source pulls it in, directly or through
     project includes (nax.h, uzu's ops headers) that preprocessing resolves against empty stubs."""
@@ -1760,10 +1885,7 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     pre += "".join(HOST_SYMBOL_TEXT[g] for g in syms)
     if mentions_mpp(src_path, include_dirs):
         pre += '#include "MetalPerformancePrimitives/MetalPerformancePrimitives.h"\n'
-    for rewrite in (strip_annotate, norm_decls, float_literals, mlx_elementwise_spellings, function_constant_defaults, builtin_collisions, uzu_compat,
-                    vec_declarations, vec_ctor_calls, wrapped_deduction, identity_deduction, program_const_values, class_conditional_operands):
-        src = rewrite(src)
-    cl.write_text(pre + VEC_ALIASES + src + '\n#line 1 "m2v-wrapper"\n' + wsrc)
+    cl.write_text(pre + VEC_ALIASES + rewrite_source(src) + '\n#line 1 "m2v-wrapper"\n' + wsrc)
     ll = d / "ll" / (tag + ".ll")
     ll.parent.mkdir(parents=True, exist_ok=True)
     cmd = [CLANG, "--target=" + ("spir64" if psb_case(tag) else "spir"), "-x", "cl", "-cl-std=clc++2021", "-Xclang", "-finclude-default-header",
