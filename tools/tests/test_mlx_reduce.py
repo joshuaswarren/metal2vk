@@ -100,6 +100,33 @@ class Reference(unittest.TestCase):
             reduce(x, "max", "uint64", 1), np.array([2**64 - 1, 2**63], dtype=np.uint64)
         )
 
+    def test_unwritten_boolean_output_cannot_pass_for_true(self):
+        reduction = Reduce()
+        got = reduction.output(1, "bool_")
+        with self.assertRaisesRegex(AssertionError, "1 of 1 differ"):
+            reduction.equal(got, [True], "bool_")
+        got[0] = 1
+        reduction.equal(got, [True], "bool_")
+
+    def test_two_pass_guard_detects_uniform_overwrite(self):
+        reduction = Reduce()
+
+        def check(_source, cases):
+            _, case = next((name, body) for name, body in cases if name.startswith("col_reduce_2pass") and name.endswith("float32"))
+
+            def write_past_output(_grid, _size, *, out, **inputs):
+                outer, rows = map(int, inputs["reduce_shape"])
+                m, cols = int(inputs["shape"][0]), int(inputs["reduction_stride"][0])
+                x = inputs["in"].reshape(outer, m, rows, cols)
+                out[:] = 0
+                out[:m * cols] = x.sum(axis=(0, 2)).ravel()
+
+            case(write_past_output)
+
+        reduction.check = check
+        with self.assertRaisesRegex(AssertionError, "wrote past its output"):
+            reduction.test_columns()
+
     def test_uint64_kernel_fixture_has_values_on_both_sides_of_the_high_bit(self):
         x = sample("max", "uint64", (1, 200))
         self.assertEqual(x.dtype, np.uint64)
@@ -112,11 +139,17 @@ class Reduce(base.Kernels):
     test_binary = test_unary = test_copy = test_ternary_and_binary_two = test_strided_shapes = None
 
     def output(self, n, t):
-        return array(np.full(n + nax.GUARD, 1 if t == "bool_" else 77), t)
+        if t == "bool_":
+            # Use raw bytes: both canonical boolean values must differ from an unwritten output.
+            return np.full(n + nax.GUARD, 0xA5, dtype=np.uint8)
+        return array(np.full(n + nax.GUARD, 77), t)
+
+    def check_guard(self, got, n, t):
+        self.assertTrue((got[n:] == self.output(0, t)[0]).all(), "the kernel wrote past its output")
 
     def equal(self, got, want, t):
         want = array(want, t).ravel()
-        self.assertTrue((got[len(want):] == self.output(0, t)[0]).all(), "the kernel wrote past its output")
+        self.check_guard(got, len(want), t)
         wrong = np.flatnonzero(got[:len(want)].view(f"u{got.itemsize}") != want.view(f"u{got.itemsize}"))
         self.assertEqual(len(wrong), 0, f"{len(wrong)} of {len(want)} differ, first at {wrong[:4]}: {got[wrong[:4]]} instead of {want[wrong[:4]]}")
 
@@ -193,7 +226,7 @@ class Reduce(base.Kernels):
                     part = self.output(32 * m * s, rt)
                     grid, size = ((ceil(s, 32), m, 32), 256) if kind == "2pass" else ((m, 1, 32), (s, min(32, ceil(rows, 32))))
                     kernel(grid, size, out=part, out_size=i64(m * s if kind == "longcolumn" else m), **args)
-                    self.assertTrue((part[32 * m * s:] == part[-1]).all(), "the kernel wrote past its output")
+                    self.check_guard(part, 32 * m * s, rt)
                     exact = part[:32 * m * s] if rt != "bfloat16" else (part[:32 * m * s].astype(np.uint32) << 16).view(np.float32)
                     out = array(self.reduced(exact.reshape(32, m * s), op, rt, 0), rt)
                 self.equal(out, want, rt)
