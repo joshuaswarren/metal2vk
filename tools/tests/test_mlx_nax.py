@@ -105,6 +105,14 @@ int m2v_any(int) AS("_Z13sub_group_anyi");
 int m2v_any(int x) { return exchange(x, [](const int* v) { return int(std::any_of(v, v + SG, [](int b) { return b != 0; })); }); }
 int m2v_all(int) AS("_Z13sub_group_alli");
 int m2v_all(int x) { return exchange(x, [](const int* v) { return int(std::all_of(v, v + SG, [](int b) { return b != 0; })); }); }
+typedef unsigned m2v_u4 __attribute__((vector_size(16)));
+m2v_u4 m2v_ballot(int) AS("_Z16sub_group_balloti");
+m2v_u4 m2v_ballot(int x) {
+  static_assert(SG == 32, "one word holds the votes");
+  return m2v_u4{exchange(unsigned(x != 0), [](const unsigned* v) { unsigned b = 0; for (unsigned i = 0; i < SG; i++) b |= v[i] << i; return b; }), 0, 0, 0};
+}
+unsigned m2v_popcount(unsigned) AS("_Z8popcountj");
+unsigned m2v_popcount(unsigned x) { return __builtin_popcount(x); }
 int m2v_isnan(float) AS("_Z5isnanf");
 int m2v_isnan(float x) { return std::isnan(x); }
 float m2v_fma(float, float, float) AS("_Z3fmafff");

@@ -235,24 +235,30 @@ METAL_FUNC simd_vote simd_active_threads_mask() { return simd_ballot(true); }
 struct m2v_op_add { template <typename T> static METAL_FUNC T of(T a, T b) { return (T)(a + b); } };
 struct m2v_op_max { template <typename T> static METAL_FUNC T of(T a, T b) { return max(a, b); } };
 struct m2v_op_min { template <typename T> static METAL_FUNC T of(T a, T b) { return min(a, b); } };
-template <typename OP, typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> m2v_quad(T x, uint2 run) {
-  const uint l = get_sub_group_local_id();
-  const uint near = m2v_runs(run, l ^ 1u) ? l ^ 1u : l;
-  const uint far = m2v_runs(run, l ^ 2u) ? l ^ 2u : m2v_runs(run, l ^ 3u) ? l ^ 3u : l;
+template <typename OP, typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> m2v_quad_fold(T x, uint l, uint near, uint far) {
   const T a = m2v_shuffle(x, near);
   if (near != l) x = OP::of(x, a);
   const T b = m2v_shuffle(x, far);
   if (far != l) x = OP::of(x, b);
   return x;
 }
-template <typename OP, typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> m2v_quad(V x, uint2 run) {
+template <typename OP, typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> m2v_quad_fold(V x, uint l, uint near, uint far) {
   V r;
-  for (int i = 0; i < m2v_count<V>::value; i++) r[i] = m2v_quad<OP>(x[i], run);
+  // clspv cannot index a private bfloat vector by a variable, so the loop must not survive
+#pragma clang loop unroll(full)
+  for (int i = 0; i < m2v_count<V>::value; i++) r[i] = m2v_quad_fold<OP>(x[i], l, near, far);
   return r;
 }
-template <typename T> METAL_FUNC T quad_sum(T x) { return m2v_quad<m2v_op_add>(x, m2v_running()); }
-template <typename T> METAL_FUNC T quad_max(T x) { return m2v_quad<m2v_op_max>(x, m2v_running()); }
-template <typename T> METAL_FUNC T quad_min(T x) { return m2v_quad<m2v_op_min>(x, m2v_running()); }
+template <typename OP, typename T> METAL_FUNC T m2v_quad(T x) {
+  const uint2 run = m2v_running();
+  const uint l = get_sub_group_local_id();
+  const uint near = m2v_runs(run, l ^ 1u) ? l ^ 1u : l;
+  const uint far = m2v_runs(run, l ^ 2u) ? l ^ 2u : m2v_runs(run, l ^ 3u) ? l ^ 3u : l;
+  return m2v_quad_fold<OP>(x, l, near, far);
+}
+template <typename T> METAL_FUNC T quad_sum(T x) { return m2v_quad<m2v_op_add>(x); }
+template <typename T> METAL_FUNC T quad_max(T x) { return m2v_quad<m2v_op_max>(x); }
+template <typename T> METAL_FUNC T quad_min(T x) { return m2v_quad<m2v_op_min>(x); }
 
 // ---- simdgroup_load / simdgroup_store (Metal 3): the Apple 8x8 fragment layout over any device or threadgroup pointer ----
 template <typename T, typename P> METAL_FUNC void simdgroup_load(simdgroup_matrix<T, 8, 8>& dst, P src, size_t ld) {
