@@ -4,7 +4,7 @@
   Layout     clang evaluates the sizes, the alignments and the member offsets for the SPIR target. A host fills these structs by
              Metal's rules, so a member at another offset is read wrong without any error. The expected numbers are written out
              here from the Metal specification's tables: a packed vector has the alignment of its element, and a vector of three
-             has the size of a vector of four. Needs CLANG.
+             has the size of a vector of four. Needs CLANG, version 20 or later.
   Extents    cases/static_extents.metal on this machine: one product through `extents<int, W, H>` and the same through dextents.
              Both must equal the reference and leave every element outside the destination alone. Needs CLANG and a C++ compiler.
   FrontDoor  tools/m2v-compile on that case gives spirv-val clean modules. Needs CLANG, OPT and CLSPV.
@@ -25,6 +25,7 @@ ROOT = HERE.parent.parent
 CASE = ROOT / "cases" / "static_extents.metal"
 sys.path.insert(0, str(HERE))
 import test_coopmat_epilogue as harness
+from test_coopmat_bf16_tile import real_bfloat
 
 SPIR = ["--target=spir", "-x", "cl", "-cl-std=clc++2021", "-Xclang", "-finclude-default-header", "-cl-ext=-__opencl_c_generic_address_space",
         "-w", "-fsyntax-only", f"-I{ROOT / 'include'}"]
@@ -45,6 +46,11 @@ def compiles(text):
 
 
 class Layout(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not real_bfloat():
+            raise unittest.SkipTest("bfloat is a real type, and an element of a constant vector is a constant, on clang 20+ only")
+
     def test_a_packed_vector_is_aligned_to_its_element(self):
         lines = []
         for ty, (size, align) in PACKED.items():
