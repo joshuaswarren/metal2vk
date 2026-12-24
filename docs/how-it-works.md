@@ -91,6 +91,42 @@ The pass acts only on this diagnostic, and only where clang locates it in the ke
 
 `cases/constant_struct_copy.metal` has the copies, and `tools/tests/test_constant_struct_copy.py` checks it.
 
+#### A conditional between two objects of one class
+
+Metal's `c ? a : b` has the value of the operand it picks. Kernels pick between a struct in device memory and one in thread memory:
+
+```metal
+const bfloat4 lo = (row < rows) ? *(const device bfloat4*)(x + k) : zero;
+```
+
+In C++ for OpenCL two operands of one class in different address spaces have no common type. A number or a builtin vector is read into a value first, and a class is not; the shim's `bfloat4` is a class. clang reports `incompatible operand types ('const __global bfloat4' and 'const __private bfloat4')` with the range of each operand.
+
+The same pass wraps them, in the same rounds. An operand whose type names an address space or `const` is an object, and it gets `m2v_constant_value()`; an operand that is already a value (`bfloat4(bfloat(0.0f))`) is left. Both are then values of the class, and only the one that is picked is read.
+
+The pass leaves a conditional between two classes, between pointers into two address spaces, and one that a macro writes: for that one clang gives the macro's call as the range of both operands, and there is no operand in the text to wrap.
+
+### bfloat as the Qwen4 and Inkling kernels write it
+
+| the kernel writes | what the translation does |
+|---|---|
+| `0.0bf`, a literal of type bfloat | clang has no such suffix. The driver rounds the decimal to the nearest bfloat, once, and writes its bits: `numeric_limits<bfloat>::from_bits(0x0000)`. Through a float literal the value would be rounded twice: `1.0039063bf` is nearer to 1.0078125 than to 1.0, and the float nearest to it is exactly between the two |
+| `bfloat4(bfloat(0.0f))`, one scalar for every element | a constructor of the shim's `bfloat2`, `bfloat3` and `bfloat4`. A vector argument still converts element by element |
+| `frag<bfloat>(lo, hi)` with `template <typename T> using frag = vec<T, 8>;` | Apple's `vec` is a class with constructors; the shim's alias names an OpenCL vector, which has none. The driver routes a call with two arguments or more through `m2v::mk`, as it does for `float4(...)`, also behind a namespace (`tfp::frag<bfloat>(lo, hi)`) and as a declaration (`const tfp::frag<bfloat> b0(lo, hi);`). `m2v::mk` takes the shim's bfloat vectors as arguments. A cast of one argument (`frag<float>(0)`) is left as it is: clang takes it |
+| `*reinterpret_cast<device const packed_ushort4*>(w + k)` | `packed_ushort4` and `packed_uint2` are aligned to their element, as in Metal, so the read is valid at any element |
+| `frexp(a, ex)` with `int ex`, `modf(a, whole)` | Metal gives the second result through a reference, OpenCL through a pointer. The shim has the reference overloads; `frexp(a, &ex)` stays OpenCL's |
+
+`cases/bfloat_forms.metal` has all of them, and `tools/tests/test_bfloat_forms.py` checks it.
+
+### A threadgroup array declared inside a block
+
+OpenCL allows a `__local` variable only at the top of a kernel. Metal allows a `threadgroup` variable in any block, and one declaration is one array, shared by every pass through the block. The driver moves each such declaration to the top of the kernel, which keeps exactly that array.
+
+The size may be written with a template argument in parentheses: `threadgroup float part[(NSG - 1) * 8 * 32];`. For `NSG = 1` that is an array of no elements, inside the branch that only `NSG > 1` takes. Metal accepts it; OpenCL has no array of no elements, also not in a branch that is never taken. The driver gives it one element. No index of the Metal array is valid, so nothing a valid kernel does reads or writes that element.
+
+A `threadgroup` variable with an initializer (`threadgroup uint is_last = 0u;`) is left as the error clang reports. Whether Metal stores the value once for the threadgroup or once in every thread that passes is not settled here, and the two need different code.
+
+`cases/threadgroup_block.metal` has both instances, and `tools/tests/test_threadgroup_block.py` checks them.
+
 ### simdgroup_matrix
 
 The type `simdgroup_matrix<T,8,8>` keeps Apple's per-lane fragment layout. It has two elements per lane. The row is `(lane>>4&1)*4 + (lane>>1&3)` and the first column is `(lane>>3&1)*4 + (lane&1)*2`. uzu reads and writes `thread_elements()` directly, so the layout has to match. The 8x8 `VK_KHR_cooperative_matrix` fragment of Honeykrisp has the same layout for the accumulator, A and B uses. The script `probes/layout-run.py` checks all 32 lanes. So `simdgroup_multiply_accumulate` lowers to one `OpCooperativeMatrixMulAddKHR` with no data movement beyond element access. Without cooperative matrix, define `M2V_NO_COOPMAT`. The shim then emulates the multiply with subgroup shuffles. On the 8x8 tile matmul that is 27x slower: 0.81 TFLOP/s with the cooperative matrix path, 0.03 TFLOP/s with shuffle emulation ([measurements.md](measurements.md)). The first README had stated about 30x a day before that table landed (2026-10-09, commit 1d71a7e).
