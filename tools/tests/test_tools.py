@@ -91,8 +91,6 @@ class GenShimExtras(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual((Path(tmp) / "include/m2v_vec_ctors.h").read_bytes(),
                              (ROOT / "include/m2v_vec_ctors.h").read_bytes())
-            # the committed MPP header is a full Vulkan emulation that intentionally
-            # outgrew the generator's stub; only vec_ctors stays drift-checked.
 
     def test_every_type_and_width_macro_is_emitted(self):
         header = (ROOT / "include/m2v_vec_ctors.h").read_text()

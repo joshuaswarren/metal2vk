@@ -159,11 +159,25 @@ struct sigmoid {
 
 // ---- dextents<I, R>: rank-R extents, all dynamic, (width, height, ...) ----
 template <typename I, int R> struct dextents {
+  using m2v_index = I;
   static constexpr int m2v_rank = R;
   I m2v_e[R];
   METAL_FUNC dextents() = default;
   template <typename... A> METAL_FUNC constexpr dextents(A... a) : m2v_e{(I)a...} {}
   METAL_FUNC I operator[](int i) const { return m2v_e[i]; }
+};
+
+// ---- extents<I, E0, E1, ...>: the extents written in the type (`extents<int32_t, 16, 16>()`). A tensor over them is the tensor
+// over the dextents of those values. Every extent has to be a number: a dynamic one would need a value this type does not hold. ----
+template <typename I, auto... E> struct extents {
+  static_assert(((((unsigned long)E) != dynamic_extent) && ...), "extents<I, E...>: a dynamic extent needs dextents");
+  using m2v_index = I;
+  static constexpr int m2v_rank = sizeof...(E);
+  METAL_FUNC constexpr extents() = default;
+  METAL_FUNC constexpr I operator[](int i) const {
+    const I e[] = {(I)E...};
+    return e[i];
+  }
 };
 
 // ---- tensor<T, dextents<I, R>, Tag>: a strided view over device/threadgroup memory.
@@ -192,8 +206,10 @@ struct tensor {
     else return 1;
   }
 
-  METAL_FUNC tensor slice(long long ox, long long oy) const {
-    tensor r;
+  // A slice has the extents that are left, so its type cannot be one with the extents written in it.
+  using m2v_slice = tensor<T, dextents<typename Ex::m2v_index, Ex::m2v_rank>, Tag>;
+  METAL_FUNC m2v_slice slice(long long ox, long long oy) const {
+    m2v_slice r;
     if constexpr (m2v_q4) {
       const long long e = ox * m2v_s0 + oy * m2v_s1;
       r.m2v_p = (T*)((unsigned char*)m2v_p + (e >> 1));
@@ -207,8 +223,8 @@ struct tensor {
     return r;
   }
   // slice<E0, E1>(x, y): the slice with static extents. dynamic_extent keeps what is left of that axis.
-  template <auto E0, auto E1> METAL_FUNC tensor slice(long long ox, long long oy) const {
-    tensor r = slice(ox, oy);
+  template <auto E0, auto E1> METAL_FUNC m2v_slice slice(long long ox, long long oy) const {
+    m2v_slice r = slice(ox, oy);
     if constexpr ((unsigned long)E0 != dynamic_extent) r.m2v_n0 = (long long)E0;
     if constexpr ((unsigned long)E1 != dynamic_extent) r.m2v_n1 = (long long)E1;
     return r;
@@ -912,5 +928,6 @@ struct convolution2d {
 namespace metal {
 using mpp::tensor_ops::tensor_inline;
 using mpp::tensor_ops::dextents;
+using mpp::tensor_ops::extents;
 using mpp::tensor_ops::tensor;
 }
