@@ -98,7 +98,8 @@ template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffl
 #else
 #define M2V_SIMD_RED_BF(NAME, BUILTIN) METAL_FUNC bfloat NAME(bfloat x) { return bfloat(BUILTIN((float)x)); }
 #endif
-#define M2V_SIMD_RED(NAME, BUILTIN)                                                                                    \
+// A third argument stands before the loop over a vector's elements.
+#define M2V_SIMD_RED(NAME, BUILTIN, ...)                                                                               \
   template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> NAME(T x) {                                      \
     static_assert(sizeof(T) <= 4, "simd reductions and scans on 64-bit types are not supported: the value would be truncated to 32 bits"); \
     using W = conditional_t<__is_integral(T), conditional_t<__is_signed(T), int, uint>, float>;                        \
@@ -107,6 +108,7 @@ template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffl
   M2V_SIMD_RED_BF(NAME, BUILTIN)                                                                                       \
   template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V) && !is_same_v<V, bfloat>, V> NAME(V x) {            \
     V r;                                                                                                               \
+    __VA_ARGS__                                                                                                        \
     for (int i = 0; i < m2v_count<V>::value; i++) r[i] = NAME(x[i]);                                                   \
     return r;                                                                                                          \
   }
@@ -160,9 +162,10 @@ template <bool OWN, typename T> METAL_FUNC T m2v_simd_prefix_product(T x) {
   }
   return r;
 }
-M2V_SIMD_RED(simd_product, m2v_simd_product)
-M2V_SIMD_RED(simd_prefix_inclusive_product, m2v_simd_prefix_product<true>)
-M2V_SIMD_RED(simd_prefix_exclusive_product, m2v_simd_prefix_product<false>)
+// Too long to be unrolled unasked, and clspv cannot index a private bfloat vector by a variable.
+M2V_SIMD_RED(simd_product, m2v_simd_product, _Pragma("clang loop unroll(full)"))
+M2V_SIMD_RED(simd_prefix_inclusive_product, m2v_simd_prefix_product<true>, _Pragma("clang loop unroll(full)"))
+M2V_SIMD_RED(simd_prefix_exclusive_product, m2v_simd_prefix_product<false>, _Pragma("clang loop unroll(full)"))
 M2V_SIMD_RED(simd_prefix_inclusive_sum, sub_group_scan_inclusive_add)
 M2V_SIMD_RED(simd_prefix_exclusive_sum, sub_group_scan_exclusive_add)
 
@@ -244,7 +247,7 @@ template <typename OP, typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T>
 }
 template <typename OP, typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> m2v_quad_fold(V x, uint l, uint near, uint far) {
   V r;
-  // clspv cannot index a private bfloat vector by a variable, so the loop must not survive
+  // the loop must not survive, as in the products above
 #pragma clang loop unroll(full)
   for (int i = 0; i < m2v_count<V>::value; i++) r[i] = m2v_quad_fold<OP>(x[i], l, near, far);
   return r;

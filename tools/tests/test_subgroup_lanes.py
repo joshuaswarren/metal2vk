@@ -39,7 +39,7 @@ from test_layouts import BF16_NARROWING, require_spir_bfloat
 # backend joins the calls at the end of two branches into one, and a shuffle that only some lanes reach would go unseen.
 DECLS = "".join(f"__attribute__((nomerge)) {f};\n" for f in (
     "uint sub_group_shuffle(uint, uint)", "float sub_group_shuffle(float, uint)", "uint sub_group_shuffle_xor(uint, uint)",
-    "uint sub_group_broadcast(uint, uint)", "uint sub_group_broadcast_first(uint)"))
+    "float sub_group_shuffle_xor(float, uint)", "uint sub_group_broadcast(uint, uint)", "uint sub_group_broadcast_first(uint)"))
 
 DRIVER = BF16_NARROWING + r"""
 #include <condition_variable>
@@ -53,9 +53,10 @@ typedef unsigned uint;
 struct LaneArgs { uint rows, first, cols; };
 struct BitRow { uint word[6]; };
 struct MoveRow { uint word[12]; };
+struct FoldRow { uint word[16]; };
 extern "C" void simd_bit_rows(const uint* x, BitRow* out, const LaneArgs* p, uint row, uint lane);
 extern "C" void simd_bfloat_moves(const unsigned short* x, MoveRow* out, const LaneArgs* p, uint row, uint lane);
-extern "C" void simd_fold_rows(const uint* x, MoveRow* out, const LaneArgs* p, uint row, uint lane);
+extern "C" void simd_fold_rows(const uint* x, FoldRow* out, const LaneArgs* p, uint row, uint lane);
 
 // A simdgroup is one thread per lane. An operation is a meeting: a lane leaves its operand and waits until every lane that
 // is still running has left one too. A lane that has returned is inactive, and nobody waits for it.
@@ -101,14 +102,11 @@ static uint from(const Seats& s, uint l) {
 uint get_sub_group_size() { return size; }
 uint get_sub_group_local_id() { return lane; }
 uint sub_group_shuffle(uint v, uint l) { return from(meet(CALL, v), l); }
-float sub_group_shuffle(float v, uint l) {
-  uint bits;
-  std::memcpy(&bits, &v, 4);
-  bits = from(meet(CALL, bits), l);
-  std::memcpy(&v, &bits, 4);
-  return v;
-}
 uint sub_group_shuffle_xor(uint v, uint mask) { return from(meet(CALL, v), lane ^ mask); }
+static uint bits_of(float v) { uint b; std::memcpy(&b, &v, 4); return b; }
+static float float_of(uint b) { float v; std::memcpy(&v, &b, 4); return v; }
+float sub_group_shuffle(float v, uint l) { return float_of(from(meet(CALL, bits_of(v)), l)); }
+float sub_group_shuffle_xor(float v, uint mask) { return float_of(from(meet(CALL, bits_of(v)), lane ^ mask)); }
 typedef uint uint4 __attribute__((vector_size(16)));
 uint4 sub_group_ballot(int pred) {
   const Seats s = meet(CALL, pred != 0);
@@ -147,14 +145,14 @@ int main(int, char** argv) {
   std::vector<uint> x(p.rows * p.cols);
   if (fread(x.data(), 4, x.size(), stdin) != x.size()) return 2;
   std::vector<unsigned short> half(x.begin(), x.end());
-  std::vector<uint> out(kernel == BITS ? p.rows * 6 : p.rows * p.cols * 12, 0xDEADBEEFu);
+  std::vector<uint> out(kernel == BITS ? p.rows * 6 : p.rows * p.cols * (kernel == MOVES ? 12 : 16), 0xDEADBEEFu);
   for (uint row = 0; row <= p.rows; row++) {  // one simdgroup past the last row
     running = size;
     std::vector<std::thread> lanes;
     for (uint l = 0; l < size; l++) lanes.emplace_back([&, row, l] {
       lane = l;
       if (kernel == MOVES) simd_bfloat_moves(half.data(), (MoveRow*)out.data(), &p, row, l);
-      else if (kernel == FOLDS) simd_fold_rows(x.data(), (MoveRow*)out.data(), &p, row, l);
+      else if (kernel == FOLDS) simd_fold_rows(x.data(), (FoldRow*)out.data(), &p, row, l);
       else simd_bit_rows(x.data(), (BitRow*)out.data(), &p, row, l);
       std::lock_guard<std::mutex> lock(m);
       if (--running && waiting == running) conclude();
@@ -242,6 +240,10 @@ def fold_reference(row, first):
     def product(vals):
         return functools.reduce(lambda a, b: a * b & M32, vals, 1)
     run = {first + i: v for i, v in enumerate(row) if v != GONE}
+
+    def factors(lanes):  # the products of the bfloat4 over some lanes, as two words
+        f = [math.prod((2.0 if v & 16 else 1.0, -1.0 if v & 32 else 1.0, 1.0, 0.5 if v & 64 else 1.0)[e] for v in lanes) for e in range(4)]
+        return [bf(f[0]) | bf(f[1]) << 16, bf(f[2]) | bf(f[3]) << 16]
     odd = functools.reduce(operator.xor, run.values(), 0)
     high = functools.reduce(operator.xor, (v * 0x9E3779B9 & M32 for v in run.values()), 0)
     out = []
@@ -256,7 +258,8 @@ def fold_reference(row, first):
                     product(v | 1 for k, v in run.items() if k < lane),
                     sum(quad.values()) & M32, max(quad.values()), min(quad.values()),
                     bf(total) << 16, bf(total) | bf(minus) << 16, bf(len(quad)) | bf(sum(k & 3 for k in quad)) << 16,
-                    odd, odd ^ (high << 7 & M32 | high >> 25), odd & 0xFFFF | bf(max(small)) << 16])
+                    odd, odd ^ (high << 7 & M32 | high >> 25), odd & 0xFFFF | bf(max(small)) << 16,
+                    *factors(run.values()), *factors([v for k, v in run.items() if k <= lane])])
     return out
 
 
@@ -279,7 +282,7 @@ class Shim(unittest.TestCase):
         r = subprocess.run([str(self.exe), str(kernel), str(len(rows)), str(first), str(cols), str(size)], input=raw,
                            capture_output=True, timeout=300, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
-        words, width = [int(w, 16) for w in r.stdout.split()], 6 if kernel == BITS else 12
+        words, width = [int(w, 16) for w in r.stdout.split()], {BITS: 6, MOVES: 12, FOLDS: 16}[kernel]
         return [words[i:i + width] for i in range(0, len(words), width)]
 
     def test_bitwise_reductions_skip_inactive_lanes(self):
@@ -297,7 +300,7 @@ class Shim(unittest.TestCase):
             for i, row in enumerate(rows):
                 for k, want in enumerate(fold_reference(row, first)):
                     with self.subTest(size=size, first=first, cols=cols, row=i, lane=first + k):
-                        self.assertEqual([f"{w:08x}" for w in out[i * cols + k]], [f"{w:08x}" for w in want or [0xDEADBEEF] * 12])
+                        self.assertEqual([f"{w:08x}" for w in out[i * cols + k]], [f"{w:08x}" for w in want or [0xDEADBEEF] * 16])
 
     def test_bfloat_moves_keep_every_bit(self):
         rng = random.Random(7)

@@ -79,9 +79,13 @@ kernel void simd_bfloat_moves(device const ushort* x [[buffer(0)]],
   out[row * p.cols + lane] = r;
 }
 
+struct FoldRow {
+  uint word[16];
+};
+
 // One FoldRow per lane that runs. A lane whose value is all ones returns first, so any set of lanes can be missing, also inside a quad.
 kernel void simd_fold_rows(device const uint* x [[buffer(0)]],
-                           device MoveRow* out [[buffer(1)]],
+                           device FoldRow* out [[buffer(1)]],
                            constant LaneArgs& p [[buffer(2)]],
                            uint row [[threadgroup_position_in_grid]],
                            uint lane [[thread_index_in_simdgroup]]) {
@@ -89,7 +93,7 @@ kernel void simd_fold_rows(device const uint* x [[buffer(0)]],
   const uint at = row * p.cols + (lane - p.first);
   const uint v = x[at];
   if (v == 0xFFFFFFFFu) return;
-  MoveRow r;
+  FoldRow r;
   const uint factor = v | 1u;  // odd, so no product of them is 0 modulo 2^32
   r.word[0] = simd_product(factor);
   r.word[1] = simd_prefix_inclusive_product(factor);
@@ -106,5 +110,12 @@ kernel void simd_fold_rows(device const uint* x [[buffer(0)]],
   const uint2 wide = as_type<uint2>(__metal_simd_xor(as_type<ulong>(uint2(v, v * 0x9E3779B9u))));
   r.word[10] = wide.x ^ (wide.y << 7 | wide.y >> 25);
   r.word[11] = uint(__metal_simd_xor(ushort(v))) | uint(as_type<ushort>(quad_max(bfloat(small)))) << 16;
+  // powers of two and signs: exact in bfloat, and at most 2^64
+  const bfloat4 f(bfloat(v & 16u ? 2.0f : 1.0f), bfloat(v & 32u ? -1.0f : 1.0f), bfloat(1.0f), bfloat(v & 64u ? 0.5f : 1.0f));
+  const bfloat4 whole = simd_product(f), upto = simd_prefix_inclusive_product(f);
+  r.word[12] = two(whole[0], whole[1]);
+  r.word[13] = two(whole[2], whole[3]);
+  r.word[14] = two(upto[0], upto[1]);
+  r.word[15] = two(upto[2], upto[3]);
   out[at] = r;
 }
