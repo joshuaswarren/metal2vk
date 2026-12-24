@@ -86,6 +86,13 @@ template <typename T> struct remove_addrspace<__local T> { using type = T; };
 template <typename T> struct remove_addrspace<__constant T> { using type = T; };
 template <typename T> struct remove_addrspace<__private T> { using type = T; };
 template <typename T> using remove_addrspace_t = typename remove_addrspace<T>::type;
+// The value of an object, whichever address space holds it. Metal copies a struct out of `constant` memory; here the
+// implicit copy constructor takes a reference to private memory, which a reference to __constant memory does not
+// convert to, so the object's bytes are read instead. The sweep driver puts the call where clang reports that copy
+// (sweep/constant_copy.py). The second overload is the plain copy, for a template whose one line holds an object of
+// either kind. T is then deduced with the object's address space, which the value does not have.
+template <typename T> METAL_FUNC T m2v_constant_value(const __constant T& x) { return __builtin_bit_cast(T, x); }
+template <typename T> METAL_FUNC remove_addrspace_t<T> m2v_constant_value(const T& x) { return x; }
 template <typename T> struct remove_cv<volatile T> { using type = T; };
 template <typename T> using remove_cv_t = typename remove_cv<T>::type;
 // Non-deduced spelling of T (a driver pass wraps a spelled parameter when a sibling `thread T*` parameter already
