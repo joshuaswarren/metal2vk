@@ -65,6 +65,8 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_coherent_device.py -v
           python3 -m unittest discover -s tools/tests -p test_signbit.py -v
           python3 -m unittest discover -s tools/tests -p test_constant_struct_copy.py -v
+          python3 -m unittest discover -s tools/tests -p test_bfloat_forms.py -v
+          python3 -m unittest discover -s tools/tests -p test_threadgroup_block.py -v
       - name: MLX elementwise source rewrites (the layers that compile run in the mlx-core job)
         run: python3 -m unittest discover -s tools/tests -p test_mlx_elementwise.py -v
       - name: Host tools CPU-only tests
@@ -157,6 +159,8 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_coherent_device.py -v
           python3 -m unittest discover -s tools/tests -p test_signbit.py -v
           python3 -m unittest discover -s tools/tests -p test_constant_struct_copy.py -v
+          python3 -m unittest discover -s tools/tests -p test_bfloat_forms.py -v
+          python3 -m unittest discover -s tools/tests -p test_threadgroup_block.py -v
       - name: Host-joined sources in the sweep's inventory
         env:
           M2V_REQUIRE_E2E: 1  # a missing clang fails here instead of skipping

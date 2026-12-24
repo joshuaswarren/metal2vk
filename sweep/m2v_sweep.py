@@ -32,7 +32,7 @@ naming the chain; the joined text is in OUTDIR/joined. A file that some host emb
 
 Struct copies out of `constant` memory: Metal copies `constant Args& a` into a by-value parameter or a local; C++ for OpenCL has no copy
 constructor for that. When clang reports such a copy, the generated text is compiled again with the expression wrapped in the shim's
-m2v_constant_value() (constant_copy.py).
+m2v_constant_value() (constant_copy.py). The same for a conditional between two objects of one class in different address spaces.
 
 Usage: m2v_sweep.py OUTDIR [--set uzu|tf|all] [--dir PATH]... [--jobs N] [--limit N] [--only SUBSTR] [--no-spv] [--no-join] [--tag NAME]
 env:   UZU_ROOT (uzu checkout), TF_ROOT (TensorFold checkout), CLANG (default clang-19), CLSPV (patched clspv; spv/val skipped if absent),
@@ -309,6 +309,7 @@ def vec_ctor_calls(text):
     - `NAME(x)` for aliases declared as `using NAME = vec<...>` in the same text.
     - `NAME<T>(x, y)` for alias templates (`template <typename T> using frag = vec<T, 8>;`), also behind a namespace
       (`tfp::frag<bfloat>(lo, hi)`): Apple's vec is a class with constructors, this alias names a vector without any.
+      Only a call with two arguments or more: `frag<float>(0)` is a cast that clang takes as it is.
     - `static_cast<floatN>(x)` / `static_cast<vec<...> >(x)` / alias static_casts (single argument by construction).
     A `vec<...>(` preceded by the `operator` keyword is a conversion-operator DECLARATION (MLX's complex.h
     `operator vec<T, 2>() const`), not a call; rewriting it would make the declaration ill-formed, so it stays."""
@@ -326,9 +327,30 @@ def vec_ctor_calls(text):
     return text
 
 
+def argument_count(args):
+    """How many arguments the text between a call's parentheses holds: its commas outside (), [] and {}, plus one. `<` is not read as a
+    bracket, since an argument may compare (`(r0 < rows) ? a : b`); so a comma between template arguments counts as well, and
+    `f(g<int, 2>())` reads as two. Empty text is no argument."""
+    depth = count = 0
+    for ch in args:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            count += 1
+    return count + 1 if args.strip() else 0
+
+
+# `frag<float> (&acc)[TM][2]`, `frag<float> (*rows)[2]`: a reference or a pointer to an array, where the parenthesis belongs to the name
+ARRAY_DECLARATOR = re.compile(r"\s*\(\s*(?:&|\*\s*\w+\s*\)\s*[\[(])")
+
+
 def alias_template_ctor_calls(text, name):
-    """`NAME<args>(` and `ns::NAME<args>(` -> `m2v::mk<NAME<args> >(` for one alias template of a vector. The template arguments are
-    read to their closing `>`; a name that is not followed by `<args>(` is a type in a declaration and stays."""
+    """`NAME<args>(x, y)` and `ns::NAME<args>(x, y)` -> `m2v::mk<NAME<args> >(x, y)` for one alias template of a vector. The template
+    arguments are read to their closing `>`; a name that is not followed by `<args>(` is a type in a declaration and stays, and so does
+    one whose parenthesis opens a declarator (`thread frag<float> (&acc)[TM][2]`, a parameter of TensorFold's NAX helpers). A call
+    with one argument stays too: it is a cast, which clang takes for a scalar, and the kernels that compile today have many."""
     out, pos = [], 0
     for m in re.finditer(r"(?:\b[A-Za-z_]\w*\s*::\s*)*\b%s\s*<" % re.escape(name), text):
         if m.start() < pos:
@@ -338,7 +360,10 @@ def alias_template_ctor_calls(text, name):
             continue
         paren = re.match(r"\s*\(", text[gt + 1:])
         before = text[:m.start()].rstrip()
-        if not paren or before.endswith(("operator", "m2v::mk<")):
+        if not paren or before.endswith(("operator", "m2v::mk<")) or ARRAY_DECLARATOR.match(text, gt + 1):
+            continue
+        close = balanced(text, gt + paren.end())
+        if close < 0 or argument_count(text[gt + 1 + paren.end():close]) < 2:
             continue
         out.append(text[pos:m.start()] + "m2v::mk<" + text[m.start():gt + 1] + " >(")
         pos = gt + 1 + paren.end()
@@ -385,7 +410,8 @@ def vec_declarations(text):
     text = VEC_PAREN_DECL.sub(rewrite, text)
     for n in sorted(set(VEC_ALIAS_DECL.findall(text))):
         decl = re.compile(r"(?m)^([ \t]*(?:const )?)((?:[A-Za-z_]\w*::)*%s<[\w:, ]*>) (\w+)(\((?:[^();]|\([^();]*\))*\));" % re.escape(n))
-        text = decl.sub(rewrite, text)
+        # one argument is an initializer that clang takes as it is (`frag<float> s(0.0f);`)
+        text = decl.sub(lambda m: rewrite(m) if argument_count(m[4][1:-1]) >= 2 else m[0], text)
     return text
 
 

@@ -141,8 +141,28 @@ class Constructors(unittest.TestCase):
 
     def test_the_namespace_stays_with_the_name(self):
         self.assertEqual(routed("x = tfp::frag<bfloat>(v0, v1);\n"), "x = m2v::mk<tfp::frag<bfloat> >(v0, v1);\n")
-        self.assertEqual(routed("x = a::b :: frag <T> (v);\n"), "x = m2v::mk<a::b :: frag <T> >(v);\n")
-        self.assertEqual(routed("t[i] = tfp::frag<float>(0.0f);\n"), "t[i] = m2v::mk<tfp::frag<float> >(0.0f);\n")
+        self.assertEqual(routed("x = a::b :: frag <T> (v, w);\n"), "x = m2v::mk<a::b :: frag <T> >(v, w);\n")
+        self.assertEqual(routed("fa = tfp::frag<bfloat>(v0, bfloat4(bfloat(0.0f)));\n"), "fa = m2v::mk<tfp::frag<bfloat> >(v0, bfloat4(bfloat(0.0f)));\n")
+
+    def test_a_cast_of_one_argument_stays(self):
+        # clang takes these as they are, and the kernels that compile today are full of them: their text must not change
+        for text in ("t[i] = tfp::frag<float>(0.0f);\n", "acc[i][0] = frag<float>(0);\n", "c = (frag<float>(0.0f) + c) + d;\n",
+                     "  frag<float> s[2] = {frag<float>(0), frag<float>(0)};\n", "x = frag<float>(f(a, b));\n", "x = frag<float>();\n",
+                     "  frag<float> s(0.0f);\n", "  const tfp::frag<float> s(f(a, b));\n"):
+            with self.subTest(text):
+                self.assertEqual(routed(text), text)
+
+    def test_arguments_are_counted_outside_brackets(self):
+        for args, count in (("", 0), (" ", 0), ("a", 1), ("a, b", 2), ("f(a, b)", 1), ("f(a, b), c", 2), ("t[i, j]", 1), ("S{1, 2}, 3", 2),
+                            # a comparison is not a bracket, so neither is a template argument list
+                            ("(r0 < rows) ? a : b, (r1 < rows) ? c : d", 2), ("a < b ? x : y, z", 2), ("g<int, 2>()", 2)):
+            with self.subTest(args):
+                self.assertEqual(m2v_sweep.argument_count(args), count)
+
+    def test_arguments_that_compare_are_two_arguments(self):
+        # the shape of TensorFold's fp8 kernels: each half is a conditional
+        text = "fa = tfp::frag<bfloat>(\n    (r0 < rows) ? *p0 : zero,\n    (r1 < rows) ? *p1 : zero);\n"
+        self.assertEqual(routed(text), text.replace("tfp::frag<bfloat>(", "m2v::mk<tfp::frag<bfloat> >("))
 
     def test_a_cast_over_two_lines(self):
         self.assertEqual(routed("fa = tfp::frag<bfloat>(\n    lo, hi);\n"), "fa = m2v::mk<tfp::frag<bfloat> >(\n    lo, hi);\n")
@@ -153,7 +173,7 @@ class Constructors(unittest.TestCase):
     def test_a_declaration_with_arguments_becomes_an_initializer(self):
         self.assertEqual(routed("  const tfp::frag<bfloat> b0(unpack(t0[k]), unpack(t1[k]));\n"),
                          "  const tfp::frag<bfloat> b0 = m2v::mk<tfp::frag<bfloat> >(unpack(t0[k]), unpack(t1[k]));\n")
-        self.assertEqual(routed("  frag<float> s(0.0f);\n"), "  frag<float> s = m2v::mk<frag<float> >(0.0f);\n")
+        self.assertEqual(routed("  frag<float> s(lo, hi);\n"), "  frag<float> s = m2v::mk<frag<float> >(lo, hi);\n")
 
     def test_a_type_stays(self):
         for text in ("inline void put(thread const tfp::frag<float>& f, device float* p);\n",     # a parameter
@@ -163,9 +183,20 @@ class Constructors(unittest.TestCase):
                      "  frag<float> pick(Row r);\n",
                      "struct W { operator frag<float>() const; };\n",                             # a conversion operator
                      "  thread tfp::frag<float>* tot_lo;\n",
-                     "  tfp::frag<float> tot[1];\n"):
+                     "  tfp::frag<float> tot[1];\n",
+                     # a reference and a pointer to an array: the parenthesis belongs to the name (TensorFold's k_loop helpers)
+                     "inline void k_loop(thread frag<float> (&acc)[TM][2], const device bfloat* x);\n",
+                     "inline void k_loop(thread frag<float>(&acc)[2], int k);\n",
+                     "inline void rows(thread tfp::frag<float> (*acc)[2], int k);\n",
+                     "  frag<float> (*make)(float) = nullptr;\n"):
             with self.subTest(text):
                 self.assertEqual(routed(text), text)
+
+    def test_an_argument_that_starts_with_a_star_is_an_argument(self):
+        self.assertEqual(routed("f = frag<bfloat>(*(const threadgroup bfloat4*)q, *(const threadgroup bfloat4*)(q + 8 * ld));\n"),
+                         "f = m2v::mk<frag<bfloat> >(*(const threadgroup bfloat4*)q, *(const threadgroup bfloat4*)(q + 8 * ld));\n")
+        self.assertEqual(routed("f = frag<float>(*lo, *hi);\n"), "f = m2v::mk<frag<float> >(*lo, *hi);\n")
+        self.assertEqual(routed("f = frag<float>(*lo, *hi)[0] + g;\n"), "f = m2v::mk<frag<float> >(*lo, *hi)[0] + g;\n")
 
     def test_another_name_is_not_the_alias(self):
         for text in ("x = refrag<bfloat>(a, b);\n", "x = frag2<bfloat>(a, b);\n", "x = other<frag<bfloat> >(a, b);\n"):

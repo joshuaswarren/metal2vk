@@ -91,6 +91,8 @@ template <typename T> using remove_addrspace_t = typename remove_addrspace<T>::t
 // convert to, so the object's bytes are read instead. The sweep driver puts the call where clang reports that copy
 // (sweep/constant_copy.py). The second overload is the plain copy, for a template whose one line holds an object of
 // either kind. T is then deduced with the object's address space, which the value does not have.
+// The driver also gives a conditional its operands this way (`c ? *device_ptr : thread_object`): two objects of one
+// class in different address spaces have no common type here, and their two values have.
 template <typename T> METAL_FUNC T m2v_constant_value(const __constant T& x) { return __builtin_bit_cast(T, x); }
 template <typename T> METAL_FUNC remove_addrspace_t<T> m2v_constant_value(const T& x) { return x; }
 template <typename T> struct remove_cv<volatile T> { using type = T; };
