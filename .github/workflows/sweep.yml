@@ -38,6 +38,13 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy spirv-tools glslang-tools
       - name: Coverage gate CPU-only tests
         run: python3 -m unittest discover -s sweep/tests -p test_coverage.py -v
+      - name: Every tracked test file is run by a workflow
+        run: python3 -m unittest discover -s sweep/tests -p test_ci_wiring.py -v
+      - name: Bench reference and comparison-table tests (the mlx cross-checks skip without mlx)
+        run: |
+          python3 -m unittest discover -s bench/mlx-muse -p 'test_*.py' -v
+          python3 -m unittest discover -s bench/mlx-qmv -p 'test_*.py' -v
+          python3 -m unittest discover -s bench/native-metal -p 'test_*.py' -v
       - name: Host-joined source tests (the inventory layer skips without a clang)
         run: python3 -m unittest discover -s sweep/tests -p test_host_join.py -v
       - name: clspv apply-script tests
