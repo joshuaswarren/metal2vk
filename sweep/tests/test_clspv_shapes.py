@@ -182,6 +182,28 @@ class VectorsText(unittest.TestCase):
             self.assertEqual(len(want), 7)
             self.assertEqual(addresses(out, a, b), want)
 
+    MIXED_GEP = '''%"struct.metal::bfloat4" = type { i16, i16, i16, i16 }
+@tg = internal addrspace(3) global [4 x %"struct.metal::bfloat4"] zeroinitializer
+
+define void @k(i64 %index) {
+entry:
+  %p = getelementptr [4 x %"struct.metal::bfloat4"], ptr addrspace(3) @tg, i64 0, i64 %index, i32 2
+  %v = load i16, ptr addrspace(3) %p, align 2
+  ret void
+}
+'''
+
+    def test_mixed_width_gep_keeps_the_element_indexs_type(self):
+        """w12 on f8da897d: an array GEP with an i64 element index and an i32 struct-field
+        selector came out as mul i32 %index, 4 — ill-typed IR. The mul, the field add and the
+        scalar GEP's index carry the element index's own type."""
+        out, n = vectors.rewrite(self.MIXED_GEP)
+        self.assertEqual(n, 1)
+        self.assertIn("%p.scalar = mul i64 %index, 4", out)
+        self.assertIn("%p.scalar.field = add i64 %p.scalar, 2", out)
+        self.assertIn("%p = getelementptr i16, ptr addrspace(3) @tg, i64 %p.scalar.field", out)
+        self.assertNotIn("mul i32 %index", out)
+        self.assertNotIn("add i32 %p.scalar", out)
     def test_only_the_shims_vectors_in_threadgroup_memory_change(self):
         out, _ = vectors.rewrite(VECTORS)
         self.assertIn("@k.tg = internal addrspace(3) global [256 x i16] undef, align 2", out)

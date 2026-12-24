@@ -74,7 +74,11 @@ def rewrite_struct(text, name, scalar, n):
 
     def instruction(m):
         i, field = index(m)
-        pad, res, ty = m["pad"], m["res"], m["idx"].split()[0] if not m["array"] else m["idx"].split(", ")[-1].split()[0]
+        # The mul keeps the element index's own type: the last index of an array GEP is the
+        # struct-field selector and may be narrower (i64 element index, i32 field) — taking its
+        # type produced mul i32 %index on an i64 value (w12 on f8da897d).
+        raw = m["idx"].split(", ")
+        pad, res, ty = m["pad"], m["res"], raw[1 if m["array"] and len(raw) > 1 else 0].split()[0]
         base = f"{pad}{res} = getelementptr {m['flags']}{scalar}, ptr addrspace(3) {m['base']}, {ty} "
         if re.fullmatch(r"-?\d+", i):
             return base + str(int(i) * n + field)
