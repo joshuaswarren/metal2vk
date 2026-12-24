@@ -92,6 +92,14 @@ class OverflowText(unittest.TestCase):
                 self.assertNotEqual(text, CHECK)
                 self.assertEqual(overflow.rewrite(text), (text, 0))
 
+    def test_a_name_the_module_has_is_not_given_again(self):
+        text = CHECK.replace("%9", "%mulhi.0")
+        out, n = overflow.rewrite(text)
+        self.assertEqual(n, 2)
+        names = re.findall(r"^  (%\S+) = ", out, re.M)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertIn("  %4 = icmp ne i32 %mulhi_.0, 0\n", out)
+
     def test_values_of_another_function_are_not_read(self):
         text = CHECK + "\ndefine void @g(i64 %x, ptr addrspace(1) %o) {\n  %4 = icmp ugt i64 %3, 4294967295\n  ret void\n}\n"
         out, n = overflow.rewrite(text)
@@ -189,6 +197,11 @@ class VectorsText(unittest.TestCase):
         self.assertEqual(n, 1)  # the bfloat3 array still changes
         self.assertIn('@k.tg = internal addrspace(3) global [64 x %"struct.metal::bfloat4"] undef, align 2', out)
         self.assertIn('%1 = getelementptr inbounds nuw %"struct.metal::bfloat4", ptr addrspace(3) @k.tg, i32 %a', out)
+
+    def test_a_module_with_the_names_the_pass_gives_stays(self):
+        text = VECTORS.replace("%q", "%gep1.scalar")
+        self.assertNotEqual(text, VECTORS)
+        self.assertEqual(vectors.rewrite(text), (text, 0))
 
     def test_a_module_without_such_an_array_stays(self):
         text = VECTORS.replace("addrspace(3)", "addrspace(1)")

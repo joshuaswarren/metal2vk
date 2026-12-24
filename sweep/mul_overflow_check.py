@@ -26,8 +26,8 @@ CHECKS = {("ugt", 2**32 - 1): "ne", ("uge", 2**32): "ne", ("ult", 2**32): "eq", 
 DECL = "declare spir_func i32 @_Z6mul_hijj(i32, i32) nounwind willreturn memory(none)"
 
 
-def rewrite_function(lines, first):
-    """The lines of one function with its checks rewritten, and how many there were. `first` numbers the new values."""
+def rewrite_function(lines, new, first):
+    """The lines of one function with its checks rewritten, and how many there were. The new values are %<new>.<first> and up."""
     zext, mul = {}, {}
     for ln in lines:
         if m := ZEXT.match(ln):
@@ -52,27 +52,30 @@ def rewrite_function(lines, first):
         args = []
         for i, (ty, v) in enumerate(factors):
             if ty != "i32":
-                wide = f"%mulhi.{first + n}.{i}"
+                wide = f"%{new}.{first + n}.{i}"
                 out.append(f"{pad}{wide} = zext {ty} {v} to i32")
                 v = wide
             # an i32 constant is printed signed
             args.append(f"i32 {int(v) - 2**32 if v.isdigit() and int(v) >= 2**31 else v}")
-        out.append(f"{pad}%mulhi.{first + n} = call spir_func i32 @_Z6mul_hijj({', '.join(args)})")
-        out.append(f"{pad}{name} = icmp {pred} i32 %mulhi.{first + n}, 0{rest}")
+        out.append(f"{pad}%{new}.{first + n} = call spir_func i32 @_Z6mul_hijj({', '.join(args)})")
+        out.append(f"{pad}{name} = icmp {pred} i32 %{new}.{first + n}, 0{rest}")
         n += 1
     return out, n
 
 
 def rewrite(text):
     out, body, count = [], None, 0
+    name = "mulhi"
+    while f"%{name}." in text:  # the module has values of that name
+        name += "_"
     for ln in text.split("\n"):
         if body is None:
             out.append(ln)
             if ln.startswith("define ") and ln.rstrip().endswith("{"):
                 body = []
         elif ln == "}":
-            new, n = rewrite_function(body, count)
-            out += new + [ln]
+            lines, n = rewrite_function(body, name, count)
+            out += [*lines, ln]
             count += n
             body = None
         else:

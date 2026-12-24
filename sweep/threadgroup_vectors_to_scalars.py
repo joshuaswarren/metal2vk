@@ -99,6 +99,8 @@ def rewrite_struct(text, name, scalar, n):
 
 def rewrite(text):
     count = 0
+    if re.search(r"%[^\s,()]*\.(?:scalar|field)\b", text):  # the names this pass gives
+        return text, 0
     for name, (scalar, n) in vector_structs(text).items():
         try:
             text, k = rewrite_struct(text, name, scalar, n)
