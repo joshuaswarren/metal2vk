@@ -4,7 +4,7 @@
   Layout     clang evaluates the sizes, the alignments and the member offsets for the SPIR target. A host fills these structs by
              Metal's rules, so a member at another offset is read wrong without any error. The expected numbers are written out
              here from the Metal specification's tables: a packed vector has the alignment of its element, and a vector of three
-             has the size of a vector of four. Needs CLANG, version 20 or later.
+             has the size of a vector of four. Needs CLANG, version 22 or later.
   Extents    cases/static_extents.metal on this machine: one product through `extents<int, W, H>` and the same through dextents.
              Both must equal the reference and leave every element outside the destination alone. Needs CLANG and a C++ compiler.
   FrontDoor  tools/m2v-compile on that case gives spirv-val clean modules. Needs CLANG, OPT and CLSPV.
@@ -25,7 +25,6 @@ ROOT = HERE.parent.parent
 CASE = ROOT / "cases" / "static_extents.metal"
 sys.path.insert(0, str(HERE))
 import test_coopmat_epilogue as harness
-from test_coopmat_bf16_tile import real_bfloat
 
 SPIR = ["--target=spir", "-x", "cl", "-cl-std=clc++2021", "-Xclang", "-finclude-default-header", "-cl-ext=-__opencl_c_generic_address_space",
         "-w", "-fsyntax-only", f"-I{ROOT / 'include'}"]
@@ -38,18 +37,31 @@ SIZES = {"bfloat": 2, "bfloat2": 4, "bfloat3": 8, "bfloat4": 8, "half2": 4, "hal
 
 
 def compiles(text):
+    return parses("#include <metal_stdlib>\nusing namespace metal;\n" + text)
+
+
+def parses(text):
     with tempfile.TemporaryDirectory() as td:
         src = pathlib.Path(td) / "k.cl"
-        src.write_text("#include <metal_stdlib>\nusing namespace metal;\n" + text)
+        src.write_text(text)
         r = subprocess.run([harness.tool("CLANG", "clang"), *SPIR, str(src)], capture_output=True, text=True, timeout=300, check=False)
     return r.returncode == 0, r.stderr
+
+
+def require_spir_bfloat():
+    """Skip, or fail under M2V_REQUIRE_E2E, on a clang without __bf16 for the SPIR target or without constant vector elements. It is asked
+    without the shim, so that a broken shim fails the checks and does not skip them."""
+    ok, err = parses("typedef __bf16 b;\nconstant constexpr uint2 V = {1u, 2u};\nstatic_assert(V.y == 2u && sizeof(b) == 2);")
+    if not ok:
+        if os.environ.get("M2V_REQUIRE_E2E"):
+            raise AssertionError(err)
+        raise unittest.SkipTest("this clang has no __bf16 for SPIR, or no constant vector elements (clang 22 has both)")
 
 
 class Layout(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not real_bfloat():
-            raise unittest.SkipTest("bfloat is a real type, and an element of a constant vector is a constant, on clang 20+ only")
+        require_spir_bfloat()
 
     def test_a_packed_vector_is_aligned_to_its_element(self):
         lines = []

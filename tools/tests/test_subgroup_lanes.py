@@ -33,6 +33,7 @@ ROOT = HERE.parent.parent
 CASE = ROOT / "cases" / "subgroup_lanes.metal"
 sys.path.insert(0, str(HERE))
 import test_coopmat_epilogue as harness
+from test_layouts import require_spir_bfloat
 
 # clang predeclares these for SPIR targets only, and the shim's templates look them up where they are defined. Without nomerge the x86
 # backend joins the calls at the end of two branches into one, and a shuffle that only some lanes reach would go unseen.
@@ -262,6 +263,7 @@ print(pathlib.Path(paths["ll"]).read_text())
 class FrontEnd(unittest.TestCase):
     def test_a_bfloat_changes_lanes_as_an_integer(self):
         env = dict(os.environ, CLANG=harness.tool("CLANG", "clang"), OPT=harness.tool("OPT", "opt"))
+        require_spir_bfloat()
         with tempfile.TemporaryDirectory() as td:
             r = subprocess.run([sys.executable, "-c", LLVM_IR, str(ROOT / "sweep"), str(CASE), td, "simd_bfloat_moves"],
                                env=env, capture_output=True, text=True, timeout=600, check=False)
