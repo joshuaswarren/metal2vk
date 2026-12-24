@@ -40,8 +40,9 @@ def splat(lanes, text):
 
 
 def widen_value(dst, tok, lanes, out):
-    """Emit code making a float value named dst out of an i16-bits register operand."""
-    if not tok.startswith("%"):
+    """Emit code making a float value named dst out of an i16-bits operand: a register, or the zero vector, which has the same
+    spelling in both types (`vec<bfloat, 4>(x)` adds x to it)."""
+    if not tok.startswith("%") and tok != "zeroinitializer":
         die(f"expected a register operand to widen, got: {tok}")
     v16, v32, vf = (("i16", "i32", "float") if not lanes else
                     (f"<{lanes} x i16>", f"<{lanes} x i32>", f"<{lanes} x float>"))

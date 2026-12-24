@@ -606,7 +606,7 @@ static_assert(alignof(packed_bfloat2) == 2 && alignof(packed_bfloat3) == 2 && al
 #define packed_uint3(...) packed_uint3(m2v::mk<metal::vec<uint, 3>>(__VA_ARGS__))
 #define packed_float3(...) packed_float3(m2v::mk<metal::vec<float, 3>>(__VA_ARGS__))
 #define packed_half3(...) packed_half3(m2v::mk<metal::vec<half, 3>>(__VA_ARGS__))
-#define packed_bfloat3(...) packed_bfloat3(m2v::mk<metal::vec<bfloat, 3>>(__VA_ARGS__))
+#define packed_bfloat3(...) packed_bfloat3(bfloat3(__VA_ARGS__))
 
 // float2(bfloat2) and friends
 namespace m2v {

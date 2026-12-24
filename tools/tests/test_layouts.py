@@ -88,7 +88,7 @@ class Layout(unittest.TestCase):
             lines += [f"kernel void k_{ty}(device packed_{ty}3* p, threadgroup packed_{ty}3* t, constant packed_{ty}3& c, uint i) {{",
                       f"  {wide} v = {wide}(p[i]); p[i] = packed_{ty}3(v); t[0] = p[i]; p[i + 1] = t[0]; packed_{ty}3 own = p[i];",
                       f"  own[0] = c[1]; p[i + 2] = own; p[i + 3] = packed_{ty}3({ty}(1), {ty}(2), {ty}(3)); p[i][2] = own[0];",
-                      f"  packed_{ty}2 two = packed_{ty}2({ty}(1), {ty}(2)); p[i + 4][0] = two[1]; }}"]
+                      f"  packed_{ty}2 two = packed_{ty}2({ty}(1), {ty}(2)); p[i + 4][0] = two[1]; p[i + 5] = v; }}"]
         lines += ["kernel void longer(device packed_float3* p, device float4* o) { o[0] = float4(p[0], 1.0f); p[1] = o[0].xyz * 2.0f; }"]
         ok, err = compiles("\n".join(lines))
         self.assertTrue(ok, err[-3000:])
