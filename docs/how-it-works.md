@@ -124,7 +124,7 @@ The pass leaves a conditional between two classes, between pointers into two add
 
 ### Packed vectors and tables of vectors
 
-A packed vector has the alignment of its element in Metal. `struct { float scale; packed_float2 origin; }` holds `origin` at byte 4. An OpenCL vector is aligned to its size, which would put it at byte 8, and a host that fills the struct by Metal's rules would then be read wrong without any error. Every `packed_*` type of the shim says its alignment. `bfloat3` has 8 bytes, the size of `half3`.
+A packed vector has the alignment of its element in Metal. `struct { float scale; packed_float2 origin; }` holds `origin` at byte 4. An OpenCL vector is aligned to its size, which would put it at byte 8, and a host that fills the struct by Metal's rules would then be read wrong without any error. The named types of the shim (`packed_float2`, `packed_half4` and so on) say their alignment; the template `packed_vec<T, N>` still has the one of the vector. `bfloat3` has 8 bytes, the size of `half3`.
 
 `bfloat2`, `bfloat3` and `bfloat4` keep the alignment of one bfloat, where Metal gives them 4, 8 and 8 bytes. Kernels load them from pointers at any element, and the smaller alignment is true for all of them. A struct that a host fills and that holds a `bfloat4` after a smaller member needs explicit padding.
 
