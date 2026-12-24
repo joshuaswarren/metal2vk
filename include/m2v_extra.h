@@ -341,6 +341,8 @@ template <typename T> METAL_FUNC T __metal_simd_shuffle_rotate_down(T x, ushort 
 #define packed_uchar4(...) m2v::mk<packed_uchar4>(__VA_ARGS__)
 #define packed_short4(...) m2v::mk<packed_short4>(__VA_ARGS__)
 #define packed_int4(...) m2v::mk<packed_int4>(__VA_ARGS__)
+#define packed_ushort4(...) m2v::mk<packed_ushort4>(__VA_ARGS__)
+#define packed_uint2(...) m2v::mk<packed_uint2>(__VA_ARGS__)
 #define packed_uint4(...) m2v::mk<packed_uint4>(__VA_ARGS__)
 #define packed_float2(...) m2v::mk<packed_float2>(__VA_ARGS__)
 #define packed_float4(...) m2v::mk<packed_float4>(__VA_ARGS__)
@@ -354,7 +356,14 @@ template <typename T> METAL_FUNC T __metal_simd_shuffle_rotate_down(T x, ushort 
   METAL_FUNC NAME() = default;                                                                                         \
   METAL_FUNC bfloat& operator[](int i) { return (&x)[i]; }                                                             \
   METAL_FUNC const bfloat& operator[](int i) const { return (&x)[i]; }                                                 \
-  template <typename E> METAL_FUNC NAME(E v) { for (int i = 0; i < N; i++) (&x)[i] = bfloat((float)v[i]); }
+  /* one scalar fills every element (bfloat4(bfloat(0.0f)), bfloat4(0.0f)); a vector converts element by element */    \
+  template <typename S, enable_if_t<__is_arithmetic(S), int> = 0> METAL_FUNC NAME(S s) {                               \
+    const bfloat b = m2v_to_bfloat(s);                                                                                 \
+    for (int i = 0; i < N; i++) (&x)[i] = b;                                                                           \
+  }                                                                                                                    \
+  template <typename E, enable_if_t<!__is_arithmetic(E), int> = 0> METAL_FUNC NAME(E v) {                              \
+    for (int i = 0; i < N; i++) (&x)[i] = bfloat((float)v[i]);                                                         \
+  }
 struct bfloat2 { bfloat x, y;
   M2V_BFVEC_COMMON(bfloat2, 2)
   METAL_FUNC bfloat2(bfloat a, bfloat b) : x(a), y(b) {} };
@@ -475,6 +484,8 @@ template <typename T> METAL_FUNC T __metal_simd_shuffle_rotate_down(T x, ushort 
 #define packed_uchar4(...) m2v::mk<packed_uchar4>(__VA_ARGS__)
 #define packed_short4(...) m2v::mk<packed_short4>(__VA_ARGS__)
 #define packed_int4(...) m2v::mk<packed_int4>(__VA_ARGS__)
+#define packed_ushort4(...) m2v::mk<packed_ushort4>(__VA_ARGS__)
+#define packed_uint2(...) m2v::mk<packed_uint2>(__VA_ARGS__)
 #define packed_uint4(...) m2v::mk<packed_uint4>(__VA_ARGS__)
 #define packed_float2(...) m2v::mk<packed_float2>(__VA_ARGS__)
 #define packed_float4(...) m2v::mk<packed_float4>(__VA_ARGS__)

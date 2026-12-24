@@ -22,6 +22,8 @@ integer arithmetic that SimplifyPointerBitcast never folds.
 Rules, applied per pointer phi; a phi that does not fit is left untouched and the module keeps working
 exactly as before (a module with no candidate is a byte-identical no-op):
 
+  every incoming is a named value: a phi with a constant expression among its incomings (the null of
+  `ok ? p : nullptr`, spelled `addrspacecast (ptr addrspace(4) null to ptr addrspace(1))`) is left,
   exactly one incoming is the advance (single-index all-constant GEP whose base, through bitcasts, is
   the phi itself), and exactly one other incoming (the entry value),
   the entry value resolves through bitcasts and single-index GEPs with at most one dynamic index to a
@@ -48,6 +50,14 @@ INT = re.compile(r"-?\d+$")
 
 def die(msg):
     sys.exit("pointer_phi_to_index: " + msg)
+
+
+def incomings(phi):
+    """The (value, block) pairs of a pointer phi (a PHI match), or None when one of them is not a value this pass reads: a constant
+    expression, undef, poison. Such an incoming is a path into the phi like any other, so a phi that has one is not the phi of
+    its remaining incomings."""
+    pairs = [INCOMING.fullmatch(group) for group in re.findall(r"\[[^\]]*\]", phi.group(4))]
+    return [(p.group(1), p.group(2)) for p in pairs] if all(pairs) else None
 
 
 def type_size(ty):
@@ -172,11 +182,11 @@ def walk(func, val, phi_name):
 
 def plan_phi(func, i, m):
     """-> plan dict for one rewritable pointer phi, else None to leave it untouched."""
-    phi_name, phi_ty, incomings = m.group(2), m.group(3), INCOMING.findall(m.group(4))
-    if len(incomings) < 2:
+    phi_name, phi_ty, pairs = m.group(2), m.group(3), incomings(m)
+    if pairs is None or len(pairs) < 2:
         return None
     advance, entry = None, None
-    for val, blk in incomings:
+    for val, blk in pairs:
         chain = walk(func, val, phi_name)
         if chain is None:
             return None
@@ -245,8 +255,8 @@ def rewrite_function(text, n):
     for i, ln in enumerate(lines):
         if i in drop_exit or not PHI.match(ln):
             continue
-        inc = INCOMING.findall(PHI.match(ln).group(4))
-        if len(inc) == 1:
+        inc = incomings(PHI.match(ln))
+        if inc is not None and len(inc) == 1:
             drop_exit[i] = inc[0][0]
 
     if not plans and not drop_exit:
@@ -299,4 +309,5 @@ def main():
     print(f"pointer_phi_to_index: rewrote {n[0]} pointer phi(s) in {path}")
 
 
-main()
+if __name__ == "__main__":
+    main()

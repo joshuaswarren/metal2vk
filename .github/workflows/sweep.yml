@@ -47,6 +47,8 @@ jobs:
           python3 -m unittest discover -s bench/native-metal -p 'test_*.py' -v
       - name: Host-joined source tests (the inventory layer skips without a clang)
         run: python3 -m unittest discover -s sweep/tests -p test_host_join.py -v
+      - name: Pointer-phi pass tests (the verifier check skips without opt)
+        run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_incomings.py -v
       - name: clspv apply-script tests
         run: python3 -m unittest discover -s clspv-patches -p test_apply_scripts.py -v
       - name: matmul2d cooperative-matrix lowering tests
@@ -65,6 +67,8 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_coherent_device.py -v
           python3 -m unittest discover -s tools/tests -p test_signbit.py -v
           python3 -m unittest discover -s tools/tests -p test_constant_struct_copy.py -v
+          python3 -m unittest discover -s tools/tests -p test_bfloat_forms.py -v
+          python3 -m unittest discover -s tools/tests -p test_threadgroup_block.py -v
       - name: MLX elementwise source rewrites (the layers that compile run in the mlx-core job)
         run: python3 -m unittest discover -s tools/tests -p test_mlx_elementwise.py -v
       - name: Host tools CPU-only tests
@@ -157,6 +161,8 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_coherent_device.py -v
           python3 -m unittest discover -s tools/tests -p test_signbit.py -v
           python3 -m unittest discover -s tools/tests -p test_constant_struct_copy.py -v
+          python3 -m unittest discover -s tools/tests -p test_bfloat_forms.py -v
+          python3 -m unittest discover -s tools/tests -p test_threadgroup_block.py -v
       - name: Host-joined sources in the sweep's inventory
         env:
           M2V_REQUIRE_E2E: 1  # a missing clang fails here instead of skipping
@@ -243,6 +249,7 @@ jobs:
         run: |
           python3 sweep/tests/run.py
           python3 -m unittest discover -s sweep/tests -p test_promote_ptr_arrays.py -v
+          M2V_REQUIRE_E2E=1 python3 -m unittest discover -s sweep/tests -p test_pointer_phi_incomings.py -v
 
       - name: m2v-compile CLI self-checks
         env:
