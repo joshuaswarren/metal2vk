@@ -6,9 +6,10 @@ namespace m2v {
 // space cannot qualify a reference alias, so the alias names the array and the `&` stays in the parameter).
 template <typename T, auto N> using vec_array = T[N];
 template <typename V> using elem_t = decltype(V{}.x);
-template <typename V, typename W, typename = decltype(__builtin_convertvector(W{}, V))> METAL_FUNC V mk1(W s) { return __builtin_convertvector(s, V); }
-template <typename V, typename S> METAL_FUNC metal::enable_if_t<__is_arithmetic(S), V> mk1(S s) { return V{} + (elem_t<V>)s; }
-template <typename V, typename B> METAL_FUNC metal::enable_if_t<(B::m2v_n > 0), V> mk1(B b);
+// constexpr: a kernel's table of vectors at program scope is a constant (`constant constexpr uint2 LUT[256] = {uint2(0x80u, 1u), ...}`).
+template <typename V, typename W, typename = decltype(__builtin_convertvector(W{}, V))> METAL_FUNC constexpr V mk1(W s) { return __builtin_convertvector(s, V); }
+template <typename V, typename S> METAL_FUNC constexpr metal::enable_if_t<__is_arithmetic(S), V> mk1(S s) { return V{} + (elem_t<V>)s; }
+template <typename V, typename B> METAL_FUNC constexpr metal::enable_if_t<(B::m2v_n > 0), V> mk1(B b);
 template <typename W, typename = void> struct is_ext : metal::false_type {};
 // The shim's struct vectors (bfloat2, bfloat3, bfloat4): elements through operator[], counted by m2v_n. An argument of a longer
 // vector's constructor like any other vector: frag<bfloat>(bfloat4, bfloat4) with frag = vec<T, 8>.
@@ -23,8 +24,8 @@ template <typename E, typename W> METAL_FUNC metal::enable_if_t<is_ext<W>::value
 template <typename E, typename B> METAL_FUNC metal::enable_if_t<is_rec<B>::value> put(E* t, int& n, B v) {
   for (int i = 0; i < B::m2v_n; i++) t[n++] = (E)(float)v[i];
 }
-template <typename S0, typename... S> METAL_FUNC S0 mk_first(S0 s0, S...) { return s0; }
-template <typename V, typename... S> METAL_FUNC V mk(S... s) {
+template <typename S0, typename... S> METAL_FUNC constexpr S0 mk_first(S0 s0, S...) { return s0; }
+template <typename V, typename... S> METAL_FUNC constexpr V mk(S... s) {
   if constexpr (sizeof...(S) == 1) return mk1<V>(s...);
   else if constexpr ((int)__builtin_vectorelements(V) == 1) {
     // Metal's one-lane vectors take the first argument of a widening ctor.

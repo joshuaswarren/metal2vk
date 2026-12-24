@@ -54,6 +54,9 @@ for c in $CASES; do
   sed -i -E 's/, !(alias\.scope|noalias) ![0-9]+//g; /llvm\.experimental\.noalias\.scope\.decl/d' "$OUT/$c.ll"
   # the shim's bfloat is a real __bf16 on clang 20+; clspv rejects that LLVM type, so retype it to i16 first (no-op otherwise)
   grep -qE '(^|[^A-Za-z0-9_.])bfloat\b' "$OUT/$c.ll" && python3 "$H/sweep/bfloat_to_i16.py" "$OUT/$c.ll"
+  # an overflow check on a widened product, and a threadgroup array of bfloat vectors addressed by element (no-ops otherwise)
+  python3 "$H/sweep/mul_overflow_check.py" "$OUT/$c.ll"
+  python3 "$H/sweep/threadgroup_vectors_to_scalars.py" "$OUT/$c.ll"
   # a memcpy between distinct address spaces aborts clspv's intrinsics pass; expand it first (no-op otherwise);
   # a PSB case copies pointer-valued rows as pointers, then drops the dead row-copy structs and promotes the
   # surviving pointer arrays to slot allocas (clspv's producer has no SPIR-V type for pointer-typed storage)

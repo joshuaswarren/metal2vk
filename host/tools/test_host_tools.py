@@ -129,8 +129,8 @@ class GenShimExtras(unittest.TestCase):
                   "long", "ulong", "float", "half"):
             for w in (2, 3, 4, 8, 16):
                 self.assertIn(f"#define {t}{w}(...)", gen)
-        self.assertTrue((d / "include" / "MetalPerformancePrimitives"
-                         / "MetalPerformancePrimitives.h").exists())
+        # the MPP header is written by hand: a stub from here would overwrite it
+        self.assertEqual([p.name for p in (d / "include").iterdir()], ["m2v_vec_ctors.h"])
 
 
 class MakeM2vlib(unittest.TestCase):

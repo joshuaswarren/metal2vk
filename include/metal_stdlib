@@ -185,10 +185,24 @@ template <typename T, int N> using packed_vec = vec<T, N>;
 typedef vec<short, 2> bool2;
 typedef vec<short, 3> bool3;
 typedef vec<short, 4> bool4;
-typedef vec<char, 4> packed_char4;
-typedef vec<unsigned char, 4> packed_uchar4;
-typedef vec<short, 4> packed_short4;
-typedef vec<int, 4> packed_int4;
+// A packed vector has its element's alignment in Metal: `struct { float a; packed_float2 b; }` holds b at byte 4, and the pointer of
+// `*reinterpret_cast<device const packed_ushort4*>(w + k)` is at any element. An OpenCL vector is aligned to its size, which would
+// put b at byte 8, so each packed type says its alignment.
+#define M2V_PACKED(T, N)                                                                                               \
+  typedef vec<T, N> packed_##T##N __attribute__((aligned(sizeof(T))));                                                 \
+  static_assert(sizeof(packed_##T##N) == N * sizeof(T) && alignof(packed_##T##N) == sizeof(T), "a packed vector is its elements");
+M2V_PACKED(char, 4)
+M2V_PACKED(uchar, 4)
+M2V_PACKED(short, 4)
+M2V_PACKED(ushort, 4)
+M2V_PACKED(int, 4)
+M2V_PACKED(uint, 2)
+M2V_PACKED(uint, 4)
+M2V_PACKED(float, 2)
+M2V_PACKED(float, 4)
+M2V_PACKED(half, 2)
+M2V_PACKED(half, 4)
+#undef M2V_PACKED
 // OpenCL uint3 has 16-byte size/alignment; Metal packed_uint3 is 12 bytes
 // aligned to a scalar. Keep its storage layout explicit for 12-byte strides.
 // Storage and indexing only: no vector arithmetic on this type.
@@ -205,18 +219,6 @@ struct packed_uint3 {
 };
 static_assert(sizeof(packed_uint3) == 12 && alignof(packed_uint3) == 4,
               "packed_uint3 must retain scalar-aligned three-word storage");
-typedef vec<uint, 4> packed_uint4;
-typedef vec<float, 2> packed_float2;
-typedef vec<float, 4> packed_float4;
-typedef vec<half, 2> packed_half2;
-typedef vec<half, 4> packed_half4;
-// A packed vector has its element's alignment in Metal, and the kernels that read bfloat or half bits in place rely on it: the pointer of
-// `*reinterpret_cast<device const packed_ushort4*>(w + k)` is at any element. These two say so, and a load through them is aligned to
-// the element. The packed types above keep the alignment of the OpenCL vector.
-typedef vec<ushort, 4> packed_ushort4 __attribute__((aligned(2)));
-typedef vec<uint, 2> packed_uint2 __attribute__((aligned(4)));
-static_assert(sizeof(packed_ushort4) == 8 && alignof(packed_ushort4) == 2, "packed_ushort4 is four ushorts at any ushort");
-static_assert(sizeof(packed_uint2) == 8 && alignof(packed_uint2) == 4, "packed_uint2 is two uints at any uint");
 
 // ---- bfloat16: Metal's 16-bit float storage with exact widening, round-to-nearest-even narrowing ----
 #if defined(__clang__) && __clang_major__ >= 20
@@ -296,6 +298,22 @@ template <int N> struct vec_sel<bfloat, N, false> {
 #endif
 
 template <typename T, typename U> METAL_FUNC T as_type(U u) { return __builtin_bit_cast(T, u); }
+
+// Elements of a vector type: a native one, or one of the shim's bfloat structs, which carry the count.
+template <typename V, typename = void> struct m2v_count { static constexpr int value = (int)__builtin_vectorelements(V); };
+template <typename V> struct m2v_count<V, enable_if_t<(V::m2v_n > 0)>> { static constexpr int value = V::m2v_n; };
+// OpenCL's subgroup functions that move a value between lanes have no bfloat overload, and a real bfloat matches several of the others.
+// These move its 16 bits, so a NaN keeps its payload, in a 32-bit word, which every device with subgroups can move. They need names
+// of their own: clang declares the OpenCL builtin only when a name is not declared yet, so an overload would hide all of its forms.
+#define M2V_LANES(NAME)                                                                                                \
+  template <typename T> METAL_FUNC T m2v_##NAME(T x, uint lane) {                                                      \
+    if constexpr (is_same_v<T, bfloat>) return as_type<T>((ushort)sub_group_##NAME((uint)as_type<ushort>(x), lane));   \
+    else return sub_group_##NAME(x, lane);                                                                             \
+  }
+M2V_LANES(shuffle)
+M2V_LANES(shuffle_xor)
+M2V_LANES(broadcast)
+#undef M2V_LANES
 
 enum mem_flags { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_threadgroup_imageblock = 4 };
 // Every memory the flags name. mem_none becomes the local fence: Vulkan rejects an ordered barrier that names no storage class.
@@ -453,18 +471,21 @@ METAL_FUNC uint simd_prefix_exclusive_sum(uint x) { return sub_group_scan_exclus
   template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> NAME(T x, ushort a) { return BUILTIN(x, (uint)a); } \
   template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> NAME(V x, ushort a) {                                \
     V r;                                                                                                               \
-    for (int i = 0; i < (int)__builtin_vectorelements(V); i++) r[i] = BUILTIN(x[i], (uint)a);                          \
+    for (int i = 0; i < m2v_count<V>::value; i++) r[i] = BUILTIN(x[i], (uint)a);                                       \
     return r;                                                                                                          \
   }
-M2V_SHUF(simd_shuffle, sub_group_shuffle, lane)
-M2V_SHUF(simd_shuffle_xor, sub_group_shuffle_xor, mask)
-M2V_SHUF(simd_broadcast, sub_group_broadcast, lane)
+M2V_SHUF(simd_shuffle, m2v_shuffle, lane)
+M2V_SHUF(simd_shuffle_xor, m2v_shuffle_xor, mask)
+M2V_SHUF(simd_broadcast, m2v_broadcast, lane)
 // not lane 0: under a branch lane 0 may be inactive, and a broadcast from an inactive lane is undefined
-template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_broadcast_first(T x) { return sub_group_broadcast_first(x); }
+template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T) && !is_same_v<T, bfloat>, T> simd_broadcast_first(T x) { return sub_group_broadcast_first(x); }
+template <typename T> METAL_FUNC enable_if_t<is_same_v<T, bfloat>, T> simd_broadcast_first(T x) {  // its bits, as in m2v_broadcast
+  return as_type<T>((ushort)sub_group_broadcast_first((uint)as_type<ushort>(x)));
+}
 METAL_FUNC half simd_broadcast_first(half x) { return (half)sub_group_broadcast_first((float)x); }  // OpenCL has no half overload
 template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_broadcast_first(V x) {
   V r;
-  for (int i = 0; i < (int)__builtin_vectorelements(V); i++) r[i] = simd_broadcast_first(x[i]);
+  for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_broadcast_first(x[i]);
   return r;
 }
 

@@ -31,6 +31,11 @@ Entry points come from a wrapper. A kernel's grid, threadgroup size, optional bu
 
 Some shapes in the IR that clang produces cannot be lowered by clspv. Small scripts in `sweep/` rewrite them. They do nothing unless a module has the shape. The scripts are `bfloat_to_i16.py` (clspv rejects LLVM's `bfloat` type), `flatten_single_member_structs.py`, `memcpy_mixed_as.py`, `promote_ptr_arrays.py` and `pointer_phi_to_index.py`. The last one turns loops that advance a pointer through a phi into an integer index plus indexed addressing. The driver `sweep/m2v_sweep.py` and `compile.sh` run them.
 
+Two more are for single shapes:
+
+- `mul_overflow_check.py`: `ulong(a) * b > 0xFFFFFFFF`. LLVM's InstCombine, which clspv runs, folds the check to `llvm.umul.with.overflow.i32`, and clspv has no lowering for it. The product of two 32-bit numbers passes 2^32 - 1 exactly when its upper half is not 0, so the pass compares `mul_hi(a, b)` with 0. clspv lowers that to `OpUMulExtended`.
+- `threadgroup_vectors_to_scalars.py`: `threadgroup bfloat4 tg[64]` that the kernel also addresses by element (`(threadgroup bfloat*)(tg + i) + lane`). clspv writes an `OpAccessChain` with one index too many. The array becomes one of 16-bit values, with every address at the same byte.
+
 ## clspv patches
 
 clspv is patched in `clspv-patches/`. The scripts are idempotent and tested against clspv `f2b01dd6dce7058585eb4bcdb5326997cfeebfd4`. The script `tools/apply-clspv-patches.sh /path/to/clspv` applies them in the order the CI workflow uses. Each script's docstring says what it fixes and why. They fall into four groups.
@@ -117,6 +122,26 @@ The pass leaves a conditional between two classes, between pointers into two add
 
 `cases/bfloat_forms.metal` has all of them, and `tools/tests/test_bfloat_forms.py` checks it.
 
+### Packed vectors and tables of vectors
+
+A packed vector has the alignment of its element in Metal. `struct { float scale; packed_float2 origin; }` holds `origin` at byte 4. An OpenCL vector is aligned to its size, which would put it at byte 8, and a host that fills the struct by Metal's rules would then be read wrong without any error. The named types of the shim (`packed_float2`, `packed_half4` and so on) say their alignment; the template `packed_vec<T, N>` still has the one of the vector. `bfloat3` has 8 bytes, the size of `half3`.
+
+`bfloat2`, `bfloat3` and `bfloat4` keep the alignment of one bfloat, where Metal gives them 4, 8 and 8 bytes. Kernels load them from pointers at any element, and the smaller alignment is true for all of them. A struct that a host fills and that holds a `bfloat4` after a smaller member needs explicit padding.
+
+The constructors (`uint2(a, b)`) are `constexpr`, so a table of vectors at program scope is a constant. That holds for numbers as arguments, not for shorter vectors (`uint4(uint2(a, b), c, d)`).
+
+`tools/tests/test_layouts.py` checks this section.
+
+### Moving a value between lanes
+
+Every lane takes part in a shuffle. `simd_shuffle_and_fill_up(x, f, d)` gives lane `l` the value of lane `l - d`, and the first `d` lanes get `f`. Written as `l >= d ? shuffle(x, l - d) : f`, the shuffle is inside a branch that the first `d` lanes do not enter, and lane `d` reads lane 0 from there. SPIR-V leaves the result of a shuffle from an inactive lane undefined, and `spirv-val` does not see it. The shim gives a lane without a source its own index, shuffles in all lanes and picks afterwards. The same holds for the fill down, the rotations and the prefix products.
+
+A bfloat changes lanes as its 16 bits in a 32-bit integer, so a NaN keeps its payload.
+
+clspv has no bitwise subgroup reduction. `simd_or`, `simd_and` and `simd_xor` are eight `sub_group_reduce_add`, one for each bit of a byte: a byte of the sum counts the lanes that have the bit. An addition skips inactive lanes, as Metal's functions do. A butterfly of shuffles would read them.
+
+`cases/subgroup_lanes.metal` has all of these, and `tools/tests/test_subgroup_lanes.py` runs one thread per lane, in which a shuffle that only some lanes reach is an error.
+
 ### A threadgroup array declared inside a block
 
 OpenCL allows a `__local` variable only at the top of a kernel. Metal allows a `threadgroup` variable in any block, and one declaration is one array, shared by every pass through the block. The driver moves each such declaration to the top of the kernel, which keeps exactly that array.
@@ -132,6 +157,8 @@ A `threadgroup` variable with an initializer (`threadgroup uint is_last = 0u;`) 
 The type `simdgroup_matrix<T,8,8>` keeps Apple's per-lane fragment layout. It has two elements per lane. The row is `(lane>>4&1)*4 + (lane>>1&3)` and the first column is `(lane>>3&1)*4 + (lane&1)*2`. uzu reads and writes `thread_elements()` directly, so the layout has to match. The 8x8 `VK_KHR_cooperative_matrix` fragment of Honeykrisp has the same layout for the accumulator, A and B uses. The script `probes/layout-run.py` checks all 32 lanes. So `simdgroup_multiply_accumulate` lowers to one `OpCooperativeMatrixMulAddKHR` with no data movement beyond element access. Without cooperative matrix, define `M2V_NO_COOPMAT`. The shim then emulates the multiply with subgroup shuffles. On the 8x8 tile matmul that is 27x slower: 0.81 TFLOP/s with the cooperative matrix path, 0.03 TFLOP/s with shuffle emulation ([measurements.md](measurements.md)). The first README had stated about 30x a day before that table landed (2026-10-09, commit 1d71a7e).
 
 ### Metal 4 tensor operations
+
+A tensor may have its extents in its type: `tensor<device bfloat, extents<int, 128, 64>, tensor_inline>`. The shim's `extents` takes numbers only. A slice of such a tensor has `dextents`, since a slice at an offset is smaller. `cases/static_extents.metal` compares one product through both.
 
 The header `include/MetalPerformancePrimitives/MetalPerformancePrimitives.h` emulates `mpp::tensor_ops` (`tensor`, `dextents`, `matmul2d`, cooperative tensors). It uses the layout that MLX's NAX kernels, uzu and TensorFold pack for. Kernels written for the other (strict) hardware layout translate to valid SPIR-V, but their results land permuted. The header says which. See [coopmat-shapes.md](coopmat-shapes.md) for the cooperative matrix shapes the driver offers.
 

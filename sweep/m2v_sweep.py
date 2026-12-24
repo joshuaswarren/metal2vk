@@ -1970,6 +1970,16 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["features"] = ["flat:" + norm_msg(row["error"])]
         row["primary"] = row["features"][0]
         return row, {}, [], m4
+    # two shapes clspv turns into a module it cannot finish: an overflow check on a widened product (InstCombine folds it to an
+    # intrinsic without a lowering), and a threadgroup array of bfloat vectors that is also addressed by element (no-ops otherwise)
+    for tag2, script in (("ovf", "mul_overflow_check.py"), ("tgv", "threadgroup_vectors_to_scalars.py")):
+        rc, out, _ = sh([sys.executable, str(HERE / script), str(ll)])
+        if rc != 0:
+            row["ir"] = "FAIL"
+            row["error"] = (out.strip().splitlines() or [script + " failed"])[-1][:140]
+            row["features"] = [tag2 + ":" + norm_msg(row["error"])]
+            row["primary"] = row["features"][0]
+            return row, {}, [], m4
     # SimplifyPointerBitcast cycles on loops that carry pointers in phis, and the patched pass then
     # continues with mid-drift GEPs that read the loop-exit tail one block too far (gate_up, PR #47);
     # rewrite strided pointer-phi loops to integer induction plus byte-indexed GEPs first (a module
