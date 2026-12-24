@@ -1,0 +1,80 @@
+name: measure-qwen4
+
+# A measurement, not a gate: the Qwen4, GDN and fused set of docs/coverage.md (TensorFold 59dd1fe8b, 393 entries) through main and
+# through this branch, with the patched clspv of the sweep's cache. Runs only on a measure/** branch, which is deleted afterwards.
+
+on:
+  push:
+    branches: ['measure/**']
+
+env:
+  BASE_SHA: c21e420
+  TF_MAIN_SHA: 59dd1fe8b7e32c5792f5a26d5d46c01720c3a4b0
+  CLSPV_CACHE: |
+    clspv/build/bin/clspv
+    clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+    clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CLSPV_CACHE }}
+          key: clspv-${{ hashFiles('clspv-patches/**') }}-f2b01dd6
+          fail-on-cache-miss: true
+      - name: Toolchain (clang 23, opt 23)
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm23.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-23 llvm-23 python3 python3-numpy
+          clang-23 --version | head -1
+      - name: Sources
+        run: |
+          git worktree add -q --detach base "$BASE_SHA"
+          git clone -q --filter=blob:none https://github.com/ashhart/TensorFold && git -C TensorFold checkout -q "$TF_MAIN_SHA"
+      - name: The new cases through clspv
+        continue-on-error: true
+        env:
+          CLANG: clang-23
+          OPT: opt-23
+          CLSPV: ${{ github.workspace }}/clspv/build/bin/clspv
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+          M2V_REQUIRE_E2E: 1
+        run: |
+          rc=0
+          python3 -m unittest discover -s tools/tests -p test_bfloat_forms.py -v || rc=1
+          python3 -m unittest discover -s tools/tests -p test_threadgroup_block.py -v || rc=1
+          python3 -m unittest discover -s tools/tests -p test_constant_struct_copy.py -v || rc=1
+          exit $rc
+      - name: The set through main and through this branch
+        env:
+          CLANG: clang-23
+          OPT: opt-23
+          CLSPV: ${{ github.workspace }}/clspv/build/bin/clspv
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          M2V_CLSPV_TIMEOUT: "300"
+        run: |
+          python3 measure/qwen4_set.py base TensorFold out-base --jobs "$(nproc)" | tee base.txt
+          python3 measure/qwen4_set.py . TensorFold out-head --jobs "$(nproc)" | tee head.txt
+          python3 measure/compare.py out-base/qwen4.json out-head/qwen4.json | tee compare.txt
+          { echo '```'; cat base.txt head.txt compare.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qwen4-measure
+          path: |
+            out-base/qwen4.json
+            out-head/qwen4.json
+            base.txt
+            head.txt
+            compare.txt
