@@ -220,6 +220,143 @@ class Diagnostics(unittest.TestCase):
         self.assertIsNone(constant_copy.rewrite(TEXT, "k.cl:4:3: error: use of undeclared identifier 'x'\n", "k.cl"))
 
 
+PICK = """struct Mark { int a; };
+Mark zero();
+int f(device const Mark* marks, constant Mark* fixed, uint i, uint n) {
+  const Mark local = {1};
+  const Mark a = i < n ? marks[i] : zero();
+  const Mark b = i < n ? marks[i + 1] : local;
+  const Mark c = i < n ? zero() : fixed[i];
+  return a.a + b.a + c.a;
+}
+"""
+
+
+def at(text, line, piece):
+    """The range clang gives `piece` on a line of `text`: 1-based, the end one past the last character."""
+    col = text.split("\n")[line - 1].index(piece) + 1
+    return (line, col, line, col + len(piece))
+
+
+def conditional(text, line, second, third, types, file="k.cl"):
+    """The error of a conditional on a line of `text`, as clang prints it with -fdiagnostics-print-source-range-info: the caret at the `?`,
+    the ranges of the two operands it picks from."""
+    spans = "".join("{{{}:{}-{}:{}}}".format(*r) for r in (at(text, line, second), at(text, line, third)))
+    col = text.split("\n")[line - 1].index("?") + 1
+    return f"{file}:{line}:{col}:{spans}: error: incompatible operand types ({types})\n    {line} |   source line\n      |   ^ ~~~~   ~~~~\n"
+
+
+class Operands(unittest.TestCase):
+    """A conditional between two operands of one class that clang gives no common type: the objects are wrapped, a value is not."""
+
+    def test_the_object_is_wrapped_and_the_value_is_not(self):
+        out = constant_copy.rewrite(PICK, conditional(PICK, 5, "marks[i]", "zero()", "'const __global Mark' and 'Mark'"), "k.cl")
+        self.assertEqual(out, PICK.replace("? marks[i] : zero()", "? m2v_constant_value(marks[i]) : zero()"))
+        out = constant_copy.rewrite(PICK, conditional(PICK, 7, "zero()", "fixed[i]", "'Mark' and 'const __constant Mark'"), "k.cl")
+        self.assertEqual(out, PICK.replace("? zero() : fixed[i]", "? zero() : m2v_constant_value(fixed[i])"))
+
+    def test_two_objects_are_both_wrapped(self):
+        for types in ("'const __global Mark' and 'const __private Mark'", "'__global Mark' and '__private Mark'", "'const __global Mark' and 'const Mark'"):
+            with self.subTest(types):
+                out = constant_copy.rewrite(PICK, conditional(PICK, 6, "marks[i + 1]", "local", types), "k.cl")
+                self.assertEqual(out, PICK.replace("? marks[i + 1] : local", "? m2v_constant_value(marks[i + 1]) : m2v_constant_value(local)"))
+        self.assertEqual(constant_copy.failed_copies(conditional(PICK, 6, "marks[i + 1]", "local", "'__global Mark' and '__private Mark'"), "k.cl"),
+                         [at(PICK, 6, "marks[i + 1]"), at(PICK, 6, "local")])
+
+    def test_an_alias_is_read_as_the_class_it_names(self):
+        aka = "'const __global Tag' (aka 'const __global Mark') and 'Mark'"
+        self.assertIn("? m2v_constant_value(marks[i]) : zero()", constant_copy.rewrite(PICK, conditional(PICK, 5, "marks[i]", "zero()", aka), "k.cl"))
+        both = "'const __global Tag' (aka 'const __global Mark') and 'const __private Other' (aka 'const __private Mark')"
+        self.assertEqual(constant_copy.rewrite(PICK, conditional(PICK, 6, "marks[i + 1]", "local", both), "k.cl").count("m2v_constant_value("), 2)
+        # two names of two classes
+        other = "'const __global Tag' (aka 'const __global Mark') and 'Seg'"
+        self.assertIsNone(constant_copy.rewrite(PICK, conditional(PICK, 5, "marks[i]", "zero()", other), "k.cl"))
+
+    def test_operands_that_no_copy_gives_a_common_type_are_left(self):
+        left = {
+            "two classes": "'__global Mark' and '__private Seg'",
+            "a class and a number": "'const __global Mark' and 'int'",
+            "two numbers": "'float4' and 'int'",
+            "pointers into two address spaces": "'__global float *' and '__private float *'",
+            "pointers to one class": "'const __global Mark *' and 'const __private Mark *'",
+            "references": "'__global Mark &' and '__private Mark &'",
+            "arrays": "'const __global Mark[2]' and 'const __private Mark[2]'",
+            "functions": "'Mark (*)(int) __global' and 'Mark (*)(int)'",
+            "no address space": "'const Mark' and 'Mark'",
+            "one class in one address space": "'__global Mark' and '__global Mark'",
+        }
+        for name, types in left.items():
+            with self.subTest(name):
+                self.assertIsNone(constant_copy.rewrite(PICK, conditional(PICK, 5, "marks[i]", "zero()", types), "k.cl"))
+
+    def test_another_message_is_not_read(self):
+        text = conditional(PICK, 5, "marks[i]", "zero()", "'const __global Mark' and 'Mark'")
+        for other in ("invalid operands to binary expression ('const __global Mark' and 'Mark')",
+                      "incompatible operand types ('const __global Mark' and 'Mark') in a note that goes on"):
+            with self.subTest(other):
+                self.assertEqual(constant_copy.failed_copies(text.replace("incompatible operand types ('const __global Mark' and 'Mark')", other), "k.cl"), [])
+
+    def test_a_conditional_that_a_macro_writes_is_left(self):
+        # `PICK(c, marks[i], local)`: clang gives the macro's call as the range of both operands, and wrapping the call changes nothing
+        text = PICK.replace("i < n ? marks[i] : zero()", "PICK(i < n, marks[i], zero())")
+        call = at(text, 5, "PICK(i < n, marks[i], zero())")
+        spans = "{{{}:{}-{}:{}}}".format(*call) * 2
+        self.assertIsNone(constant_copy.rewrite(text, f"k.cl:5:18:{spans}: error: incompatible operand types ('const __global Mark' and 'Mark')\n", "k.cl"))
+        # and two ranges that overlap are not two operands
+        inner = at(text, 5, "marks[i]")
+        spans = "{{{}:{}-{}:{}}}".format(*call) + "{{{}:{}-{}:{}}}".format(*inner)
+        self.assertIsNone(constant_copy.rewrite(text, f"k.cl:5:18:{spans}: error: incompatible operand types ('const __global Mark' and 'const __private Mark')\n", "k.cl"))
+
+    def test_an_error_without_two_ranges_is_left(self):
+        text = conditional(PICK, 5, "marks[i]", "zero()", "'const __global Mark' and 'Mark'")
+        one = re.sub(r"\{\d+:\d+-\d+:\d+\}:", ":", text)
+        self.assertEqual(one.count("{"), 1)
+        self.assertIsNone(constant_copy.rewrite(PICK, one, "k.cl"))
+        self.assertIsNone(constant_copy.rewrite(PICK, unranged(text), "k.cl"))
+        three = text.replace(": error:", "{5:3-5:8}: error:")
+        self.assertIsNone(constant_copy.rewrite(PICK, three, "k.cl"))
+
+    def test_a_location_outside_the_text_is_left(self):
+        self.assertIsNone(constant_copy.rewrite(PICK, conditional(PICK, 5, "marks[i]", "zero()", "'const __global Mark' and 'Mark'", file="/repo/include/m2v_extra.h"), "k.cl"))
+
+    def test_an_operand_that_is_not_one_expression_is_left_and_the_other_is_wrapped(self):
+        # text that does not end like an operand is not wrapped; the compile after it then has the error it had
+        text = PICK.replace("marks[i + 1] : local", "marks[i + 1] + : local")
+        out = constant_copy.rewrite(text, conditional(text, 6, "marks[i + 1] +", "local", "'__global Mark' and '__private Mark'"), "k.cl")
+        self.assertEqual(out, text.replace(": local", ": m2v_constant_value(local)"))
+
+    def test_a_conditional_and_a_copy_in_one_compile(self):
+        seg = "struct Seg { uint a; };\nfloat use(Seg s);\nfloat f(constant Seg* segs, device Seg* dev, constant Seg& one, uint i) {\n" \
+              "  const Seg s = i ? dev[i] : Seg{1u};\n  return use(one) + (float)s.a;\n}\n"
+        both = conditional(seg, 4, "dev[i]", "Seg{1u}", "'__global Seg' and 'Seg'") + diagnostic([at(seg, 5, "one")], line=5)
+        out = constant_copy.rewrite(seg, both, "k.cl")
+        self.assertIn("i ? m2v_constant_value(dev[i]) : Seg{1u};", out)
+        self.assertIn("use(m2v_constant_value(one))", out)
+
+    def test_compile_asks_for_the_ranges_of_a_conditional(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = pathlib.Path(d.name) / "k.cl"
+        path.write_text(PICK)
+        ranged = conditional(PICK, 6, "marks[i + 1]", "local", "'__global Mark' and '__private Mark'", file=str(path))
+        cc = Compiler(path, [(1, unranged(ranged)), (1, ranged), (0, "with the flag"), (0, "plain")])
+        self.assertEqual(constant_copy.compile(path, cc), (0, "plain", 2))
+        self.assertEqual([c[0] for c in cc.calls], [(), (constant_copy.FLAG,), (constant_copy.FLAG,), ()])
+        self.assertIn("? m2v_constant_value(marks[i + 1]) : m2v_constant_value(local);", path.read_text())
+
+    def test_a_round_that_brings_an_error_to_a_wrapped_conditional_is_undone(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = pathlib.Path(d.name) / "k.cl"
+        path.write_text(PICK)
+        ranged = conditional(PICK, 6, "marks[i + 1]", "local", "'__global Mark' and '__private Mark'", file=str(path))
+        new = f"{path}:6:30: error: no matching function for call to 'm2v_constant_value'\n"
+        cc = Compiler(path, [(1, unranged(ranged)), (1, ranged), (1, new)])
+        self.assertEqual(constant_copy.compile(path, cc), (1, unranged(ranged), 0))
+        self.assertEqual(path.read_text(), PICK)
+        self.assertEqual(cc.answers, [])
+
+
 class Compiler:
     """Stands in for clang: each call answers with the next (exit status, output) and records the flags and the text it saw."""
 

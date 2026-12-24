@@ -10,10 +10,18 @@ template <typename V, typename W, typename = decltype(__builtin_convertvector(W{
 template <typename V, typename S> METAL_FUNC metal::enable_if_t<__is_arithmetic(S), V> mk1(S s) { return V{} + (elem_t<V>)s; }
 template <typename V, typename B> METAL_FUNC metal::enable_if_t<(B::m2v_n > 0), V> mk1(B b);
 template <typename W, typename = void> struct is_ext : metal::false_type {};
-template <typename W> struct is_ext<W, metal::enable_if_t<__is_arithmetic(elem_t<W>)>> : metal::true_type {};
-template <typename E, typename S> METAL_FUNC metal::enable_if_t<!is_ext<S>::value> put(E* t, int& n, S v) { t[n++] = (E)v; }
+// The shim's struct vectors (bfloat2, bfloat3, bfloat4): elements through operator[], counted by m2v_n. An argument of a longer
+// vector's constructor like any other vector: frag<bfloat>(bfloat4, bfloat4) with frag = vec<T, 8>.
+template <typename W, typename = void> struct is_rec : metal::false_type {};
+template <typename W> struct is_rec<W, metal::enable_if_t<(W::m2v_n > 0)>> : metal::true_type {};
+template <typename W> struct is_ext<W, metal::enable_if_t<__is_arithmetic(elem_t<W>) && !is_rec<W>::value>> : metal::true_type {};
+template <typename E, typename S> METAL_FUNC metal::enable_if_t<!is_ext<S>::value && !is_rec<S>::value> put(E* t, int& n, S v) { t[n++] = (E)v; }
 template <typename E, typename W> METAL_FUNC metal::enable_if_t<is_ext<W>::value> put(E* t, int& n, W v) {
   for (int i = 0; i < (int)__builtin_vectorelements(W); i++) t[n++] = (E)v[i];
+}
+// through float, as mk1 does: float holds every bfloat, so a bfloat element arrives as it is
+template <typename E, typename B> METAL_FUNC metal::enable_if_t<is_rec<B>::value> put(E* t, int& n, B v) {
+  for (int i = 0; i < B::m2v_n; i++) t[n++] = (E)(float)v[i];
 }
 template <typename S0, typename... S> METAL_FUNC S0 mk_first(S0 s0, S...) { return s0; }
 template <typename V, typename... S> METAL_FUNC V mk(S... s) {
@@ -24,7 +32,7 @@ template <typename V, typename... S> METAL_FUNC V mk(S... s) {
     r[0] = (elem_t<V>)m2v::mk_first(s...);
     return r;
   }
-  else if constexpr ((!is_ext<S>::value && ...)) return V{(elem_t<V>)s...};
+  else if constexpr (((!is_ext<S>::value && !is_rec<S>::value) && ...)) return V{(elem_t<V>)s...};
   else {
     elem_t<V> t[sizeof...(S) * 16];
     int n = 0;
