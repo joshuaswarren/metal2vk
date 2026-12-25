@@ -25,6 +25,7 @@ SCALAR = {"i8": 1, "i16": 2, "half": 2, "i32": 4, "float": 4}
 NAME = r'%(?:"[^"]*"|[\w.$-]+)'
 TYPE = re.compile(r'^(%"struct\.metal::bfloat[234]") = type \{ ([^{}]*) \}$', re.M)
 VALUE = r'(?:%(?:"[^"]*"|[\w.$-]+)|-?\d+)'
+IR_TRIVIA = re.compile(r"(?:\s|;[^\n]*)*")
 
 
 class Unread(Exception):
@@ -73,6 +74,15 @@ def rewrite_struct(text, name, scalar, n):
                   constant, text)
 
     def instruction(m):
+        # The index regex can match a prefix, e.g. only i32 0 in
+        # `i32 0, i16 %lane`. The only legal comma after a complete
+        # instruction is a metadata attachment, not another GEP index.
+        # Look past newlines/comments as an index can continue there.
+        after = IR_TRIVIA.match(m.string, m.end()).end()
+        if m.string.startswith(",", after):
+            operand = IR_TRIVIA.match(m.string, after + 1).end()
+            if not m.string.startswith("!", operand):
+                raise Unread("a GEP with an index this pass does not read")
         i, field = index(m)
         # The mul keeps the element index's own type: the last index of an array GEP is the
         # struct-field selector and may be narrower (i64 element index, i32 field) — taking its
@@ -93,7 +103,7 @@ def rewrite_struct(text, name, scalar, n):
         return out + base + new
 
     text = re.sub(rf"^(?P<pad>\s*)(?P<res>{NAME}) = getelementptr (?P<flags>(?:inbounds |nuw |nusw )*){source}, "
-                  rf"ptr addrspace\(3\) (?P<base>{NAME}|@[\w.$]+|getelementptr [^()]*\([^()]*addrspace\(3\) @[\w.$]+, [^()]*\)), {indices}",
+                  rf"ptr addrspace\(3\) (?P<base>{NAME}|@[\w.$]+|getelementptr [^()]*\([^()]*addrspace\(3\) @[\w.$]+, [^()]*\)), {indices}(?=[ \t]*(?:[,;]|$))",
                   instruction, text, flags=re.M)
     left = re.search(rf"^.*{t}.*addrspace\(3\).*$", text, re.M)
     if left:
