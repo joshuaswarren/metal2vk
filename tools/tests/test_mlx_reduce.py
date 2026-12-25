@@ -133,6 +133,17 @@ class Reference(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "wrote past its output"):
             reduction.test_columns()
 
+    def test_a_write_before_the_output_is_detected(self):
+        reduction = Reduce()
+        for t in ("uint8", "bool_", "int64", "float16", "bfloat16"):
+            with self.subTest(type=t):
+                got = reduction.output(1, t)
+                got[0] = 1
+                reduction.check_guard(got, 1, t)
+                got.base[nax.GUARD - 1] = 1
+                with self.assertRaisesRegex(AssertionError, "wrote before its output"):
+                    reduction.check_guard(got, 1, t)
+
     def test_uint64_kernel_fixture_has_values_on_both_sides_of_the_high_bit(self):
         x = sample("max", "uint64", (1, 200))
         self.assertEqual(x.dtype, np.uint64)
@@ -171,13 +182,17 @@ class Reduce(base.Kernels):
     test_binary = test_unary = test_copy = test_ternary_and_binary_two = test_strided_shapes = None
 
     def output(self, n, t):
-        if t == "bool_":
-            # Use raw bytes: both canonical boolean values must differ from an unwritten output.
-            return np.full(n + nax.GUARD, 0xA5, dtype=np.uint8)
-        return array(np.full(n + nax.GUARD, 77), t)
+        """n elements with a guard behind them, as a view into an array that has a guard in front of them too."""
+        size = n + 2 * nax.GUARD
+        # Use raw bytes for bool: both canonical boolean values must differ from an unwritten output.
+        whole = np.full(size, 0xA5, dtype=np.uint8) if t == "bool_" else array(np.full(size, 77), t)
+        return whole[nax.GUARD:]
 
     def check_guard(self, got, n, t):
-        self.assertTrue((got[n:] == self.output(0, t)[0]).all(), "the kernel wrote past its output")
+        blank = self.output(0, t)[0]
+        self.assertTrue((got[n:] == blank).all(), "the kernel wrote past its output")
+        if got.base is not None:  # a view from output(), not a result this file put together itself
+            self.assertTrue((got.base[:nax.GUARD] == blank).all(), "the kernel wrote before its output")
 
     def equal(self, got, want, t):
         want = array(want, t).ravel()
@@ -240,9 +255,11 @@ class Reduce(base.Kernels):
             nested("looped", "sum", "float16", 5, (3, 2, 2), 4, 90, 32), nested("small", "sum", "float32", 1, (5,), 64, 7, 32),
             nested("small", "max", "bfloat16", 2, (2, 3), 32, 9, 32), nested("small", "sum", "int32", 2, (5, 9), 7, 13, 32),
             nested("small", "or", "bool_", 5, (3, 5, 4), 6, 11, 32),
-            # one output row (out_size 1), the first float16 and bool simple rows, and the
-            # each_lane cutoff: 8 non-row reductions put a lane on an output, 9 do not
-            simple("min", "float16", 33, 130, 32), simple("max", "uint8", 1, 64, 32), simple("or", "bool_", 34, 65, 64),
+            # the fewest output rows the simple kernel can take, the first float16 and bool simple rows, and the
+            # each_lane cutoff: 8 non-row reductions put a lane on an output, 9 do not.
+            # The simple kernel writes 4 rows at a time and backs up when fewer are left, so with fewer than 4 in all it
+            # writes before its output. MLX's dispatch never does that: it takes this kernel for 32 rows or more.
+            simple("min", "float16", 33, 130, 32), simple("max", "uint8", 4, 64, 32), simple("or", "bool_", 34, 65, 64),
             nested("small", "max", "int32", 1, (8,), 33, 5, 32), nested("small", "min", "bfloat16", 1, (9,), 33, 5, 32)])
 
     def test_columns(self):
