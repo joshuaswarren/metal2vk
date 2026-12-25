@@ -28,7 +28,8 @@ exactly as before (a module with no candidate is a byte-identical no-op):
   the phi itself), and exactly one other incoming (the entry value),
   the entry value resolves through bitcasts and single-index GEPs with at most one dynamic index to a
   root base that is a function argument or a global,
-  element sizes are known scalars / vectors / arrays of them (no structs), offsets fit in i32/i64.
+  element sizes are known scalars / vectors / arrays of them (no structs), offsets fit in the
+  pointer's index width (the byte index rides in i64 on 64-bit layouts, i32 on 32-bit).
 
 addrspacecast chains, multi-index GEPs and quoted labels are out of scope. Runs as a text pass before
 clspv, next to bfloat_to_i16 and flatten_single_member_structs; skip it with M2V_KEEP_PTR_PHI=1.
@@ -50,6 +51,20 @@ INT = re.compile(r"-?\d+$")
 
 def die(msg):
     sys.exit("pointer_phi_to_index: " + msg)
+
+
+def pointer_index_bits(text):
+    """The module's default pointer index width (the datalayout p: spec's idx field,
+    or its size when no idx field is given), or None when ambiguous. Same reading
+    as promote_ptr_arrays.py's helper."""
+    layouts = re.findall(r'^target datalayout = "([^"]*)"\s*$', text, re.M)
+    if len(layouts) != 1:
+        return None
+    defaults = [item for item in layouts[0].split("-") if item.startswith(("p:", "p0:"))]
+    if len(defaults) != 1:
+        return None
+    match = re.fullmatch(r"p(?:0)?:([0-9]+):[0-9]+(?::[0-9]+)?(?::([0-9]+))?", defaults[0])
+    return int(match.group(2) or match.group(1)) if match else None
 
 
 def incomings(phi):
@@ -119,9 +134,9 @@ class Func:
 def fresh(func, hint):
     """A '%m2v.<hint>.*' name family not colliding with anything in the function."""
     base = "m2v." + re.sub(r"[^\w]", ".", hint)[:36].strip(".")
-    while any("%" + base + s in func.defs for s in ("", ".idx", ".next", ".ptr", ".off")):
+    while any("%" + base + s in func.defs for s in ("", ".idx", ".next", ".ptr", ".off", ".off.c", ".off0")):
         base += ".x"
-    for s in (".idx", ".next", ".ptr", ".off"):
+    for s in (".idx", ".next", ".ptr", ".off", ".off.c", ".off0"):
         func.defs["%" + base + s] = -1
     return base
 
@@ -180,7 +195,7 @@ def walk(func, val, phi_name):
         last_base = base
 
 
-def plan_phi(func, i, m):
+def plan_phi(func, i, m, bits):
     """-> plan dict for one rewritable pointer phi, else None to leave it untouched."""
     phi_name, phi_ty, pairs = m.group(2), m.group(3), incomings(m)
     if pairs is None or len(pairs) < 2:
@@ -206,17 +221,27 @@ def plan_phi(func, i, m):
     # root gets the phi's own type
     base_text = entry["last_base_ty"] or f"{phi_ty} {entry['base']}"
     step = advance["const_bytes"]
-    width = advance["idx_ty"] or entry["idx_ty"] or "i32"
-    if entry["idx_ty"] and entry["idx_ty"] != width:
-        return None
-    if not -2**31 <= step < 2**31:
+    width = "i64" if bits == 64 else "i32"
+    lim = 1 << (bits - 1)
+    # The byte index rides at the pointer's index width: LLVM scales every GEP
+    # index in that width, so a narrower accumulator would wrap where the
+    # original pointer arithmetic did not (an i32 stride-256 loop over a >2 GiB
+    # table folds back under the base on a 64-bit layout). The spelled index
+    # types only decide how a dynamic entry index is converted; the step and
+    # entry offset literals must fit the emitted width.
+    if not -lim <= step < lim or not -lim <= entry["const_bytes"] < lim:
         return None
 
     new = fresh(func, phi_name.strip("%"))
     off_val, off_lines = "0", []
     if entry["dyn"] is not None:
         total = entry["const_bytes"]
-        off_lines = [f"  %{new}.off = mul {width} {entry['dyn']}, {entry['dyn_scale']}\n"]
+        dv = entry["dyn"]
+        if entry["idx_ty"] != width:
+            conv = "sext" if int(entry["idx_ty"][1:]) < bits else "trunc"
+            off_lines.append(f"  %{new}.off.c = {conv} {entry['idx_ty']} {dv} to {width}\n")
+            dv = f"%{new}.off.c"
+        off_lines.append(f"  %{new}.off = mul {width} {dv}, {entry['dyn_scale']}\n")
         off_val = f"%{new}.off"
         if total:
             off_lines.append(f"  %{new}.off0 = add {width} {off_val}, {total}\n")
@@ -244,10 +269,10 @@ def ptr_anchor(func, i):
     return j if j < len(func.lines) else i
 
 
-def rewrite_function(text, n):
+def rewrite_function(text, n, bits=64):
     lines = text.splitlines(keepends=True)
     func = Func(lines)
-    plans = [p for i, ln in enumerate(lines) if (m := PHI.match(ln)) and (p := plan_phi(func, i, m))]
+    plans = [p for i, ln in enumerate(lines) if (m := PHI.match(ln)) and (p := plan_phi(func, i, m, bits))]
     # loop-exit phis that forward one value (the gate_up tail shape) are replaced by that value: a
     # single-incoming phi is its incoming, and dropping the last pointer phis leaves clspv nothing
     # pointer-shaped to fold around
@@ -300,9 +325,12 @@ def main():
         die("usage: pointer_phi_to_index.py FILE.ll")
     path = pathlib.Path(sys.argv[1])
     text = path.read_text()
+    # LLVM's default for a module without an unambiguous p: spec is a 64-bit
+    # pointer; an i64 byte index stays exact modulo the real pointer width
+    bits = pointer_index_bits(text) or 64
     n = [0]
     # value names repeat per function, so each function is planned and rewritten on its own
-    result = "".join(rewrite_function(p, n) if p.startswith("define") else p
+    result = "".join(rewrite_function(p, n, bits) if p.startswith("define") else p
                      for p in re.split(r"(?m)^(?=define\s)", text))
     if result != text:
         path.write_text(result)
