@@ -108,11 +108,15 @@ class SlotBoundsTest(unittest.TestCase):
         lines, count = rewrite(BASE)
         self.assertEqual(count, 2)
         text = "".join(lines)
-        # the chain's fallback is the i64 zero (inttoptr null), and every slot
-        # including the last is compared explicitly — before the fix the
-        # fallback was the last slot's pointer, so an index >= 4 read the
-        # wrong row's address
-        self.assertIn("select i1 %psb5c, i64 %psb4, i64 0", text)
+        # the fallback is a loaded always-zero slot (%psbarr.s4), and every
+        # real slot including the last is compared explicitly — before the fix
+        # the fallback was the last slot's pointer, so an index >= 4 read the
+        # wrong row's address. The zero must be a load, not a literal i64 0:
+        # clspv folds the constant arm into OpConstantNull on a
+        # PhysicalStorageBuffer pointer, which spirv-val rejects.
+        self.assertIn("%psbarr.s4 = alloca i64", text)
+        self.assertIn("%psb5 = load i64, ptr %psbarr.s4", text)
+        self.assertIn("select i1 %psb6c, i64 %psb4, i64 %psb5", text)
         self.assertIn("icmp eq i64 %i, 3", text)
         self.assertIn("icmp eq i64 %i, 0", text)
 
@@ -122,7 +126,7 @@ class SlotBoundsTest(unittest.TestCase):
         self.assertEqual(count, 2)
         text = "".join(lines)
         self.assertIn("icmp eq i64 %i, 0", text)
-        self.assertIn("select i1 %psb2c, i64 %psb1, i64 0", text)
+        self.assertIn("select i1 %psb3c, i64 %psb1, i64 %psb2", text)
 
 
 if __name__ == "__main__":
