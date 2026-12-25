@@ -130,7 +130,7 @@ class Hoist(unittest.TestCase):
             "  ret void\n"
             "}\n"
         )
-        new = self._run(module)
+        new, _note = self._run(module)
         self.assertIn("ptr addrspace(1) noundef align 1 %m2vh0_of_a", new)
 
 
