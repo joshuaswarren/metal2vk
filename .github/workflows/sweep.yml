@@ -67,8 +67,10 @@ jobs:
         run: python3 -m unittest discover -s sweep/tests -p test_psb_vector_datalayout.py -v
       - name: Single-member struct flattening tests
         run: python3 -m unittest discover -s sweep/tests -p test_flatten_single_member_structs.py -v
-      - name: Pointer-phi index-width tests
-        run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_width.py -v
+      - name: Pointer-phi index-width and bounds tests
+        run: |
+          python3 -m unittest discover -s sweep/tests -p test_pointer_phi_width.py -v
+          python3 -m unittest discover -s sweep/tests -p test_pointer_phi_bounds.py -v
       - name: Pointer-phi address-space tests (the LLVM oracle skips without opt)
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_address_space.py -v
       - name: Mixed-address-space memcpy expansion tests
