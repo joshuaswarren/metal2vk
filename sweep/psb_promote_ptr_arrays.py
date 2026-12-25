@@ -28,7 +28,8 @@ bits are unchanged, so each pointer is exactly the raw table address the source 
 Each slot starts as 0, so an out-of-range index yields a null pointer exactly where the
 source had undefined behaviour. The array alloca, its geps and its cast are dropped when
 nothing reads them anymore. Anything else (a dynamic store, a second user of the cast,
-more than 16 slots, a pointer address space other than 1) is left untouched for clspv,
+more than 16 slots, a static slot index outside the array, a pointer address space
+other than 1) is left untouched for clspv,
 which then fails the module visibly instead of miscompiling it. Run after the dead
 row-copy structs are removed (opt -passes=function(dse)), which is what leaves every
 surviving pointer alloca in the shape this pass matches.
@@ -81,6 +82,12 @@ def rewrite_function(chunk):
         m = GEP_CONST.match(line)
         if m and m.group(3) in arrays:
             const_geps[m.group(2)] = (m.group(3), int(m.group(4)))
+    # a const gep index must land on a slot the demotion actually creates; an
+    # out-of-range one would be dropped with its stores aimed at a slot name
+    # that never existed, so the array stays untouched for clspv
+    for arr, j in const_geps.values():
+        if arr in arrays and j >= arrays[arr]:
+            arrays.pop(arr)
 
     casts = {}  # cast name -> array
     for line in chunk:
@@ -215,16 +222,13 @@ def rewrite_function(chunk):
                 seq += 1
                 out.append(f"{indent}%psb{seq} = load i64, ptr {slot(arr, j)}, align 8\n")
                 vals.append(f"%psb{seq}")
-            if slots == 1:
-                out.append(f"{indent}{m.group(2)} = inttoptr i64 {vals[0]} to ptr addrspace(1)\n")
-            else:
-                sel = vals[-1]
-                for j in range(slots - 2, -1, -1):
-                    seq += 1
-                    out.append(f"{indent}%psb{seq}c = icmp eq {idxty} {idx}, {j}\n")
-                    out.append(f"{indent}%psb{seq}s = select i1 %psb{seq}c, i64 {vals[j]}, i64 {sel}\n")
-                    sel = f"%psb{seq}s"
-                out.append(f"{indent}{m.group(2)} = inttoptr i64 {sel} to ptr addrspace(1)\n")
+            sel = "0"
+            for j in range(slots - 1, -1, -1):
+                seq += 1
+                out.append(f"{indent}%psb{seq}c = icmp eq {idxty} {idx}, {j}\n")
+                out.append(f"{indent}%psb{seq}s = select i1 %psb{seq}c, i64 {vals[j]}, i64 {sel}\n")
+                sel = f"%psb{seq}s"
+            out.append(f"{indent}{m.group(2)} = inttoptr i64 {sel} to ptr addrspace(1)\n")
             changed += 1
             continue
         out.append(line)

@@ -75,5 +75,55 @@ class DeclineUnmanagedConsumersTest(unittest.TestCase):
         self.assertEqual("".join(lines), source)
 
 
+class SlotBoundsTest(unittest.TestCase):
+    """An index outside the array must not produce a dangling slot name (static
+    gep) or a wrong live pointer (dynamic gep): the source had undefined
+    behaviour, so the demotion declines the former and yields null for the
+    latter, exactly as the module docstring promises."""
+
+    def test_static_gep_beyond_the_array_declines(self):
+        # %p addresses slot 5 of a 4-slot array; rewriting its store would aim
+        # at %psb<arr>.s5, a slot alloca the demotion never creates. The whole
+        # array must be left for clspv to fail visibly.
+        source = BASE.replace(
+            "  %c = addrspacecast",
+            "  %p = getelementptr inbounds ptr addrspace(1), ptr %arr, i64 5\n"
+            "  store ptr addrspace(1) null, ptr %p, align 8\n"
+            "  %c = addrspacecast", 1)
+        lines, count = rewrite(source)
+        self.assertEqual(count, 0)
+        self.assertEqual("".join(lines), source)
+
+    def test_static_gep_at_the_last_slot_still_promotes(self):
+        source = BASE.replace(
+            "  %c = addrspacecast",
+            "  %p = getelementptr inbounds ptr addrspace(1), ptr %arr, i64 3\n"
+            "  store ptr addrspace(1) null, ptr %p, align 8\n"
+            "  %c = addrspacecast", 1)
+        lines, count = rewrite(source)
+        self.assertEqual(count, 3)  # alloca demotion, the slot-3 store, the dynamic load
+        self.assertIn("store i64 0, ptr %psbarr.s3", "".join(lines))
+
+    def test_out_of_range_dynamic_index_yields_null_not_the_last_slot(self):
+        lines, count = rewrite(BASE)
+        self.assertEqual(count, 2)
+        text = "".join(lines)
+        # the chain's fallback is the i64 zero (inttoptr null), and every slot
+        # including the last is compared explicitly — before the fix the
+        # fallback was the last slot's pointer, so an index >= 4 read the
+        # wrong row's address
+        self.assertIn("select i1 %psb5c, i64 %psb4, i64 0", text)
+        self.assertIn("icmp eq i64 %i, 3", text)
+        self.assertIn("icmp eq i64 %i, 0", text)
+
+    def test_single_slot_dynamic_index_compares_zero(self):
+        source = BASE.replace("[4 x ptr addrspace(1)]", "[1 x ptr addrspace(1)]")
+        lines, count = rewrite(source)
+        self.assertEqual(count, 2)
+        text = "".join(lines)
+        self.assertIn("icmp eq i64 %i, 0", text)
+        self.assertIn("select i1 %psb2c, i64 %psb1, i64 0", text)
+
+
 if __name__ == "__main__":
     unittest.main()
