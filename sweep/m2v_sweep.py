@@ -1848,12 +1848,62 @@ def compile_entry(src_path, name=None, outdir=None, include_dirs=None, setname="
     return row, paths
 
 
+def row_reduce_offset_arrays(text):
+    """`const device T* inputs[N_WRITES]` in reduce_row.h's per_thread_row_reduce is a private array of pointers. A
+    loop index into it keeps opt's SROA from splitting it, and an alloca of pointers has no SPIR-V type: the
+    producer refuses the module ("no SPIR-V type for pointer-typed data"). Respell the array as element offsets
+    against one base pointer: inputs[j][i] reads in[inputs[j] + i]. Offsets accumulate exactly as the pointers
+    did (both stride the same element count); a private array of integers lowers cleanly. The loops that filled
+    the array fill the offsets with the same values minus the shared base."""
+    text = text.replace(
+        "    thread U totals[N_WRITES],\n    const device T* inputs[N_WRITES],\n    int blocks,",
+        "    thread U totals[N_WRITES],\n    const device T* in,\n    int64_t inputs[N_WRITES],\n    int blocks,")
+    text = text.replace("cast_to<U>(inputs[j][i])", "cast_to<U>(in[inputs[j] + i])")
+    text = text.replace(
+        "  const device T* inputs[N_WRITES];\n  inputs[0] = in + lid_x * N_READS;\n"
+        "  for (int i = 1; i < N_READS; i++) {\n    inputs[i] = inputs[i - 1] + reduction_size;\n  }",
+        "  int64_t inputs[N_WRITES];\n  inputs[0] = lid_x * N_READS;\n"
+        "  for (int i = 1; i < N_READS; i++) {\n    inputs[i] = inputs[i - 1] + int64_t(reduction_size);\n  }")
+    text = text.replace(
+        "  const device T* inputs[N_WRITES];\n  in += lid_x * N_READS;\n"
+        "  for (int i = 0; i < N_READS; i++) {\n    inputs[i] = in + elem_to_loc(row_idx + i, shape, strides, ndim);\n  }",
+        "  int64_t inputs[N_WRITES];\n  in += lid_x * N_READS;\n"
+        "  for (int i = 0; i < N_READS; i++) {\n    inputs[i] = elem_to_loc(row_idx + i, shape, strides, ndim);\n  }")
+    text = text.replace(
+        "      totals, inputs, blocks, extra, lsize_x, lid_x);",
+        "      totals, in, inputs, blocks, extra, lsize_x, lid_x);")
+    text = re.sub(
+        r"    per_thread_row_reduce<([^\n]+)>\(\n        &row_total, &row, blocks, extra, lsize\.x, lid\.x\);",
+        r"    int64_t m2v_row_off[1] = {0};\n    per_thread_row_reduce<\1>(\n        &row_total, row, m2v_row_off, blocks, extra, lsize.x, lid.x);",
+        text)
+    return text
+
+
+def row_reduce_each_lane_bound(text):
+    """row_reduce_small's each-lane path writes out[out_idx] for every lane, relying on Metal's dispatch_threads
+    to launch no lane past the output. Vulkan launches whole threadgroups, so the tail lanes exist and write
+    past the buffer ("the kernel wrote past its output"). Bound the whole lane body by the output's element
+    count, the product of the shape the non-reduced dims spell."""
+    return re.sub(
+        r"(    \w+ out_idx = tid\.x \+ tsize\.x \* \w+\(tid\.y\);)\n"
+        r"(    in \+= elem_to_loc<\w+>\(out_idx, shape, strides, ndim\);\n"
+        r"    for \(uint r = 0; r < non_row_reductions; r\+\+\) \{\n"
+        r"      row = in \+ loop\.location\(\);\n"
+        r"      thread_reduce<[^\n]+>\(total_val, row, blocks, extra\);\n"
+        r"      loop\.next\(reduce_shape, reduce_strides\);\n"
+        r"    \}\n)"
+        r"    out\[out_idx\] = total_val;",
+        r"\1\n    int64_t m2v_out_elems = 1;\n    for (int d = 0; d < ndim; d++) {\n      m2v_out_elems *= shape[d];\n    }\n"
+        r"    if (out_idx < m2v_out_elems) {\n\2      out[out_idx] = total_val;\n    }",
+        text)
+
+
 def rewrite_source(src):
     """The source passes, in the order the driver runs them: the Metal spellings that C++ for OpenCL does not take, respelled. Each pass
     says in its own text what it changes and why."""
     for rewrite in (strip_annotate, norm_decls, bfloat_literals, float_literals, mlx_elementwise_spellings, function_constant_defaults,
                     builtin_collisions, uzu_compat, vec_declarations, vec_ctor_calls, wrapped_deduction, identity_deduction,
-                    program_const_values, class_conditional_operands):
+                    program_const_values, class_conditional_operands, row_reduce_offset_arrays, row_reduce_each_lane_bound):
         src = rewrite(src)
     return src
 

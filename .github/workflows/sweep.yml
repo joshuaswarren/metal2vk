@@ -83,7 +83,7 @@ jobs:
         run: python3 -m unittest discover -s tools/tests -p test_census.py -v
       - name: clspv apply-script contract tests
         run: python3 -m unittest discover -s clspv-patches -p test_apply_patches.py -v
-      - name: Host tools CPU-only tests
+      - name: Repo tool-script tests (parse-uzu-metrics, census counts, header stubs)
         run: python3 -m unittest discover -s tools/tests -p test_tools.py -v
 
   clspv:
@@ -154,6 +154,7 @@ jobs:
           SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
           SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
         run: |
+          python3 -m unittest discover -s tools/tests -p test_coopmat_matmul2d.py -v
           python3 -m unittest discover -s tools/tests -p test_coopmat_epilogue.py -v
           python3 -m unittest discover -s tools/tests -p test_coopmat_bf16_tile.py -v
           python3 -m unittest discover -s tools/tests -p test_coopmat_conv2d.py -v
