@@ -43,8 +43,9 @@ import parity_refs
 
 MAX_SUBMIT_S = 5.0
 REFLECT = HERE.parent / "m2v-reflect.py"
-POISON = {"bf16": b"\xc1\x7f", "f32": b"\xde\xc0\xfc\x7f",
-          "u32": b"\xde\xc0\xad\xde", "i32": b"\xde\xc0\xad\xde"}
+POISON = {"bf16": b"\xc1\x7f", "f32": b"\xde\xc0\xfc\x7f", "f16": b"\xff\x7f",
+          "u32": b"\xde\xc0\xad\xde", "i32": b"\xde\xc0\xad\xde",
+          "i64": b"\xde\xc0\xad\xde\xde\xc0\xad\xde"}
 
 
 def reflect(spv):
@@ -63,7 +64,9 @@ def first_kernel(refl):
 def poison_bytes(code, shape):
     size = int(np.prod(shape)) * pc.DTYPES[code][0]
     unit = POISON[code]
-    return unit * (size // len(unit))
+    # exactly `size` bytes: a shorter buffer feeds the kernel less memory than
+    # the output it writes, and the tail left over reads as a mismatch
+    return (unit * -(-size // len(unit)))[:size]
 
 
 def const_bytes(spec):

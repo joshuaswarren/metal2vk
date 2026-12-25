@@ -71,3 +71,34 @@ class Compare(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# parity_compare.poison_bytes: every dtype code parity_common registers must
+# have a poison pattern, and the fill must be exactly the buffer's size --
+# POISON named only four of the six DTYPES codes, so an f16 or i64 output spec
+# raised KeyError mid-sweep and killed the whole run (results are written at
+# the end), and `unit * (size // len(unit))` could return a buffer shorter
+# than the kernel's output.
+
+spec = importlib.util.spec_from_file_location(
+    "parity_compare", HERE.parent / "parity_compare.py")
+pcmp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pcmp)
+
+
+class PoisonBytes(unittest.TestCase):
+    def test_every_dtype_code_has_a_poison_pattern(self):
+        for code in pc.DTYPES:
+            self.assertIn(code, pcmp.POISON, code)
+
+    def test_poison_bytes_is_exactly_the_output_size(self):
+        self.assertEqual(len(pcmp.poison_bytes("f32", (3,))), 12)
+        self.assertEqual(pcmp.poison_bytes("bf16", (1,)), b"\xc1\x7f")
+        self.assertEqual(len(pcmp.poison_bytes("i64", (5,))), 40)
+        self.assertEqual(len(pcmp.poison_bytes("f16", (7,))), 14)
+
+    def test_f16_and_i64_outputs_do_not_raise(self):
+        # Previously KeyError: both are valid DTYPES codes (i64 is already an
+        # input spec code) but had no POISON entry.
+        self.assertEqual(pcmp.poison_bytes("f16", (2,)), b"\xff\x7f" * 2)
+        self.assertTrue(pcmp.poison_bytes("i64", (1,)).startswith(b"\xde\xc0"))
