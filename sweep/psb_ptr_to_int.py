@@ -171,7 +171,12 @@ def gep_offset(src_ty, idxs, types):
                     if not ml:
                         return None
                     acc = -(-acc // ml[1]) * ml[1] + ml[0]
-                off += acc
+                jl = layout(members[j], types)
+                if not jl:
+                    return None
+                # member j starts at its own alignment after the last member's
+                # end, not at that end: {i8, i32} member 1 is at 4, not 1
+                off += -(-acc // jl[1]) * jl[1]
                 cur = members[j]
                 continue
             m = re.fullmatch(r"\[(\d+) x (.+)\]", cur)
