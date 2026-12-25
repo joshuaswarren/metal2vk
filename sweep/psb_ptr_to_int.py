@@ -100,7 +100,8 @@ def layout(ty, types):
         bits = int(m.group(1))
         if bits % 8:
             return None
-        return (bits // 8, max(1, bits // 8))
+        size = bits // 8
+        return (size, 1 << (size - 1).bit_length())  # an LLVM alignment is a power of two: i24->4, i48->8
     if body := deref(ty, types):
         return layout(body, types)
     if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
@@ -165,6 +166,8 @@ def gep_offset(src_ty, idxs, types):
                     return None  # dynamic struct member index
                 members = split_top(cur[1:-1])
                 j = int(iop)
+                if j >= len(members):
+                    return None  # a member index outside the struct is not for us to model
                 acc = 0
                 for mem in members[:j]:
                     ml = layout(mem, types)

@@ -262,6 +262,7 @@ jobs:
           python3 sweep/tests/run.py
           python3 -m unittest discover -s sweep/tests -p test_promote_ptr_arrays.py -v
           python3 -m unittest discover -s sweep/tests -p test_psb_promote_ptr_arrays.py -v
+          python3 -m unittest discover -s sweep/tests -p test_psb_ptr_to_int.py -v
           M2V_REQUIRE_E2E=1 python3 -m unittest discover -s sweep/tests -p test_pointer_phi_incomings.py -v
 
       - name: m2v-compile CLI self-checks
