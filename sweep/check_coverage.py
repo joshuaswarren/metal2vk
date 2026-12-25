@@ -49,7 +49,7 @@ def main():
         print(f"warning: {k}: clspv did not finish in time (not counted as a regression)")
     for k in broken:
         r = by_key.get(k)
-        print(f"REGRESSION: {k}: " + ("missing from the sweep" if r is None else f"{r['error'][:160]}"))
+        print(f"REGRESSION: {k}: " + ("missing from the sweep" if r is None else f"{(r.get('error') or '')[:160]}"))
     gained = sorted(valid - floor)
     if gained:
         print(f"{len(gained)} entries are valid now and not in the floor; run with --update and commit it to keep them")
