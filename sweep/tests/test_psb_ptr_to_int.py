@@ -1,6 +1,9 @@
-"""psb_ptr_to_int byte-GEP offsets must honour struct member alignment."""
+"""psb_ptr_to_int byte-GEP offsets must honor alignment and LLVM index semantics."""
 import importlib.util
 import pathlib
+import re
+import shutil
+import subprocess
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -66,6 +69,78 @@ class GepBoundTest(unittest.TestCase):
         # members[9] must decline, not raise IndexError mid-pass.
         self.assertIsNone(
             psb.gep_offset("%Row", [("i64", "0"), ("i32", "9")], self.TYPES))
+
+
+class GepIndexWidthTest(unittest.TestCase):
+    ROW = "{ [3 x ptr addrspace(1)], i64 }"
+    # One %Row occupies 32 bytes and each pointer in member 0 occupies 8.
+    CASES = (
+        ("i8 255", -32),
+        ("i8 -1", -32),
+        ("i128 18446744073709551618", 64),
+        ("i64 9223372036854775807", -32),
+        ("i32 1, i32 0, i8 255", 24),
+    )
+
+    def module(self, indices, params=""):
+        return f'''target datalayout = "e-p:64:64-p1:64:64-i64:64"
+%Row = type {self.ROW}
+
+define i64 @offset({params}) {{
+  %base = inttoptr i64 0 to ptr addrspace(1)
+  %field = getelementptr %Row, ptr addrspace(1) %base, {indices}
+  %off = ptrtoint ptr addrspace(1) %field to i64
+  ret i64 %off
+}}
+'''
+
+    def lower(self, ir):
+        lines, changed = psb.flatten_geps(ir.splitlines(keepends=True), {"Row": self.ROW})
+        self.assertEqual(changed, 1)
+        return "".join(lines)
+
+    def test_constant_indices_use_signed_width_and_wrapping_offset(self):
+        for indices, offset in self.CASES:
+            with self.subTest(indices=indices):
+                result = self.lower(self.module(indices))
+                self.assertIn(f"%field = getelementptr i8, ptr addrspace(1) %base, i64 {offset}\n", result)
+
+    def test_dynamic_index_casts_to_i64_before_scaling(self):
+        for index_type, cast in (("i16", "sext"), ("i64", None), ("i128", "trunc")):
+            with self.subTest(index_type=index_type):
+                result = self.lower(self.module(f"{index_type} %slot", f"{index_type} %slot"))
+                if cast:
+                    self.assertIn(f"%psbg1 = {cast} {index_type} %slot to i64\n", result)
+                    self.assertIn("%psbg2 = mul i64 %psbg1, 32\n", result)
+                else:
+                    self.assertNotRegex(result, r"\b(?:sext|trunc)\b")
+                    self.assertIn("%psbg1 = mul i64 %slot, 32\n", result)
+
+    def test_mixed_wide_dynamic_index_with_negative_member_element(self):
+        ir = self.module("i128 %slot, i32 0, i8 255", "i128 %slot")
+        result = self.lower(ir)
+        self.assertIn("%psbg1 = trunc i128 %slot to i64\n", result)
+        self.assertIn("%psbg2 = mul i64 %psbg1, 32\n", result)
+        self.assertIn("%psbg3 = add i64 %psbg2, -8\n", result)
+
+    def test_llvm_agrees_on_original_and_lowered_offsets(self):
+        opt = shutil.which("opt-23") or shutil.which("opt")
+        if not opt:
+            self.skipTest("LLVM opt not installed")
+        version = subprocess.check_output([opt, "--version"], text=True, timeout=10)
+        match = re.search(r"LLVM version (\d+)", version)
+        flags = ["-opaque-pointers"] if match and int(match[1]) < 15 else []
+        for indices, offset in self.CASES:
+            original = self.module(indices)
+            for variant, ir in (("original", original), ("lowered", self.lower(original))):
+                with self.subTest(indices=indices, variant=variant):
+                    output = subprocess.check_output(
+                        [opt, *flags, "-passes=instcombine", "-S", "-o", "-", "-"],
+                        input=ir, text=True, timeout=10)
+                    self.assertRegex(output, rf"\bret i64 {offset}\b")
+        wide = self.lower(self.module("i128 %slot", "i128 %slot"))
+        subprocess.run([opt, *flags, "-passes=verify", "-disable-output", "-"],
+                       input=wide, text=True, check=True, timeout=10)
 
 
 if __name__ == "__main__":
