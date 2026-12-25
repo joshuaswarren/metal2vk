@@ -34,7 +34,9 @@ import sys
 
 DEF = re.compile(r'^%("([^"]+)"|[\w.$-]+) = type \{ (.+) \}\s*$')
 VECTOR = re.compile(r"^<\d+ x [iufhd][\w*]*>$")
-GEP = re.compile(r"^((?:tail )?getelementptr(?:\s+\w+)*)\s+(.+)$")
+# A GEP line keeps its result name: `%g = getelementptr ...`. Matching the opcode at the start of the
+# line is why the member-walk check below never fired; the optional name prefix covers quoted results too.
+GEP = re.compile(r'^\s*(?:%(?:"[^"]*"|[\w.$-]+)\s*=\s*)?(?:tail )?getelementptr(?:\s+\w+)*\s+(.+)$')
 
 
 def die(msg):
@@ -47,9 +49,30 @@ def spellings(name):
     return [f'%"{e}"', f"%{e}"]
 
 
+def operands(rest):
+    """The comma-separated parts of an instruction tail, honouring the commas inside quoted names.
+
+    A quoted type name may contain a comma — `%"struct.metal::pair<float, float>"` — and a plain
+    split(",") cuts that name in half, hiding both the source type and the member index that follows."""
+    parts, cur, quoted = [], [], False
+    for ch in rest:
+        if ch == '"':
+            quoted = not quoted
+            cur.append(ch)
+        elif ch == "," and not quoted:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
 def needs_struct_shape(name, body):
     """True when some instruction uses the struct shape of the type and would not survive flattening."""
-    toks = "|".join(re.escape(s) for s in spellings(name))
+    # spellings() already returns escaped patterns; escaping them a second time turns `s\.v` into
+    # `s\\.v` and the guard matches nothing at all — the check was dead for every dotted name.
+    toks = "|".join(spellings(name))
     for ln in body.splitlines():
         code = ln.split(";")[0]
         if not re.search(toks, code):
@@ -58,14 +81,14 @@ def needs_struct_shape(name, body):
             return True
         g = GEP.match(code.strip())
         if g:
-            src = g.group(2).split(",")[0].strip()
+            parts = operands(g.group(1))
+            src = parts[0].strip()
             if re.fullmatch(toks, src):
                 return True
             m = re.fullmatch(r"\[\d+ x (?:" + toks + r")\]", src)
             if m:
                 # Indices are everything after the pointer operand; a third one walks the (former) struct.
-                idxs = g.group(2).split(",")[2:]
-                if len(idxs) > 2:
+                if len(parts) - 2 > 2:
                     return True
         # By-value use: on a call, define or declare the type name directly followed by a value, function or
         # struct literal opening. (A store or phi spelling the type before a value or bracket list survives
@@ -97,4 +120,5 @@ def main():
     p.write_text("".join(lines))
 
 
-main()
+if __name__ == "__main__":
+    main()
