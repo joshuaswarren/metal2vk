@@ -52,9 +52,10 @@ STORE = re.compile(
     r"^(\s*)store ptr addrspace\(1\) (%[\w.]+|null), (ptr(?: addrspace\(\d+\))?) (%[\w.]+), align (\d+)\s*$"
 )
 TYPEDEF = re.compile(r"^%([\w.]+) = type (.+?)\s*$")
+DECIMAL_INDEX = r"-?\d+"
 GEP = re.compile(
     r"^(\s*)(%[\w.]+) = getelementptr ((?:(?:inbounds|nuw|inrange)\s+)*)([^,]+?), "
-    r"(ptr(?: addrspace\(\d+\))?) (%[\w.]+)((?:, i\d+ (?:%[\w.]+|\d+))*)\s*$"
+    rf"(ptr(?: addrspace\(\d+\))?) (%[\w.]+)((?:, i[1-9]\d* (?:%[\w.]+|{DECIMAL_INDEX}))*)\s*$"
 )
 
 PRIMS = {"void": (0, 1), "half": (2, 2), "bfloat": (2, 2), "float": (4, 4), "double": (8, 8)}
@@ -176,6 +177,12 @@ def contains_ptr(ty, types, seen=frozenset()):
     return False
 
 
+def signed_at_width(value, bits):
+    """Interpret the low `bits` as a signed LLVM integer."""
+    sign = 1 << (bits - 1)
+    return (value + sign) % (2 * sign) - sign
+
+
 def gep_offset(src_ty, idxs, types, integer_abi=SPIR64_INTEGER_ABI, vector_abi=None):
     """(literal byte offset, [(operand, index type, byte stride)]) or None.
 
@@ -225,11 +232,16 @@ def gep_offset(src_ty, idxs, types, integer_abi=SPIR64_INTEGER_ABI, vector_abi=N
             # Array elements consume their allocation size. Within a vector,
             # lanes are adjacent and have no individual ABI padding.
             stride = el[0] if v else align_up(*el)
-        if re.fullmatch(r"\d+", iop):
-            off += int(iop) * stride
+        if re.fullmatch(DECIMAL_INDEX, iop):
+            # GEP sign-extends narrow operands and truncates wide ones before
+            # scaling. The unsigned spelling `i8 255` means a step of -1.
+            width = min(int(ity[1:]), 64)
+            off += signed_at_width(int(iop), width) * stride
         else:
-            ssa.append((iop, ity, stride))
-    return (off, ssa)
+            ssa.append((iop, ity, signed_at_width(stride, 64)))
+    # The byte GEP uses i64; a smaller pointer index width truncates its
+    # operand again, which preserves the low bits of all sums and products.
+    return (signed_at_width(off, 64), ssa)
 
 
 def flatten_geps(lines, types):
@@ -244,7 +256,7 @@ def flatten_geps(lines, types):
                 ity, _, iop = part.partition(" ")
                 pairs.append((ity, iop))
             if all(
-                re.fullmatch(r"i\d+", a) and re.fullmatch(r"%[\w.]+|\d+", b)
+                re.fullmatch(r"i[1-9]\d*", a) and re.fullmatch(rf"%[\w.]+|{DECIMAL_INDEX}", b)
                 for a, b in pairs
             ):
                 r = gep_offset(src_ty, pairs, types, integer_abi, vector_abi)
@@ -255,12 +267,12 @@ def flatten_geps(lines, types):
                         seq += 1
                         v = f"%psbg{seq}"
                         if ity != "i64":
-                            out.append(f"{indent}{v} = sext {ity} {name} to i64\n")
+                            cast = "sext" if int(ity[1:]) < 64 else "trunc"
+                            out.append(f"{indent}{v} = {cast} {ity} {name} to i64\n")
+                            name = v
                             seq += 1
                             v = f"%psbg{seq}"
-                            out.append(f"{indent}{v} = mul i64 {v}, {stride}\n")
-                        else:
-                            out.append(f"{indent}{v} = mul i64 {name}, {stride}\n")
+                        out.append(f"{indent}{v} = mul i64 {name}, {stride}\n")
                         if total is None:
                             total = v
                         else:
