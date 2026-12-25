@@ -164,7 +164,11 @@ def walk(func, val, phi_name):
         if base == phi_name:
             if not INT.match(idx):
                 return None
-            return {"advance": True, "const_bytes": int(idx) * size, "idx_ty": idx_ty,
+            # const_bytes already holds the constant hops walked between the
+            # incoming value and this GEP — the stride is the whole chain,
+            # not the last hop alone (a two-step x+=256 rewrite of a +=512
+            # loop would otherwise feed idx a halved step).
+            return {"advance": True, "const_bytes": const_bytes + int(idx) * size, "idx_ty": idx_ty,
                     "def_i": i}
         if base == name:
             return None  # self-referential but not the advance: a cycle
