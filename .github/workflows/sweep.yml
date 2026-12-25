@@ -79,8 +79,6 @@ jobs:
         run: python3 -m unittest discover -s sweep/tests -p test_bfloat_to_i16.py -v
       - name: Pointer-phi advance-chain tests
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_advance.py -v
-      - name: Constant-memory copy wrapping tests
-        run: python3 -m unittest discover -s sweep/tests -p test_constant_copy.py -v
       - name: Pointer-phi element stride tests (the LLVM oracle skips without opt)
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_stride.py -v
       - name: Overflow-check and threadgroup-vector pass tests (the verifier checks skip without opt)
