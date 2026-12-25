@@ -7,6 +7,7 @@ import contextlib
 import importlib.util
 import io
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -135,6 +136,63 @@ class Hoist(unittest.TestCase):
         self.assertIn("ptr addrspace(1) noundef %m2vh0_of_a", new)
         self.assertNotIn("align 1 %m2vh0_of_a", new)
         self.assertNotIn("align 4 %m2vh0_of_a", new)
+
+
+    def test_reused_ssa_names_do_not_hide_live_members_in_other_kernels(self):
+        for names in (("%field", "%view", "%p"), ("%0", "%1", "%2")):
+            with self.subTest(names=names):
+                field, view, ptr = names
+
+                def kernel(name, member):
+                    return (
+                        f"define spir_kernel void @{name}(ptr addrspace(1) %row) #0 {{\n"
+                        "entry:\n"
+                        f"  {field} = getelementptr %struct.{name}, ptr addrspace(1) %row, i32 0, i32 {member}\n"
+                        f"  {view} = addrspacecast ptr addrspace(1) {field} to ptr addrspace(4)\n"
+                        f"  {ptr} = load ptr addrspace(1), ptr addrspace(4) {view}, align 4\n"
+                        f"  store i32 1, ptr addrspace(1) {ptr}, align 4\n"
+                        "  ret void\n}\n"
+                    )
+
+                text = (
+                    'target datalayout = "e-p:32:32"\n'
+                    "%struct.First = type { ptr addrspace(1), ptr addrspace(1) }\n"
+                    "%struct.Second = type { ptr addrspace(1), ptr addrspace(1) }\n\n"
+                    + kernel("First", 0) + kernel("Second", 1)
+                    + "attributes #0 = { nounwind }\n"
+                )
+                new, note = self._run(text)
+                self.assertIn("%struct.First = type { ptr addrspace(1), i32 }", new)
+                self.assertIn("%struct.Second = type { i32, ptr addrspace(1) }", new)
+                self.assertEqual(new.count(f"{ptr} = load ptr addrspace(1)"), 2)
+                self.assertIn("retyped 2 struct(s)", note)
+
+    def test_casts_in_separate_functions_cannot_form_a_trace_cycle(self):
+        text = (
+            'target datalayout = "e-p:32:32"\n'
+            "%struct.Row = type { ptr addrspace(1), ptr addrspace(1) }\n\n"
+            "define spir_kernel void @k(ptr addrspace(1) %row) #0 {\n"
+            "entry:\n"
+            "  %field = getelementptr %struct.Row, ptr addrspace(1) %row, i32 0, i32 0\n"
+            "  %view = addrspacecast ptr addrspace(1) %field to ptr addrspace(4)\n"
+            "  %p = load ptr addrspace(1), ptr addrspace(4) %view, align 4\n"
+            "  store i32 1, ptr addrspace(1) %p, align 4\n"
+            "  ret void\n}\n"
+            "define internal spir_func ptr addrspace(1) @as_device(ptr addrspace(4) %view) #0 {\n"
+            "entry:\n"
+            "  %field = addrspacecast ptr addrspace(4) %view to ptr addrspace(1)\n"
+            "  ret ptr addrspace(1) %field\n}\n"
+            "attributes #0 = { nounwind }\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "mod.ll"
+            path.write_text(text)
+            # Bound the subprocess: the old global map found an artificial
+            # %field -> %view -> %field cycle instead of finishing.
+            subprocess.run([sys.executable, spec.origin, str(path)], check=True, timeout=10)
+            new = path.read_text()
+        self.assertIn("%struct.Row = type { ptr addrspace(1), i32 }", new)
+        self.assertIn("%field = addrspacecast ptr addrspace(4) %view to ptr addrspace(1)", new)
 
 
 if __name__ == "__main__":
