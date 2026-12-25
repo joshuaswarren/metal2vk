@@ -66,5 +66,38 @@ class Shapes(unittest.TestCase):
         self.assertIsNone(cc.rewrite(text, _COPY_DIAG, "k.cl"))
 
 
+# -- reported span at the file end (PR #208)
+
+TEXT = "kernel void k() { S s = q; }"  # 28 columns, no trailing newline
+PATH = "/tmp/k.cl"
+NOTE = (PATH + ":1:10: note: candidate constructor (the implicit copy constructor) not viable: cannot bind "
+        "reference in address space '__constant' to object in address space '__generic' in 1st argument")
+
+
+def diag(range_):
+    return ("%s:1:%d:%s: error: no matching constructor for initialization of 'const __private Slot'\n%s\n"
+            % (PATH, int(range_.split("-")[0].split(":")[1]), "{" + range_ + "}", NOTE))
+
+
+class Spans(unittest.TestCase):
+    def test_a_range_at_the_file_end_is_skipped_not_indexed(self):
+        # {1:29-1:29} resolves to (28, 28): the position one past the last
+        # byte. text[28] used to raise IndexError.
+        spans, _ = cc._spans(TEXT, diag("1:29-1:29"), PATH)
+        self.assertEqual(spans, [])
+
+    def test_a_range_at_the_last_byte_wraps(self):
+        # {1:25-1:26} is the "q" at offset 24, one byte wide inside the file
+        spans, _ = cc._spans(TEXT, diag("1:25-1:26"), PATH)
+        self.assertEqual(spans, [(24, 25)])
+
+    def test_rewrite_wraps_the_expression(self):
+        out = cc.rewrite(TEXT, diag("1:25-1:26"), PATH)
+        self.assertEqual(out, "kernel void k() { S s = " + cc.HELPER + "(q); }")
+
+    def test_rewrite_of_no_span_is_none(self):
+        self.assertIsNone(cc.rewrite(TEXT, diag("1:29-1:29"), PATH))
+
+
 if __name__ == "__main__":
     unittest.main()

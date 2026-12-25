@@ -157,8 +157,8 @@ def _spans(text, diagnostics, path):
     spans, touched = [], set()
     for l0, c0, l1, c1 in failed_copies(diagnostics, path):
         a, b = offset(l0, c0), offset(l1, c1)
-        if a is None or b is None:
-            continue
+        if a is None or b is None or not a < b <= len(text):
+            continue  # a range at or past the file end is outside the text like any other
         # `Slot s{slots[i]};`: the range is the braces, the expression is what they hold
         if text[a] == "{" and text[b - 1] == "}" and _one_expression(text[a + 1:b - 1]) and "," not in text[a + 1:b - 1]:
             a, b = a + 1, b - 1
