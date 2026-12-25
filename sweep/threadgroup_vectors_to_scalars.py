@@ -116,18 +116,14 @@ def rewrite(text):
     if re.search(r"%[^\s,()]*\.(?:scalar|field)\b", text):  # the names this pass gives
         return text, 0
     for name, (scalar, n) in vector_structs(text).items():
-        original = text
         try:
+            # rewrite_struct works on its own copy and returns it only on
+            # success: when it raises Unread the assignment never happens,
+            # so `text` here is still byte-for-byte the module as it
+            # arrived - no restore line is needed (or possible: the failed
+            # call's half-changed copy is unreachable garbage).
             text, k = rewrite_struct(text, name, scalar, n)
         except Unread as e:
-            # rewrite_struct mutates as it goes (the declaration, then the
-            # constant GEPs, then the instruction GEPs) and raises at the
-            # final left-in-threadgroup-memory scan, after those subs ran.
-            # A refusal must leave the module byte-for-byte as it arrived -
-            # the docstring's "left as it is" - not half-rewritten with the
-            # variable already scalar and a whole-struct use still naming
-            # the old type.
-            text = original
             print(f"{name} stays: {e}")
             continue
         count += k
