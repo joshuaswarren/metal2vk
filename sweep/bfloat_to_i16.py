@@ -128,6 +128,17 @@ def arg_tokens(rest):
     return args
 
 
+def bitcast_tok(tok, lanes):
+    """The operand of a same-width bfloat<->i16 bitcast, respelled when it carried a bfloat constant spelling."""
+    if tok.startswith("0xH"):
+        return str(int(tok[3:], 16))
+    if re.fullmatch(r"-?\d+\.\d+e[+-]\d+|-?\d+\.\d+|[-+]?inf|[-+]?[qs]?nan(?:\(0x[0-9A-Fa-f]+\))?", tok):
+        return str(bf16_bits(tok))
+    if tok == "zeroinitializer" and not lanes:
+        return "0"
+    return tok
+
+
 def bf16_bits(dec):
     """The bf16 bit pattern of a float spelling (exact: LLVM prints bf16 values, which widen losslessly); any NaN is 0x7FC0."""
     import struct
@@ -154,8 +165,8 @@ def main():
     rx_binop = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*(fadd|fsub|fmul|fdiv|frem)\s+{VT}\s+(\S+)\s*,\s*(\S+)\s*$")
     rx_fneg = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fneg\s+{VT}\s+(\S+)\s*$")
     rx_fcmp = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fcmp\s+(\w+)\s+{VT}\s+(\S+)\s*,\s*(\S+)\s*$")
-    rx_fpext = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fpext\s+{VT}\s+(\S+)\s+to\s+(?:<\d+ x )?float(?: x \d+)?>?\s*$")
-    rx_fptrunc = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fptrunc\s+(?:<\d+ x )?float(?: x \d+)?>?\s+(\S+)\s+to\s+{VT}\s*$")
+    rx_fpext = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fpext\s+{VT}\s+(\S+)\s+to\s+((?:<\d+ x )?(?:float|double)(?: x \d+)?>?)\s*$")
+    rx_fptrunc = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fptrunc\s+((?:<\d+ x )?(?:float|double)(?: x \d+)?>?)\s+(\S+)\s+to\s+{VT}\s*$")
     rx_call = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*call\s+{VT}\s+(@llvm\.[\w.]+)\((.*)\)\s*$")
     rx_decl = re.compile(rf"^declare\s+{VT}\s+(@llvm\.[\w.]+)\(([^)]*)\)\s*(#.*)?$")
     rx_hex = re.compile(r"\bbfloat 0xH([0-9A-Fa-f]{4})\b")
@@ -199,11 +210,35 @@ def main():
             continue
         m = rx_fpext.match(code)
         if m:
-            widen_value(m.group(1), m.group(4), int(m.group(2) or 0), out)
+            dst, lanes, tok, ty = m.group(1), int(m.group(2) or 0), m.group(4), m.group(5)
+            tl = re.match(r"<(\d+) x", ty)
+            if int(tl.group(1) if tl else 0) != lanes:
+                die(f"fpext changes the lane count: {code.strip()}")
+            if "double" in ty:
+                # bf16 widens exactly to float; a further fpext carries it to double losslessly.
+                # The float step's name starts with a letter: LLVM's lexer reads a name that
+                # starts with a digit as a value number, so %7w would be value 7 plus a stray w.
+                widen_value(f"f{dst}w", tok, lanes, out)
+                vf = f"<{lanes} x float>" if lanes else "float"
+                out.append(f"  %{dst} = fpext {vf} %f{dst}w to {ty}\n")
+            else:
+                widen_value(dst, tok, lanes, out)
             continue
         m = rx_fptrunc.match(code)
         if m:
-            narrow_value(m.group(1), m.group(2), int(m.group(3) or 0), out)
+            dst, ty, tok, lanes = m.group(1), m.group(2), m.group(3), int(m.group(4) or 0)
+            tl = re.match(r"<(\d+) x", ty)
+            if int(tl.group(1) if tl else 0) != lanes:
+                die(f"fptrunc changes the lane count: {code.strip()}")
+            if "double" in ty:
+                # like every conversion here the double narrows through float: the one boundary where a
+                # double-rounded result differs from a direct double->bf16 round is the shim's model
+                serial += 1
+                vf = f"<{lanes} x float>" if lanes else "float"
+                out.append(f"  %dt{serial} = fptrunc {ty} {tok} to {vf}\n")
+                narrow_value(dst, f"%dt{serial}", lanes, out)
+            else:
+                narrow_value(dst, tok, lanes, out)
             continue
         m = re.match(rf"^\s*%([\w.$.-]+)\s*=\s*([su])itofp\s+((?:<\d+ x )?i\d+>?)\s+(\S+)\s+to\s+{VT}\s*$", code)
         if m:
@@ -220,6 +255,24 @@ def main():
             widen_value(f"fp{serial}", tok, lanes, out)
             sf = f"<{lanes} x float>" if lanes else "float"
             out.append(f"  %{dst} = {op} {sf} %fp{serial} to {ity}\n")
+            continue
+        # bitcast bfloat <-> i16 is a same-width copy: after the respell both sides would name i16, which no
+        # parser accepts as a bitcast. An `or` with zero keeps the value and its name.
+        m = re.match(rf"^\s*%([\w.$.-]+)\s*=\s*bitcast\s+{VT}\s+(\S+)\s+to\s+((?:<\d+ x )?i16>?)\s*$", code)
+        if m:
+            dst, lanes, tok, ty = m.group(1), int(m.group(2) or 0), m.group(4), m.group(5)
+            v16 = f"<{lanes} x i16>" if lanes else "i16"
+            if ty != v16:
+                die(f"bitcast width mismatch: {code.strip()}")
+            out.append(f"  %{dst} = or {v16} {bitcast_tok(tok, lanes)}, {'zeroinitializer' if lanes else '0'}\n")
+            continue
+        m = re.match(rf"^\s*%([\w.$.-]+)\s*=\s*bitcast\s+((?:<\d+ x )?i16>?)\s+(\S+)\s+to\s+{VT}\s*$", code)
+        if m:
+            dst, ty, tok, lanes = m.group(1), m.group(2), m.group(3), int(m.group(4) or 0)
+            v16 = f"<{lanes} x i16>" if lanes else "i16"
+            if ty != v16:
+                die(f"bitcast width mismatch: {code.strip()}")
+            out.append(f"  %{dst} = or {v16} {bitcast_tok(tok, lanes)}, {'zeroinitializer' if lanes else '0'}\n")
             continue
         m = rx_call.match(code)
         if m and ".bf16" in m.group(4):
@@ -249,7 +302,7 @@ def main():
                 attrs = m.group(5)
                 out.append(f"declare {vf} {newname}({', '.join([vf] * nparams)}){' ' + attrs if attrs else ''}\n")
             continue
-        if re.search(r"\b(fadd|fsub|fmul|fdiv|frem|fneg|fcmp)\b", code):
+        if re.search(r"\b(fadd|fsub|fmul|fdiv|frem|fneg|fcmp|fpext|fptrunc|fptosi|fptoui|[su]itofp)\b", code):
             die(f"unhandled float op on a bfloat: {code.strip()}")
         if "@llvm." in code and ".bf16" in code:
             die(f"unhandled llvm intrinsic at bfloat: {code.strip()}")
@@ -263,6 +316,9 @@ def main():
         ln = re.sub(r"(?<![\w.])(?<!float )(?<!double )(?<!half )"
                     r"(-?\d+\.\d+e[+-]\d+|-?\d+\.\d+|[-+]?inf|[-+]?[qs]?nan(?:\(0x[0-9A-Fa-f]+\))?)(?![\w.(])",
                     lambda mm: str(bf16_bits(mm.group(1))), ln)
+        # a same-width bfloat->bfloat bitcast respells to i16->i16, which is valid LLVM
+        # (CastInst::castIsValid accepts any two non-pointer types of equal width, the
+        # same type included); it keeps the cast as written
         if bare.search(ln.split(";")[0]):
             die(f"unhandled bfloat reference after the rewrite: {ln.strip()}")
         out.append(ln)
@@ -285,4 +341,5 @@ def main():
     p.write_text("".join(respell_phi(ln) for ln in out))
 
 
-main()
+if __name__ == "__main__":
+    main()

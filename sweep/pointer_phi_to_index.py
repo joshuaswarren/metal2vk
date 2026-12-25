@@ -11,7 +11,7 @@ the pointer phi, so remove it before clspv sees the module:
   %p = phi ptr addrspace(1) [ %v0, %pre ], [ %adv, %latch ]   (%adv: constant-stride GEP off %p)
     ->
   %idx = phi i32 [ off0, %pre ], [ %next, %latch ]            (byte index from the same root base)
-  %p2  = getelementptr inbounds i8, ptr addrspace(1) BASE, i32 %idx
+  %p2  = getelementptr i8, ptr addrspace(1) BASE, i32 %idx
   %next = add i32 %idx, STEP                                  (STEP in bytes)
 
 and every use of %p becomes %p2. %p2 computes the same address %p held on the path that reaches the
@@ -28,8 +28,9 @@ exactly as before (a module with no candidate is a byte-identical no-op):
   the phi itself), and exactly one other incoming (the entry value),
   the entry value resolves through bitcasts and single-index GEPs with at most one dynamic index to a
   root base that is a function argument or a global,
-  element sizes are known scalars / vectors / arrays of them (no structs), offsets fit in the
-  pointer's index width (the byte index rides in i64 on 64-bit layouts, i32 on 32-bit).
+  element types are scalars / vectors / arrays of them (no structs), and a step is the size LLVM
+  allocates for one, padding included (<3 x float> is 16 bytes); offsets fit in the pointer's
+  index width (the byte index rides in i64 on 64-bit layouts, i32 on 32-bit).
 
 addrspacecast chains, multi-index GEPs and quoted labels are out of scope. Runs as a text pass before
 clspv, next to bfloat_to_i16 and flatten_single_member_structs; skip it with M2V_KEEP_PTR_PHI=1.
@@ -40,7 +41,9 @@ import pathlib
 import re
 import sys
 
-SIZES = {"i1": 1, "i8": 1, "i16": 2, "i32": 4, "i64": 8, "half": 2, "bfloat": 2, "float": 4, "double": 8}
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests load this file by path
+from psb_ptr_to_int import abi_alignments, align_up, layout
+
 PTR = r"ptr(?:\s+addrspace\(\d+\))?"
 PHI = re.compile(rf"^(\s*)(%[\w.$]+)\s+= phi ({PTR}) ((?:\[[^\]]*\](?:,\s*)?)+)\s*$")
 INCOMING = re.compile(r"\[\s*(%[\w.$]+|@[\w.$]+|true|false|null)\s*,\s*(%[\w.$-]+)\s*\]")
@@ -53,18 +56,22 @@ def die(msg):
     sys.exit("pointer_phi_to_index: " + msg)
 
 
-def pointer_index_bits(text):
-    """The module's default pointer index width (the datalayout p: spec's idx field,
-    or its size when no idx field is given), or None when ambiguous. Same reading
-    as promote_ptr_arrays.py's helper."""
+def pointer_index_widths(text):
+    """Explicit datalayout index widths by address space (ambiguous entries are None)."""
     layouts = re.findall(r'^target datalayout = "([^"]*)"\s*$', text, re.M)
-    if len(layouts) != 1:
-        return None
-    defaults = [item for item in layouts[0].split("-") if item.startswith(("p:", "p0:"))]
-    if len(defaults) != 1:
-        return None
-    match = re.fullmatch(r"p(?:0)?:([0-9]+):[0-9]+(?::[0-9]+)?(?::([0-9]+))?", defaults[0])
-    return int(match.group(2) or match.group(1)) if match else None
+    widths = {}
+    if len(layouts) == 1:
+        for item in layouts[0].split("-"):
+            match = re.fullmatch(r"p(\d*):(\d+):\d+(?::\d+)?(?::(\d+))?", item)
+            if match:
+                space = int(match[1] or 0)
+                widths[space] = None if space in widths else int(match[3] or match[2])
+    return widths
+
+
+def pointer_index_bits(text):
+    """The explicit default pointer index width, or None when absent or ambiguous."""
+    return pointer_index_widths(text).get(0)
 
 
 def incomings(phi):
@@ -75,14 +82,14 @@ def incomings(phi):
     return [(p.group(1), p.group(2)) for p in pairs] if all(pairs) else None
 
 
-def type_size(ty):
-    """Byte size of a type token; None when unknown (structs, odd spellings)."""
-    ty = ty.strip()
-    m = re.fullmatch(r"<(\d+) x (.+)>", ty) or re.fullmatch(r"\[(\d+) x (.+)\]", ty)
-    if m:
-        inner = type_size(m.group(2))
-        return None if inner is None else inner * int(m.group(1))
-    return SIZES.get(ty)
+def type_size(ty, abi=()):
+    """The bytes one index of a GEP over a type token steps; None when out of scope (structs, pointers, odd spellings).
+
+    abi: abi_alignments() of the module. The step is LLVM's allocation size, so a vector counts with its padding."""
+    if "{" in ty or "%" in ty or "ptr" in ty:
+        return None
+    size = layout(ty, {}, *abi)
+    return align_up(*size) if size and size[0] else None
 
 
 def top_split(s):
@@ -122,8 +129,9 @@ def parse_gep(rhs):
 
 
 class Func:
-    def __init__(self, lines):
+    def __init__(self, lines, abi=()):
         self.lines = lines
+        self.abi = abi
         self.defs = {}
         for i, ln in enumerate(lines):
             m = DEF.match(ln)
@@ -172,7 +180,7 @@ def walk(func, val, phi_name):
         if g is None:
             return None  # fed from a select, load, another phi, an alloca...: out of scope
         src_ty, base_ty_text, base, ity, idx = g
-        size = type_size(src_ty)
+        size = type_size(src_ty, func.abi)
         if size is None or (idx_ty and ity != idx_ty):
             return None
         idx_ty = ity
@@ -253,10 +261,12 @@ def plan_phi(func, i, m, bits):
     elif entry["const_bytes"]:
         off_val = str(entry["const_bytes"])
 
+    # A plain source GEP may compute an out-of-object pointer without poison.
+    # The combined offset has no proved bounds relative to the root base.
     return {"phi_i": i, "phi_name": phi_name, "new_name": f"%{new}.ptr",
             "idx_line": (f"  %{new}.idx = phi {width} [ {off_val}, {entry['blk']} ], "
                          f"[ %{new}.next, {advance['blk']} ]\n"),
-            "ptr_line": f"  %{new}.ptr = getelementptr inbounds i8, {base_text}, {width} %{new}.idx\n",
+            "ptr_line": f"  %{new}.ptr = getelementptr i8, {base_text}, {width} %{new}.idx\n",
             "add_line": f"  %{new}.next = add {width} %{new}.idx, {step}\n",
             "add_i": advance["def_i"],
             "off_lines": off_lines, "off_anchor": entry["anchor_i"] if entry["dyn"] is not None else i}
@@ -273,10 +283,19 @@ def ptr_anchor(func, i):
     return j if j < len(func.lines) else i
 
 
-def rewrite_function(text, n, bits=64):
+def rewrite_function(text, n, bits=64, abi=(), *, address_space_bits=None):
     lines = text.splitlines(keepends=True)
-    func = Func(lines)
-    plans = [p for i, ln in enumerate(lines) if (m := PHI.match(ln)) and (p := plan_phi(func, i, m, bits))]
+    func = Func(lines, abi)
+    widths = address_space_bits or {}
+    plans = []
+    for i, ln in enumerate(lines):
+        if match := PHI.match(ln):
+            space = re.search(r"addrspace\((\d+)\)", match[3])
+            # An unspecified address space inherits p0. Use the index
+            # width, which can be narrower than the pointer itself.
+            width = widths.get(int(space[1]) if space else 0, bits)
+            if width in (32, 64) and (plan := plan_phi(func, i, match, width)):
+                plans.append(plan)
     # loop-exit phis that forward one value (the gate_up tail shape) are replaced by that value: a
     # single-incoming phi is its incoming, and dropping the last pointer phis leaves clspv nothing
     # pointer-shaped to fold around
@@ -329,12 +348,13 @@ def main():
         die("usage: pointer_phi_to_index.py FILE.ll")
     path = pathlib.Path(sys.argv[1])
     text = path.read_text()
-    # LLVM's default for a module without an unambiguous p: spec is a 64-bit
-    # pointer; an i64 byte index stays exact modulo the real pointer width
-    bits = pointer_index_bits(text) or 64
+    widths = pointer_index_widths(text)
+    bits = widths.get(0, 64)  # LLVM's implicit pointer index width
+    abi = abi_alignments(text)
     n = [0]
     # value names repeat per function, so each function is planned and rewritten on its own
-    result = "".join(rewrite_function(p, n, bits) if p.startswith("define") else p
+    result = "".join(rewrite_function(p, n, bits, abi, address_space_bits=widths)
+                     if p.startswith("define") else p
                      for p in re.split(r"(?m)^(?=define\s)", text))
     if result != text:
         path.write_text(result)
