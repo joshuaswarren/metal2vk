@@ -11,7 +11,7 @@ the pointer phi, so remove it before clspv sees the module:
   %p = phi ptr addrspace(1) [ %v0, %pre ], [ %adv, %latch ]   (%adv: constant-stride GEP off %p)
     ->
   %idx = phi i32 [ off0, %pre ], [ %next, %latch ]            (byte index from the same root base)
-  %p2  = getelementptr inbounds i8, ptr addrspace(1) BASE, i32 %idx
+  %p2  = getelementptr i8, ptr addrspace(1) BASE, i32 %idx
   %next = add i32 %idx, STEP                                  (STEP in bytes)
 
 and every use of %p becomes %p2. %p2 computes the same address %p held on the path that reaches the
@@ -261,10 +261,12 @@ def plan_phi(func, i, m, bits):
     elif entry["const_bytes"]:
         off_val = str(entry["const_bytes"])
 
+    # A plain source GEP may compute an out-of-object pointer without poison.
+    # The combined offset has no proved bounds relative to the root base.
     return {"phi_i": i, "phi_name": phi_name, "new_name": f"%{new}.ptr",
             "idx_line": (f"  %{new}.idx = phi {width} [ {off_val}, {entry['blk']} ], "
                          f"[ %{new}.next, {advance['blk']} ]\n"),
-            "ptr_line": f"  %{new}.ptr = getelementptr inbounds i8, {base_text}, {width} %{new}.idx\n",
+            "ptr_line": f"  %{new}.ptr = getelementptr i8, {base_text}, {width} %{new}.idx\n",
             "add_line": f"  %{new}.next = add {width} %{new}.idx, {step}\n",
             "add_i": advance["def_i"],
             "off_lines": off_lines, "off_anchor": entry["anchor_i"] if entry["dyn"] is not None else i}

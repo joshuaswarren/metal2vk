@@ -71,7 +71,7 @@ class ByteIndexWidth(unittest.TestCase):
         self.assertNotIn("phi ptr", out)
         self.assertIn(" = phi i64 [ 2, %entry ], [ %m2v.", out)
         self.assertRegex(out, r"add i64 %m2v\.[\w.]+\.idx, 512\n")
-        self.assertIn("getelementptr inbounds i8, ptr addrspace(1) %x, i64 %m2v.", out)
+        self.assertIn("getelementptr i8, ptr addrspace(1) %x, i64 %m2v.", out)
 
     def test_a_32_bit_layout_keeps_the_i32_index(self):
         out, count = rewrite(LOOP, 32)
