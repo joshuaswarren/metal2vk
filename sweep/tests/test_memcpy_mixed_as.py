@@ -96,6 +96,29 @@ class ByteCopies(unittest.TestCase):
         self.assertNotIn("load ptr", out)
         self.assertEqual(out.count("load i8"), 16)
 
+    def test_a_volatile_copy_expands_to_volatile_accesses(self):
+        # `i1 true` used to read as non-volatile (the operand was compared to
+        # "true" whole), so a volatile copy came out as plain accesses that
+        # later passes could fold or reorder
+        out, changed = pass_.expand(module(
+            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
+            "ptr addrspace(1) align 4 %g, i64 12, i1 true)\n"), True)
+        self.assertTrue(changed)
+        self.assertEqual(out.count("load volatile i8"), 12)
+        self.assertEqual(out.count("load volatile "), 12)   # every load
+        self.assertEqual(out.count("store volatile "), 12)  # every store
+        self.assertNotIn(", volatile", out)  # the qualifier is not a trailing attribute
+
+    def test_a_volatile_pointer_copy_stays_volatile(self):
+        out, changed = pass_.expand(module(
+            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 8 %t, "
+            "ptr addrspace(1) align 8 %g, i64 16, i1 true)\n"), True)
+        self.assertTrue(changed)
+        self.assertEqual(out.count("load volatile ptr addrspace(1)"), 2)
+        self.assertEqual(out.count("load volatile "), 2)
+        self.assertEqual(out.count("store volatile "), 2)
+        self.assertNotIn(", volatile", out)
+
     def test_same_address_space_is_left_for_clspv(self):
         call = ("  call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) align 8 %g, "
                 "ptr addrspace(1) align 8 %t, i64 16, i1 false)\n")

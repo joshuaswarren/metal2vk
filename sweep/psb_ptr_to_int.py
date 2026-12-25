@@ -63,17 +63,19 @@ LLVM_INTEGER_ABI = ((1, 1), (8, 1), (16, 2), (32, 4), (64, 4))
 SPIR64_INTEGER_ABI = (*LLVM_INTEGER_ABI[:-1], (64, 8))
 
 
-def integer_abi_alignments(text):
-    """Sorted (bit width, ABI alignment in bytes) pairs for the actual module."""
-    abi = dict(LLVM_INTEGER_ABI)
+def abi_alignments(text):
+    """Sorted integer ABI alignments and exact-width vector overrides, in bytes."""
+    integers = dict(LLVM_INTEGER_ABI)
+    vectors = {}
     match = re.search(r'^target datalayout = "([^"]*)"\s*$', text, re.M)
     for item in match[1].split("-") if match else ():
-        if spec := re.fullmatch(r"i(\d+):(\d+)(?::\d+)?", item):
-            width, bits = int(spec[1]), int(spec[2])
+        if spec := re.fullmatch(r"([iv])(\d+):(\d+)(?::\d+)?", item):
+            kind, width, bits = spec[1], int(spec[2]), int(spec[3])
             if width == 0 or bits < 8 or bits & (bits - 1):
-                raise ValueError(f"invalid LLVM datalayout integer alignment: {item}")
-            abi[width] = bits // 8
-    return tuple(sorted(abi.items()))
+                raise ValueError(f"invalid LLVM datalayout {kind} alignment: {item}")
+            table = integers if kind == "i" else vectors
+            table[width] = bits // 8
+    return tuple(sorted(integers.items())), vectors
 
 
 def split_top(body):
@@ -106,7 +108,7 @@ def align_up(size, align):
     return -(-size // align) * align
 
 
-def layout(ty, types, integer_abi=SPIR64_INTEGER_ABI):
+def layout(ty, types, integer_abi=SPIR64_INTEGER_ABI, vector_abi=None):
     """(size in bytes, alignment) for a type string, or None if unmodellable."""
     ty = ty.strip()
     if re.fullmatch(r"ptr(?: addrspace\(\d+\))?", ty):
@@ -123,32 +125,33 @@ def layout(ty, types, integer_abi=SPIR64_INTEGER_ABI):
         align = next((abi for width, abi in integer_abi if width >= bits), integer_abi[-1][1])
         return ((bits + 7) // 8, align)
     if body := deref(ty, types):
-        return layout(body, types, integer_abi)
+        return layout(body, types, integer_abi, vector_abi)
     if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
         n, elem = int(m.group(1)), m.group(2)
-        e = layout(elem, types, integer_abi)
+        e = layout(elem, types, integer_abi, vector_abi)
         if not e:
             return None
         stride = align_up(*e)
         return (n * stride, e[1])
     if m := re.fullmatch(r"<(\d+) x (.+)>", ty):
-        n, elem = int(m.group(1)), m.group(2)
-        e = layout(elem, types, integer_abi)
-        if not e:
+        n, elem = int(m.group(1)), m.group(2).strip()
+        e = layout(elem, types, integer_abi, vector_abi)
+        if not e or not n or not e[0]:
             return None
-        # LLVM pads a vector's store size to a power-of-two element count
-        # (<3 x i32> allocates 16 bytes, not 12) and aligns it to that
-        # padded size (the v<bits> default alignments); a struct member or
-        # array element past it sits on the padded bound, so n*esize
-        # misplaces everything after a float3/half3 member.
-        size = e[0] << (n - 1).bit_length()
-        if size > 128:
-            return None  # past the v1024 default, the alignment is unclear
-        return (size, size)
+        # v<bits> describes the unpadded bit width, not the allocation size.
+        # In particular, lanes of <N x i1> are packed into N bits.
+        bits = n * (1 if elem == "i1" else 8 * e[0])
+        store_size = (bits + 7) // 8
+        align = vector_abi.get(bits) if vector_abi is not None else None
+        if align is None:
+            align = 1 << (store_size - 1).bit_length()
+            if align > 128:
+                return None  # outside the vector widths this pass models by default
+        return (align_up(store_size, align), align)
     if ty.startswith("{") and ty.endswith("}"):
         off, align = 0, 1
         for mem in split_top(ty[1:-1]):
-            ml = layout(mem, types, integer_abi)
+            ml = layout(mem, types, integer_abi, vector_abi)
             if not ml:
                 return None
             align = max(align, ml[1])
@@ -173,13 +176,13 @@ def contains_ptr(ty, types, seen=frozenset()):
     return False
 
 
-def gep_offset(src_ty, idxs, types, integer_abi=SPIR64_INTEGER_ABI):
+def gep_offset(src_ty, idxs, types, integer_abi=SPIR64_INTEGER_ABI, vector_abi=None):
     """(literal byte offset, [(operand, index type, byte stride)]) or None.
 
     LLVM GEP walk: the first index steps whole objects of the source element
     type, every later index steps members (struct) or elements (array/vector).
     """
-    whole = layout(src_ty, types, integer_abi)
+    whole = layout(src_ty, types, integer_abi, vector_abi)
     if not whole:
         return None
     off, ssa, cur = 0, [], src_ty
@@ -199,11 +202,11 @@ def gep_offset(src_ty, idxs, types, integer_abi=SPIR64_INTEGER_ABI):
                     return None  # a member index outside the struct is not for us to model
                 acc = 0
                 for mem in members[:j]:
-                    ml = layout(mem, types, integer_abi)
+                    ml = layout(mem, types, integer_abi, vector_abi)
                     if not ml:
                         return None
                     acc = align_up(acc, ml[1]) + align_up(*ml)
-                jl = layout(members[j], types, integer_abi)
+                jl = layout(members[j], types, integer_abi, vector_abi)
                 if not jl:
                     return None
                 # member j starts at its own alignment after the last member's
@@ -215,11 +218,13 @@ def gep_offset(src_ty, idxs, types, integer_abi=SPIR64_INTEGER_ABI):
             v = re.fullmatch(r"<(\d+) x (.+)>", cur)
             if not m and not v:
                 return None
-            cur = (m or v).group(2)
-            el = layout(cur, types, integer_abi)
-            if not el:
-                return None
-            stride = align_up(*el)
+            cur = (m or v).group(2).strip()
+            el = layout(cur, types, integer_abi, vector_abi)
+            if not el or (v and cur == "i1"):
+                return None   # packed vector lanes are not byte-addressable
+            # Array elements consume their allocation size. Within a vector,
+            # lanes are adjacent and have no individual ABI padding.
+            stride = el[0] if v else align_up(*el)
         if re.fullmatch(r"\d+", iop):
             off += int(iop) * stride
         else:
@@ -228,7 +233,7 @@ def gep_offset(src_ty, idxs, types, integer_abi=SPIR64_INTEGER_ABI):
 
 
 def flatten_geps(lines, types):
-    integer_abi = integer_abi_alignments("".join(lines))
+    integer_abi, vector_abi = abi_alignments("".join(lines))
     out, changed, seq = [], 0, 0
     for line in lines:
         m = GEP.match(line)
@@ -242,7 +247,7 @@ def flatten_geps(lines, types):
                 re.fullmatch(r"i\d+", a) and re.fullmatch(r"%[\w.]+|\d+", b)
                 for a, b in pairs
             ):
-                r = gep_offset(src_ty, pairs, types, integer_abi)
+                r = gep_offset(src_ty, pairs, types, integer_abi, vector_abi)
                 if r is not None:
                     off, ssa = r
                     total = None

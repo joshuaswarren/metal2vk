@@ -92,7 +92,10 @@ def expand(txt, ptr_mode):
             continue
         dst, src = parse_ptr(cargs[0]), parse_ptr(cargs[1])
         size_m = re.fullmatch(r"i32 (\d+)", cargs[2]) or re.fullmatch(r"i64 (\d+)", cargs[2])
-        vol = cargs[3].strip() == "true"
+        # the flag is spelled `i1 true`: comparing the whole operand with
+        # "true" never matched, so every volatile copy expanded to plain
+        # accesses and lost the qualifier that keeps them from folding
+        vol = cargs[3].strip() == "i1 true"
         if not dst or not src or not size_m or dst[2] is None or src[2] is None:
             out.append(line)
             continue
@@ -104,7 +107,7 @@ def expand(txt, ptr_mode):
         changed = True
         if size == 0:
             continue  # drop the no-op copy
-        stail = ", volatile\n" if vol else "\n"
+        vop = "volatile " if vol else ""
         if psize and size % psize == 0:
             # pointer copies: one typed load/store pair per pointer-sized chunk. A side
             # claims no more alignment than the call declared for it (an operand with no
@@ -124,8 +127,8 @@ def expand(txt, ptr_mode):
                     out.append(f"{indent}%mcp{seq}g = getelementptr i8, ptr addrspace({dst[0]}) {dst[2]}, i64 {k * psize}\n")
                     dptr = f"%mcp{seq}g"
                 seq += 1
-                out.append(f"{indent}%mcp{seq} = load ptr addrspace(1), ptr addrspace({src[0]}) {sptr}, align {sal}{stail}")
-                out.append(f"{indent}store ptr addrspace(1) %mcp{seq}, ptr addrspace({dst[0]}) {dptr}, align {dal}{', volatile' if vol else ''}\n")
+                out.append(f"{indent}%mcp{seq} = load {vop}ptr addrspace(1), ptr addrspace({src[0]}) {sptr}, align {sal}\n")
+                out.append(f"{indent}store {vop}ptr addrspace(1) %mcp{seq}, ptr addrspace({dst[0]}) {dptr}, align {dal}\n")
             continue
         # loads first: every source byte, in offset order
         names = []
@@ -137,7 +140,7 @@ def expand(txt, ptr_mode):
                 out.append(f"{indent}%mcp{seq}g = getelementptr i8, ptr addrspace({src[0]}) {src[2]}, i64 {i}\n")
                 sptr = f"%mcp{seq}g"
             seq += 1
-            out.append(f"{indent}%mcp{seq} = load i8, ptr addrspace({src[0]}) {sptr}, align 1{stail}")
+            out.append(f"{indent}%mcp{seq} = load {vop}i8, ptr addrspace({src[0]}) {sptr}, align 1\n")
             names.append(f"%mcp{seq}")
         # then the stores, in offset order
         for i in range(size):
@@ -147,7 +150,7 @@ def expand(txt, ptr_mode):
                 seq += 1
                 out.append(f"{indent}%mcp{seq}g = getelementptr i8, ptr addrspace({dst[0]}) {dst[2]}, i64 {i}\n")
                 dptr = f"%mcp{seq}g"
-            out.append(f"{indent}store i8 {names[i]}, ptr addrspace({dst[0]}) {dptr}, align 1{', volatile' if vol else ''}\n")
+            out.append(f"{indent}store {vop}i8 {names[i]}, ptr addrspace({dst[0]}) {dptr}, align 1\n")
 
     return "".join(out), changed
 
