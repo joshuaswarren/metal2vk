@@ -216,9 +216,9 @@ def main():
                 die(f"fpext changes the lane count: {code.strip()}")
             if "double" in ty:
                 # bf16 widens exactly to float; a further fpext carries it to double losslessly
-                widen_value(f"{dst}w", tok, lanes, out)
+                widen_value(f"w{dst}", tok, lanes, out)
                 vf = f"<{lanes} x float>" if lanes else "float"
-                out.append(f"  %{dst} = fpext {vf} %{dst}w to {ty}\n")
+                out.append(f"  %{dst} = fpext {vf} %w{dst} to {ty}\n")
             else:
                 widen_value(dst, tok, lanes, out)
             continue
@@ -254,8 +254,8 @@ def main():
             sf = f"<{lanes} x float>" if lanes else "float"
             out.append(f"  %{dst} = {op} {sf} %fp{serial} to {ity}\n")
             continue
-        # bitcast bfloat <-> i16 is a same-width copy: after the respell both sides would name i16, which no
-        # parser accepts as a bitcast. An `or` with zero keeps the value and its name.
+        # bitcast bfloat <-> i16 is a same-width copy. An `or` with zero keeps the value and its name; it
+        # also avoids emitting a degenerate same-type bitcast (valid LLVM, but a no-op spell).
         m = re.match(rf"^\s*%([\w.$.-]+)\s*=\s*bitcast\s+{VT}\s+(\S+)\s+to\s+((?:<\d+ x )?i16>?)\s*$", code)
         if m:
             dst, lanes, tok, ty = m.group(1), int(m.group(2) or 0), m.group(4), m.group(5)
@@ -314,9 +314,6 @@ def main():
         ln = re.sub(r"(?<![\w.])(?<!float )(?<!double )(?<!half )"
                     r"(-?\d+\.\d+e[+-]\d+|-?\d+\.\d+|[-+]?inf|[-+]?[qs]?nan(?:\(0x[0-9A-Fa-f]+\))?)(?![\w.(])",
                     lambda mm: str(bf16_bits(mm.group(1))), ln)
-        bm = re.match(r"^(\s*%[\w.$.-]+\s*=\s*bitcast\s+)((?:<\d+ x )?\w+>?)\s+\S+\s+to\s+((?:<\d+ x )?\w+>?)", ln)
-        if bm and bm.group(2) == bm.group(3):
-            die(f"bitcast respelled to the same type: {ln.strip()}")
         if bare.search(ln.split(";")[0]):
             die(f"unhandled bfloat reference after the rewrite: {ln.strip()}")
         out.append(ln)
@@ -339,4 +336,5 @@ def main():
     p.write_text("".join(respell_phi(ln) for ln in out))
 
 
-main()
+if __name__ == "__main__":
+    main()

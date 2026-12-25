@@ -1,11 +1,14 @@
 """sweep/bfloat_to_i16.py rewrites or refuses every bfloat conversion; it never emits malformed IR.
 
-Three conversion shapes used to fall through the specific handlers into the generic
-`bfloat` -> `i16` respell, and each produced text no LLVM parser accepts:
+Two conversion shapes used to fall through the specific handlers into the generic
+`bfloat` -> `i16` respell, and produced text no LLVM parser accepts:
 
   fpext bfloat %x to double   ->  `fpext i16 %x to double`  (i16 is no float type)
   fptrunc double %x to bfloat ->  `fptrunc double %x to i16` (i16 is no float type)
-  bitcast bfloat %x to i16    ->  `bitcast i16 %x to i16`   (a same-type bitcast)
+
+(A `bitcast bfloat %x to i16` respelled to `bitcast i16 %x to i16` — a same-type
+bitcast, which IS valid LLVM — but the pass still prefers an `or` with zero to keep
+the value's name without a degenerate no-op cast.)
 
 The double conversions now ride the pass's model (bfloat widens exactly to float, a
 further fpext reaches double losslessly; a double narrows through float), a same-width
@@ -56,6 +59,16 @@ class DoubleConversions(unittest.TestCase):
         self.assertIn("%ww = bitcast i32 %wwwb to float", out)
         self.assertIn("%w = fpext float %ww to double", out)
         self.assertNotIn("i16 %x to double", out)
+        self.assertNotIn("bfloat", out)
+
+    def test_fpext_bfloat_to_double_with_a_numbered_destination(self):
+        # Release clang discards value names, so destinations arrive numbered:
+        # the float widening step must still be a letter-first name or LLVM's
+        # lexer reads `%7w` as value 7 followed by a stray `w`.
+        out = rewrite("  %7 = fpext bfloat %6 to double\n")
+        self.assertIn("%w7 = bitcast i32 %ww7b to float", out)
+        self.assertIn("%7 = fpext float %w7 to double", out)
+        self.assertNotIn("%7w", out)
         self.assertNotIn("bfloat", out)
 
     def test_fpext_bfloat_vector_to_double_vector(self):
