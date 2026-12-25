@@ -55,6 +55,8 @@ jobs:
         run: |
           python3 -m unittest discover -s sweep/tests -p test_mul_overflow_check.py -v
           python3 -m unittest discover -s sweep/tests -p test_parity_compare.py -v
+      - name: constant-copy diagnostic parser tests
+        run: python3 -m unittest discover -s sweep/tests -p test_constant_copy.py -v
       - name: PSB pointer-to-int layout tests
         run: python3 -m unittest discover -s sweep/tests -p test_psb_layout.py -v
       - name: PSB integer datalayout tests (the LLVM oracle skips without opt)
