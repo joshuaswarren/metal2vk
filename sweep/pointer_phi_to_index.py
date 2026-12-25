@@ -177,9 +177,13 @@ def walk(func, val, phi_name):
             return None
         idx_ty = ity
         if base == phi_name:
-            if not INT.match(idx):
+            # the advance is a constant-stride GEP chain off the phi and
+            # nothing else: a dynamic index in the chain makes the step
+            # depend on a value, and the bytes walked so far are part of
+            # the stride, not a separate offset
+            if not INT.match(idx) or dyn is not None:
                 return None
-            return {"advance": True, "const_bytes": int(idx) * size, "idx_ty": idx_ty,
+            return {"advance": True, "const_bytes": const_bytes + int(idx) * size, "idx_ty": idx_ty,
                     "def_i": i}
         if base == name:
             return None  # self-referential but not the advance: a cycle

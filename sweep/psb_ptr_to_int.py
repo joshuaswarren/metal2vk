@@ -177,6 +177,8 @@ def gep_offset(src_ty, idxs, types):
                     return None  # dynamic struct member index
                 members = split_top(cur[1:-1])
                 j = int(iop)
+                if not 0 <= j < len(members):
+                    return None  # a member index outside the struct is not for us to model
                 acc = 0
                 for mem in members[:j]:
                     ml = layout(mem, types)
