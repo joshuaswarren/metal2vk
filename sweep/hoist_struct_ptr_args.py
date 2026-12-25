@@ -130,7 +130,11 @@ def analyse(chunk):
             continue
         st = structs.get(arg)
         if st:
-            loads[m.group(2)] = (arg, member, st)
+            # the hoisted argument must claim the alignment the load it
+            # replaces actually used: a hardcoded 4 understates an align-8
+            # member (and would overstate an align-1 packed one, which is
+            # the miscompile direction)
+            loads[m.group(2)] = (arg, member, st, m.group(6))
     return sig, structs, loads
 
 
@@ -168,7 +172,7 @@ def main():
     if not plans:
         pass  # the retype below still applies (dead pointer members)
     arg_structs = {st for (_a, _b, _s, loads) in plans
-                   for (_arg, _m, st) in loads.values()}
+                   for (_arg, _m, st, _al) in loads.values()}
     # every struct type a function parameter addresses (from any gep on it):
     # the retype also covers arg structs whose pointer members are all dead
     params = set()
@@ -191,7 +195,7 @@ def main():
         argtext, attrs = sig.group(2), sig.group(4)
         meta_ids = dict(re.findall(r"!(kernel_arg_\w+) !(\d+)", attrs))
         repl = {}
-        for loadname, (arg, member, st) in sorted(
+        for loadname, (arg, member, st, align) in sorted(
                 loads.items(), key=lambda kv: (int(kv[1][1]), kv[0])):
             newname = f"%m2vh{member}_of_{arg.lstrip('%')}"
             if newname in repl.values():
@@ -202,10 +206,10 @@ def main():
         new_meta = {} if set(meta_ids.values()) & seen_meta else meta_adds
         seen_meta |= set(meta_ids.values())
         new_args = []
-        for loadname, (arg, member, st) in sorted(
+        for loadname, (arg, member, st, align) in sorted(
                 loads.items(), key=lambda kv: (int(kv[1][1]), kv[0])):
             newname = repl[loadname]
-            new_args.append(f"ptr addrspace(1) noundef align 4 {newname}")
+            new_args.append(f"ptr addrspace(1) noundef align {align} {newname}")
             # reflected pointee: the element type of the first gep off the value
             pointee = "i8"
             for line in chunk[1:]:

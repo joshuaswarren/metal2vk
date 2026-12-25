@@ -47,7 +47,9 @@ class Hoist(unittest.TestCase):
             "  %c = load ptr addrspace(1), ptr addrspace(2) %g, align 8\n"
             "  %r = call i32 @use(ptr addrspace(1) %c)\n"
             "  ret void\n}\n"))
-        self.assertIn("ptr addrspace(1) noundef align 4 %m2vh0_of_a", new)
+        # the hoisted argument claims the alignment the load used (align 8
+        # here), not a hardcoded 4
+        self.assertIn("ptr addrspace(1) noundef align 8 %m2vh0_of_a", new)
         self.assertIn("call i32 @use(ptr addrspace(1) %m2vh0_of_a)", new)
         self.assertNotIn("%c = load", new)
         self.assertIn("hoisted 1 pointer member(s)", note)
@@ -113,3 +115,21 @@ class Hoist(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_the_claimed_align_is_the_loads_own_not_a_hardcoded_four(self):
+        # a packed-struct member load can carry align 1: claiming 4 for the
+        # hoisted argument would overstate the alignment the caller must
+        # provide - the miscompile direction. The argument inherits the
+        # load's own alignment verbatim.
+        module = (
+            'target datalayout = "e-m:e-p:32:32-p1:64:64:64-i64:64-f80:128-n8:16:32"\n'
+            '%struct.S = type { ptr addrspace(1), i32 }\n'
+            "define spir_kernel void @k(ptr addrspace(1) noundef align 1 %a, i32 %n) #0 {\n"
+            "  %g = getelementptr %struct.S, ptr addrspace(2) %a, i32 0, i32 0\n"
+            "  %c = load ptr addrspace(1), ptr addrspace(2) %g, align 1\n"
+            "  store ptr addrspace(1) %c, ptr addrspace(1) %out, align 4\n"
+            "  ret void\n"
+            "}\n"
+        )
+        new = self._run(module)
+        self.assertIn("ptr addrspace(1) noundef align 1 %m2vh0_of_a", new)
