@@ -198,7 +198,7 @@ class Reduce(base.Kernels):
             # a column block narrower than the four-lane minimum (tx becomes 1), fewer rows than the
             # 8 the kernel packs per lane, a single reduction row, longcolumn with fewer than 32
             # row blocks, and a 2pass bool result
-            case("small", "max", "float16", 1, (2,), 4, 2, 3), case("small", "min", "float16", 2, (5,), 3, 1, 10),
+            case("small", "max", "float16", 2, (2,), 4, 2, 3), case("small", "min", "float16", 2, (5,), 3, 1, 10),
             case("longcolumn", "min", "int32", 2, (2,), 3, 1, 32), case("2pass", "or", "bool_", 2, (3,), 2, 100, 40)])
 
 

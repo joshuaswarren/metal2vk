@@ -107,6 +107,8 @@ int m2v_all(int) AS("_Z13sub_group_alli");
 int m2v_all(int x) { return exchange(x, [](const int* v) { return int(std::all_of(v, v + SG, [](int b) { return b != 0; })); }); }
 int m2v_isnan(float) AS("_Z5isnanf");
 int m2v_isnan(float x) { return std::isnan(x); }
+int m2v_isnan(_Float16) AS("_Z5isnanDh");
+int m2v_isnan(_Float16 x) { return std::isnan((float)x); }
 float m2v_fma(float, float, float) AS("_Z3fmafff");
 float m2v_fma(float x, float y, float z) { return std::fma(x, y, z); }
 int m2v_min(int, int) AS("_Z3minii");
