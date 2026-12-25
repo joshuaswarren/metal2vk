@@ -4,9 +4,10 @@ Two readings diverged from clang's own offsets: a vector's store size is
 padded to a power-of-two element count (<3 x i32> allocates 16 bytes, not
 12 - the float3/half3 members Metal structs are full of) and its alignment
 is that padded size, and an odd integer width rides at the alignment of the
-smallest listed integer kind >= it (i24 at i32's 4 bytes, i96 at i128's 16,
-a 3- or 5-byte alignment does not exist). Both made the flattened byte GEPs
-land early, silently overlapping the previous member's tail.
+smallest listed integer kind >= it, or the largest if no width is large
+enough (for default SPIR64, i24 uses i32's 4 bytes and i96 uses i64's 8).
+Incorrect size and alignment can make the flattened byte GEPs silently
+address the wrong bytes.
 """
 import importlib.util
 import pathlib
@@ -34,9 +35,9 @@ class Layout(unittest.TestCase):
         self.assertEqual(psb.layout("i24", {}), (3, 4))
         self.assertEqual(psb.layout("i40", {}), (5, 8))
         self.assertEqual(psb.layout("i48", {}), (6, 8))
-        self.assertEqual(psb.layout("i96", {}), (12, 16))
-        self.assertEqual(psb.layout("i128", {}), (16, 16))
-        self.assertEqual(psb.layout("i256", {}), (32, 16))
+        self.assertEqual(psb.layout("i96", {}), (12, 8))
+        self.assertEqual(psb.layout("i128", {}), (16, 8))
+        self.assertEqual(psb.layout("i256", {}), (32, 8))
 
 
 class Offsets(unittest.TestCase):

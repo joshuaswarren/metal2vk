@@ -51,18 +51,32 @@ jobs:
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_incomings.py -v
       - name: psb pointer-to-int GEP offset tests
         run: python3 -m unittest discover -s sweep/tests -p test_psb_ptr_to_int.py -v
+      - name: Overflow-check and parity-judge pass tests
+        run: |
+          python3 -m unittest discover -s sweep/tests -p test_mul_overflow_check.py -v
+          python3 -m unittest discover -s sweep/tests -p test_parity_compare.py -v
+      - name: constant-copy diagnostic parser tests
+        run: python3 -m unittest discover -s sweep/tests -p test_constant_copy.py -v
       - name: Threadgroup vector-to-scalar pass tests
         run: python3 -m unittest discover -s sweep/tests -p test_threadgroup_vectors_to_scalars.py -v
       - name: PSB pointer-to-int layout tests
         run: python3 -m unittest discover -s sweep/tests -p test_psb_layout.py -v
+      - name: PSB integer datalayout tests (the LLVM oracle skips without opt)
+        run: python3 -m unittest discover -s sweep/tests -p test_psb_integer_datalayout.py -v
+      - name: PSB vector datalayout tests (the LLVM oracle skips without opt)
+        run: python3 -m unittest discover -s sweep/tests -p test_psb_vector_datalayout.py -v
       - name: Single-member struct flattening tests
         run: python3 -m unittest discover -s sweep/tests -p test_flatten_single_member_structs.py -v
       - name: Pointer-phi index-width tests
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_width.py -v
       - name: Mixed-address-space memcpy expansion tests
         run: python3 -m unittest discover -s sweep/tests -p test_memcpy_mixed_as.py -v
+      - name: bfloat conversion rewrite tests
+        run: python3 -m unittest discover -s sweep/tests -p test_bfloat_to_i16.py -v
       - name: Pointer-phi advance-chain tests
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_advance.py -v
+      - name: Pointer-phi element stride tests (the LLVM oracle skips without opt)
+        run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_stride.py -v
       - name: Overflow-check and threadgroup-vector pass tests (the verifier checks skip without opt)
         run: python3 -m unittest discover -s sweep/tests -p test_clspv_shapes.py -v
       - name: Threadgroup GEP operand tests (the assembler check skips without llvm-as)
@@ -274,7 +288,9 @@ jobs:
           python3 sweep/tests/run.py
           python3 -m unittest discover -s sweep/tests -p test_promote_ptr_arrays.py -v
           python3 -m unittest discover -s sweep/tests -p test_psb_promote_ptr_arrays.py -v
+          python3 -m unittest discover -s sweep/tests -p test_psb_ptr_to_int.py -v
           M2V_REQUIRE_E2E=1 python3 -m unittest discover -s sweep/tests -p test_pointer_phi_incomings.py -v
+          M2V_REQUIRE_E2E=1 python3 -m unittest discover -s sweep/tests -p test_pointer_phi_stride.py -v
 
       - name: m2v-compile CLI self-checks
         env:

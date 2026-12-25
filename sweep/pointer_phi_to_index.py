@@ -28,8 +28,9 @@ exactly as before (a module with no candidate is a byte-identical no-op):
   the phi itself), and exactly one other incoming (the entry value),
   the entry value resolves through bitcasts and single-index GEPs with at most one dynamic index to a
   root base that is a function argument or a global,
-  element sizes are known scalars / vectors / arrays of them (no structs), offsets fit in the
-  pointer's index width (the byte index rides in i64 on 64-bit layouts, i32 on 32-bit).
+  element types are scalars / vectors / arrays of them (no structs), and a step is the size LLVM
+  allocates for one, padding included (<3 x float> is 16 bytes); offsets fit in the pointer's
+  index width (the byte index rides in i64 on 64-bit layouts, i32 on 32-bit).
 
 addrspacecast chains, multi-index GEPs and quoted labels are out of scope. Runs as a text pass before
 clspv, next to bfloat_to_i16 and flatten_single_member_structs; skip it with M2V_KEEP_PTR_PHI=1.
@@ -40,7 +41,9 @@ import pathlib
 import re
 import sys
 
-SIZES = {"i1": 1, "i8": 1, "i16": 2, "i32": 4, "i64": 8, "half": 2, "bfloat": 2, "float": 4, "double": 8}
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests load this file by path
+from psb_ptr_to_int import abi_alignments, align_up, layout
+
 PTR = r"ptr(?:\s+addrspace\(\d+\))?"
 PHI = re.compile(rf"^(\s*)(%[\w.$]+)\s+= phi ({PTR}) ((?:\[[^\]]*\](?:,\s*)?)+)\s*$")
 INCOMING = re.compile(r"\[\s*(%[\w.$]+|@[\w.$]+|true|false|null)\s*,\s*(%[\w.$-]+)\s*\]")
@@ -75,14 +78,14 @@ def incomings(phi):
     return [(p.group(1), p.group(2)) for p in pairs] if all(pairs) else None
 
 
-def type_size(ty):
-    """Byte size of a type token; None when unknown (structs, odd spellings)."""
-    ty = ty.strip()
-    m = re.fullmatch(r"<(\d+) x (.+)>", ty) or re.fullmatch(r"\[(\d+) x (.+)\]", ty)
-    if m:
-        inner = type_size(m.group(2))
-        return None if inner is None else inner * int(m.group(1))
-    return SIZES.get(ty)
+def type_size(ty, abi=()):
+    """The bytes one index of a GEP over a type token steps; None when out of scope (structs, pointers, odd spellings).
+
+    abi: abi_alignments() of the module. The step is LLVM's allocation size, so a vector counts with its padding."""
+    if "{" in ty or "%" in ty or "ptr" in ty:
+        return None
+    size = layout(ty, {}, *abi)
+    return align_up(*size) if size and size[0] else None
 
 
 def top_split(s):
@@ -122,8 +125,9 @@ def parse_gep(rhs):
 
 
 class Func:
-    def __init__(self, lines):
+    def __init__(self, lines, abi=()):
         self.lines = lines
+        self.abi = abi
         self.defs = {}
         for i, ln in enumerate(lines):
             m = DEF.match(ln)
@@ -172,7 +176,7 @@ def walk(func, val, phi_name):
         if g is None:
             return None  # fed from a select, load, another phi, an alloca...: out of scope
         src_ty, base_ty_text, base, ity, idx = g
-        size = type_size(src_ty)
+        size = type_size(src_ty, func.abi)
         if size is None or (idx_ty and ity != idx_ty):
             return None
         idx_ty = ity
@@ -273,9 +277,9 @@ def ptr_anchor(func, i):
     return j if j < len(func.lines) else i
 
 
-def rewrite_function(text, n, bits=64):
+def rewrite_function(text, n, bits=64, abi=()):
     lines = text.splitlines(keepends=True)
-    func = Func(lines)
+    func = Func(lines, abi)
     plans = [p for i, ln in enumerate(lines) if (m := PHI.match(ln)) and (p := plan_phi(func, i, m, bits))]
     # loop-exit phis that forward one value (the gate_up tail shape) are replaced by that value: a
     # single-incoming phi is its incoming, and dropping the last pointer phis leaves clspv nothing
@@ -332,9 +336,10 @@ def main():
     # LLVM's default for a module without an unambiguous p: spec is a 64-bit
     # pointer; an i64 byte index stays exact modulo the real pointer width
     bits = pointer_index_bits(text) or 64
+    abi = abi_alignments(text)
     n = [0]
     # value names repeat per function, so each function is planned and rewritten on its own
-    result = "".join(rewrite_function(p, n, bits) if p.startswith("define") else p
+    result = "".join(rewrite_function(p, n, bits, abi) if p.startswith("define") else p
                      for p in re.split(r"(?m)^(?=define\s)", text))
     if result != text:
         path.write_text(result)

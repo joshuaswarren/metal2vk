@@ -57,10 +57,25 @@ GEP = re.compile(
     r"(ptr(?: addrspace\(\d+\))?) (%[\w.]+)((?:, i\d+ (?:%[\w.]+|\d+))*)\s*$"
 )
 
-PRIMS = {
-    "void": (0, 1), "i1": (1, 1), "i8": (1, 1), "i16": (2, 2), "half": (2, 2),
-    "bfloat": (2, 2), "i32": (4, 4), "float": (4, 4), "i64": (8, 8), "double": (8, 8),
-}
+PRIMS = {"void": (0, 1), "half": (2, 2), "bfloat": (2, 2), "float": (4, 4), "double": (8, 8)}
+# LLVM's built-in ABI table; SPIR64 normally overrides i64's ABI to 8 bytes.
+LLVM_INTEGER_ABI = ((1, 1), (8, 1), (16, 2), (32, 4), (64, 4))
+SPIR64_INTEGER_ABI = (*LLVM_INTEGER_ABI[:-1], (64, 8))
+
+
+def abi_alignments(text):
+    """Sorted integer ABI alignments and exact-width vector overrides, in bytes."""
+    integers = dict(LLVM_INTEGER_ABI)
+    vectors = {}
+    match = re.search(r'^target datalayout = "([^"]*)"\s*$', text, re.M)
+    for item in match[1].split("-") if match else ():
+        if spec := re.fullmatch(r"([iv])(\d+):(\d+)(?::\d+)?", item):
+            kind, width, bits = spec[1], int(spec[2]), int(spec[3])
+            if width == 0 or bits < 8 or bits & (bits - 1):
+                raise ValueError(f"invalid LLVM datalayout {kind} alignment: {item}")
+            table = integers if kind == "i" else vectors
+            table[width] = bits // 8
+    return tuple(sorted(integers.items())), vectors
 
 
 def split_top(body):
@@ -89,7 +104,11 @@ def deref(name, types):
     return types[m.group(1)]
 
 
-def layout(ty, types):
+def align_up(size, align):
+    return -(-size // align) * align
+
+
+def layout(ty, types, integer_abi=SPIR64_INTEGER_ABI, vector_abi=None):
     """(size in bytes, alignment) for a type string, or None if unmodellable."""
     ty = ty.strip()
     if re.fullmatch(r"ptr(?: addrspace\(\d+\))?", ty):
@@ -98,45 +117,47 @@ def layout(ty, types):
         return PRIMS[ty]
     if m := re.fullmatch(r"i(\d+)", ty):
         bits = int(m.group(1))
-        if bits % 8:
+        if bits != 1 and (bits == 0 or bits % 8):
             return None
-        # LLVM's default integer alignment is that of the smallest listed
-        # integer kind >= the width (i24 rides at i32's 4 bytes, i96 at
-        # i128's 16); a 3- or 5-byte alignment does not exist.
-        size = bits // 8
-        return (size, min(1 << max(0, size - 1).bit_length(), 16))
+        # LLVM chooses the smallest listed width >= this one, or the largest
+        # entry if this type is wider than all entries. Preferred alignment
+        # does not enter the GEP layout.
+        align = next((abi for width, abi in integer_abi if width >= bits), integer_abi[-1][1])
+        return ((bits + 7) // 8, align)
     if body := deref(ty, types):
-        return layout(body, types)
+        return layout(body, types, integer_abi, vector_abi)
     if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
         n, elem = int(m.group(1)), m.group(2)
-        e = layout(elem, types)
+        e = layout(elem, types, integer_abi, vector_abi)
         if not e:
             return None
-        stride = -(-e[0] // e[1]) * e[1]  # align_up(size, align)
+        stride = align_up(*e)
         return (n * stride, e[1])
     if m := re.fullmatch(r"<(\d+) x (.+)>", ty):
-        n, elem = int(m.group(1)), m.group(2)
-        e = layout(elem, types)
-        if not e:
+        n, elem = int(m.group(1)), m.group(2).strip()
+        e = layout(elem, types, integer_abi, vector_abi)
+        if not e or not n or not e[0]:
             return None
-        # LLVM pads a vector's store size to a power-of-two element count
-        # (<3 x i32> allocates 16 bytes, not 12) and aligns it to that
-        # padded size (the v<bits> default alignments); a struct member or
-        # array element past it sits on the padded bound, so n*esize
-        # misplaces everything after a float3/half3 member.
-        size = e[0] << (n - 1).bit_length()
-        if size > 128:
-            return None  # past the v1024 default, the alignment is unclear
-        return (size, size)
+        # v<bits> describes the unpadded bit width, not the allocation size.
+        # In particular, lanes of <N x i1> are packed into N bits.
+        bits = n * (1 if elem == "i1" else 8 * e[0])
+        store_size = (bits + 7) // 8
+        align = vector_abi.get(bits) if vector_abi is not None else None
+        if align is None:
+            align = 1 << (store_size - 1).bit_length()
+            if align > 128:
+                return None  # outside the vector widths this pass models by default
+        return (align_up(store_size, align), align)
     if ty.startswith("{") and ty.endswith("}"):
         off, align = 0, 1
         for mem in split_top(ty[1:-1]):
-            ml = layout(mem, types)
+            ml = layout(mem, types, integer_abi, vector_abi)
             if not ml:
                 return None
             align = max(align, ml[1])
-            off = -(-off // ml[1]) * ml[1] + ml[0]
-        return (-(-off // align) * align, align)
+            # A member consumes its allocation size, including tail padding.
+            off = align_up(off, ml[1]) + align_up(*ml)
+        return (align_up(off, align), align)
     return None
 
 
@@ -155,13 +176,13 @@ def contains_ptr(ty, types, seen=frozenset()):
     return False
 
 
-def gep_offset(src_ty, idxs, types):
+def gep_offset(src_ty, idxs, types, integer_abi=SPIR64_INTEGER_ABI, vector_abi=None):
     """(literal byte offset, [(operand, index type, byte stride)]) or None.
 
     LLVM GEP walk: the first index steps whole objects of the source element
     type, every later index steps members (struct) or elements (array/vector).
     """
-    whole = layout(src_ty, types)
+    whole = layout(src_ty, types, integer_abi, vector_abi)
     if not whole:
         return None
     off, ssa, cur = 0, [], src_ty
@@ -177,29 +198,33 @@ def gep_offset(src_ty, idxs, types):
                     return None  # dynamic struct member index
                 members = split_top(cur[1:-1])
                 j = int(iop)
+                if not 0 <= j < len(members):
+                    return None  # a member index outside the struct is not for us to model
                 acc = 0
                 for mem in members[:j]:
-                    ml = layout(mem, types)
+                    ml = layout(mem, types, integer_abi, vector_abi)
                     if not ml:
                         return None
-                    acc = -(-acc // ml[1]) * ml[1] + ml[0]
-                jl = layout(members[j], types)
+                    acc = align_up(acc, ml[1]) + align_up(*ml)
+                jl = layout(members[j], types, integer_abi, vector_abi)
                 if not jl:
                     return None
                 # member j starts at its own alignment after the last member's
                 # end, not at that end: {i8, i32} member 1 is at 4, not 1
-                off += -(-acc // jl[1]) * jl[1]
+                off += align_up(acc, jl[1])
                 cur = members[j]
                 continue
             m = re.fullmatch(r"\[(\d+) x (.+)\]", cur)
             v = re.fullmatch(r"<(\d+) x (.+)>", cur)
             if not m and not v:
                 return None
-            cur = (m or v).group(2)
-            el = layout(cur, types)
-            if not el:
-                return None
-            stride = -(-el[0] // el[1]) * el[1]
+            cur = (m or v).group(2).strip()
+            el = layout(cur, types, integer_abi, vector_abi)
+            if not el or (v and cur == "i1"):
+                return None   # packed vector lanes are not byte-addressable
+            # Array elements consume their allocation size. Within a vector,
+            # lanes are adjacent and have no individual ABI padding.
+            stride = el[0] if v else align_up(*el)
         if re.fullmatch(r"\d+", iop):
             off += int(iop) * stride
         else:
@@ -208,6 +233,7 @@ def gep_offset(src_ty, idxs, types):
 
 
 def flatten_geps(lines, types):
+    integer_abi, vector_abi = abi_alignments("".join(lines))
     out, changed, seq = [], 0, 0
     for line in lines:
         m = GEP.match(line)
@@ -221,7 +247,7 @@ def flatten_geps(lines, types):
                 re.fullmatch(r"i\d+", a) and re.fullmatch(r"%[\w.]+|\d+", b)
                 for a, b in pairs
             ):
-                r = gep_offset(src_ty, pairs, types)
+                r = gep_offset(src_ty, pairs, types, integer_abi, vector_abi)
                 if r is not None:
                     off, ssa = r
                     total = None
