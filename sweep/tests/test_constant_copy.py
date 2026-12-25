@@ -13,7 +13,7 @@ cc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cc)
 
 _COPY_DIAG = (
-    "k.cl:9:5:{9:5-9:13}: error: no matching constructor for initialization of"
+    "k.cl:9:16:{9:16-9:24}: error: no matching constructor for initialization of"
     " 'const __private Slot'\n"
     "k.cl:9:16: note: candidate constructor (the implicit copy constructor)"
     " not viable: cannot bind reference in address space '__constant' to"
@@ -25,7 +25,7 @@ _MACRO_DIAG = _COND_DIAG.replace("{6:29-6:31}{6:66-6:87}", "{6:29-6:63}{6:29-6:6
 
 class FailedCopies(unittest.TestCase):
     def test_a_failed_copy_reports_its_expression_range(self):
-        self.assertEqual(cc.failed_copies(_COPY_DIAG, "k.cl"), [(9, 5, 9, 13)])
+        self.assertEqual(cc.failed_copies(_COPY_DIAG, "k.cl"), [(9, 16, 9, 24)])
 
     def test_a_conditional_wraps_only_the_qualified_operand(self):
         # 'const __global bfloat4' names an object; the bare 'bfloat4' operand
