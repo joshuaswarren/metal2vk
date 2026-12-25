@@ -115,6 +115,8 @@ unsigned m2v_popcount(unsigned) AS("_Z8popcountj");
 unsigned m2v_popcount(unsigned x) { return __builtin_popcount(x); }
 int m2v_isnan(float) AS("_Z5isnanf");
 int m2v_isnan(float x) { return std::isnan(x); }
+int m2v_isnan(_Float16) AS("_Z5isnanDh");
+int m2v_isnan(_Float16 x) { return std::isnan((float)x); }
 float m2v_fma(float, float, float) AS("_Z3fmafff");
 float m2v_fma(float x, float y, float z) { return std::fma(x, y, z); }
 int m2v_min(int, int) AS("_Z3minii");

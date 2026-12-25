@@ -43,11 +43,17 @@ def sample(op, t, shape):
         return rng.integers(0 if unsigned else -1, 2, shape)
     if op == "prod":
         x = np.where(rng.random(shape) < 0.5, 1, 1 if unsigned else -1)
-        return np.where(rng.random(shape) < 2 / shape[-1], 2, x) if t in ("float32", "int32", "uint32", "int64") else x
+        # A factor of 2 is exact in every type the kernel runs: without one, a prod only ever multiplies units.
+        return np.where(rng.random(shape) < 2 / shape[-1], 2, x)
     if op in ("and", "or"):  # a few elements decide some of the results
         return np.where(rng.random(shape) < 0.01, op == "or", op == "and").astype(np.int64)
     if t == "uint64":
         return rng.integers(0, 2**64, shape, dtype=np.uint64)
+    if "int" in t:
+        # min/max order over each integer type's whole range: a kernel that truncates or flips the
+        # sign only shows it near the extremes, and a range of [-100, 100] never reaches one.
+        info = np.iinfo(t)
+        return rng.integers(info.min, info.max, shape, dtype=t)
     return rng.integers(0 if unsigned else -100, 101, shape)
 
 
@@ -100,10 +106,63 @@ class Reference(unittest.TestCase):
             reduce(x, "max", "uint64", 1), np.array([2**64 - 1, 2**63], dtype=np.uint64)
         )
 
+    def test_unwritten_boolean_output_cannot_pass_for_true(self):
+        reduction = Reduce()
+        got = reduction.output(1, "bool_")
+        with self.assertRaisesRegex(AssertionError, "1 of 1 differ"):
+            reduction.equal(got, [True], "bool_")
+        got[0] = 1
+        reduction.equal(got, [True], "bool_")
+
+    def test_two_pass_guard_detects_uniform_overwrite(self):
+        reduction = Reduce()
+
+        def check(_source, cases):
+            _, case = next((name, body) for name, body in cases if name.startswith("col_reduce_2pass") and name.endswith("float32"))
+
+            def write_past_output(_grid, _size, *, out, **inputs):
+                outer, rows = map(int, inputs["reduce_shape"])
+                m, cols = int(inputs["shape"][0]), int(inputs["reduction_stride"][0])
+                x = inputs["in"].reshape(outer, m, rows, cols)
+                out[:] = 0
+                out[:m * cols] = x.sum(axis=(0, 2)).ravel()
+
+            case(write_past_output)
+
+        reduction.check = check
+        with self.assertRaisesRegex(AssertionError, "wrote past its output"):
+            reduction.test_columns()
+
     def test_uint64_kernel_fixture_has_values_on_both_sides_of_the_high_bit(self):
         x = sample("max", "uint64", (1, 200))
         self.assertEqual(x.dtype, np.uint64)
         self.assertTrue((x < 2**63).any() and (x >= 2**63).any())
+
+    def test_every_integer_min_fixture_reaches_the_types_extremes(self):
+        # A [-100, 100] range never orders near a type's bounds: a kernel that truncates to 32 bits or
+        # flips the sign comparison only shows it there.
+        for t in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32"):
+            with self.subTest(type=t):
+                x = sample("min", t, (1, 200))
+                info = np.iinfo(t)
+                self.assertEqual(x.dtype, np.dtype(t))
+                self.assertTrue((x > info.max // 2).any(), t)
+                if info.min:
+                    self.assertTrue((x < info.min // 2).any(), t)
+                else:
+                    self.assertTrue((x < info.max // 4).any(), t)
+
+    def test_prod_fixtures_multiply_a_non_unit_factor_on_every_type(self):
+        # A prod of only -1/1 exercises no multiplication at all; a factor of 2 is exact in every type.
+        for t in ("bool_", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64",
+                  "float16", "float32", "bfloat16"):
+            with self.subTest(type=t):
+                self.assertTrue((sample("prod", t, (2, 500)) == 2).any(), t)
+
+    def test_the_reference_wraps_wide_products_like_the_kernel(self):
+        reduce = Reduce().reduced
+        self.assertEqual(reduce(np.array([2] * 64, np.uint64), "prod", "uint64", 0), np.uint64(0))
+        self.assertEqual(reduce(np.array([2] * 63, np.int64), "prod", "int64", 0), np.int64(-(2**63)))
 
 
 class Reduce(base.Kernels):
@@ -112,11 +171,17 @@ class Reduce(base.Kernels):
     test_binary = test_unary = test_copy = test_ternary_and_binary_two = test_strided_shapes = None
 
     def output(self, n, t):
-        return array(np.full(n + nax.GUARD, 1 if t == "bool_" else 77), t)
+        if t == "bool_":
+            # Use raw bytes: both canonical boolean values must differ from an unwritten output.
+            return np.full(n + nax.GUARD, 0xA5, dtype=np.uint8)
+        return array(np.full(n + nax.GUARD, 77), t)
+
+    def check_guard(self, got, n, t):
+        self.assertTrue((got[n:] == self.output(0, t)[0]).all(), "the kernel wrote past its output")
 
     def equal(self, got, want, t):
         want = array(want, t).ravel()
-        self.assertTrue((got[len(want):] == self.output(0, t)[0]).all(), "the kernel wrote past its output")
+        self.check_guard(got, len(want), t)
         wrong = np.flatnonzero(got[:len(want)].view(f"u{got.itemsize}") != want.view(f"u{got.itemsize}"))
         self.assertEqual(len(wrong), 0, f"{len(wrong)} of {len(want)} differ, first at {wrong[:4]}: {got[wrong[:4]]} instead of {want[wrong[:4]]}")
 
@@ -138,7 +203,13 @@ class Reduce(base.Kernels):
                               case("sum", "int64", 2, 500, 499, 64), case("sum", "bfloat16", 1, 130, 130, 64), case("prod", "float32", 2, 300, 200, 64),
                               case("prod", "float16", 1, 257, 257, 64), case("prod", "int32", 1, 600, 600, 32), case("min", "float32", 2, 333, 332, 64),
                               case("max", "int8", 1, 1025, 1025, 64), case("min", "bfloat16", 2, 90, 90, 32), case("max", "uint64", 1, 200, 200, 64),
-                              case("and", "bool_", 3, 200, 150, 64), case("or", "bool_", 3, 200, 200, 32)])
+                              case("and", "bool_", 3, 200, 150, 64), case("or", "bool_", 3, 200, 200, 32),
+                              case("min", "int64", 2, 300, 250, 64), case("max", "int64", 2, 300, 250, 64),
+                              case("min", "uint64", 1, 200, 200, 64), case("prod", "int8", 2, 200, 150, 64),
+                              case("prod", "uint64", 2, 100, 90, 64),
+                              # edges the list never touches: a tail row of one element, and a row_size of
+                              # one, where every row reduces to itself
+                              case("max", "bfloat16", 3, 130, 1, 64), case("min", "int32", 2, 1, 1, 32)])
 
     def test_rows(self):
         def simple(op, t, m, k, size):
@@ -168,7 +239,11 @@ class Reduce(base.Kernels):
             simple("prod", "int32", 5, 400, 64), nested("looped", "sum", "float32", 1, (3,), 5, 200, 64), nested("looped", "min", "int32", 2, (3, 4), 6, 100, 64),
             nested("looped", "sum", "float16", 5, (3, 2, 2), 4, 90, 32), nested("small", "sum", "float32", 1, (5,), 64, 7, 32),
             nested("small", "max", "bfloat16", 2, (2, 3), 32, 9, 32), nested("small", "sum", "int32", 2, (5, 9), 7, 13, 32),
-            nested("small", "or", "bool_", 5, (3, 5, 4), 6, 11, 32)])
+            nested("small", "or", "bool_", 5, (3, 5, 4), 6, 11, 32),
+            # one output row (out_size 1), the first float16 and bool simple rows, and the
+            # each_lane cutoff: 8 non-row reductions put a lane on an output, 9 do not
+            simple("min", "float16", 33, 130, 32), simple("max", "uint8", 1, 64, 32), simple("or", "bool_", 34, 65, 64),
+            nested("small", "max", "int32", 1, (8,), 33, 5, 32), nested("small", "min", "bfloat16", 1, (9,), 33, 5, 32)])
 
     def test_columns(self):
         def case(kind, op, t, ndims, outer, m, r, s):
@@ -193,7 +268,7 @@ class Reduce(base.Kernels):
                     part = self.output(32 * m * s, rt)
                     grid, size = ((ceil(s, 32), m, 32), 256) if kind == "2pass" else ((m, 1, 32), (s, min(32, ceil(rows, 32))))
                     kernel(grid, size, out=part, out_size=i64(m * s if kind == "longcolumn" else m), **args)
-                    self.assertTrue((part[32 * m * s:] == part[-1]).all(), "the kernel wrote past its output")
+                    self.check_guard(part, 32 * m * s, rt)
                     exact = part[:32 * m * s] if rt != "bfloat16" else (part[:32 * m * s].astype(np.uint32) << 16).view(np.float32)
                     out = array(self.reduced(exact.reshape(32, m * s), op, rt, 0), rt)
                 self.equal(out, want, rt)
@@ -206,7 +281,12 @@ class Reduce(base.Kernels):
             case("small", "and", "bool_", 2, (5,), 3, 6, 8),
             case("looped", "sum", "float32", 2, (3,), 2, 50, 40), case("looped", "or", "bool_", 2, (3,), 2, 40, 33), case("looped", "max", "bfloat16", 5, (2, 3), 2, 11, 32),
             case("longcolumn", "sum", "int32", 2, (4,), 3, 300, 6), case("longcolumn", "max", "float32", 2, (2,), 2, 600, 31),
-            case("2pass", "sum", "float32", 2, (3,), 2, 100, 40), case("2pass", "sum", "bfloat16", 2, (2,), 1, 150, 32)])
+            case("2pass", "sum", "float32", 2, (3,), 2, 100, 40), case("2pass", "sum", "bfloat16", 2, (2,), 1, 150, 32),
+            # a column block narrower than the four-lane minimum (tx becomes 1), fewer rows than the
+            # 8 the kernel packs per lane, a single reduction row, longcolumn with fewer than 32
+            # row blocks, and a 2pass bool result
+            case("small", "max", "float16", 2, (2,), 4, 2, 3), case("small", "min", "float16", 2, (5,), 3, 1, 10),
+            case("longcolumn", "min", "int32", 2, (2,), 3, 1, 32), case("2pass", "or", "bool_", 2, (3,), 2, 100, 40)])
 
 
 if __name__ == "__main__":

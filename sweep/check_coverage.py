@@ -32,6 +32,9 @@ def main():
     valid = {key(r) for r in rows if r.get("val") == "ok"}
     print(f"coverage: {len(valid)} of {len(rows)} entries have valid Vulkan SPIR-V ({100 * len(valid) / len(rows):.1f}%)")
     if a.update:
+        if not valid:
+            print("coverage: no valid sweep entries; the floor was not changed", file=sys.stderr)
+            return 1
         open(a.floor, "w").write("".join(k + "\n" for k in sorted(valid)))
         print(f"floor rewritten: {len(valid)} entries")
         return 0
@@ -46,7 +49,7 @@ def main():
         print(f"warning: {k}: clspv did not finish in time (not counted as a regression)")
     for k in broken:
         r = by_key.get(k)
-        print(f"REGRESSION: {k}: " + ("missing from the sweep" if r is None else f"{r['error'][:160]}"))
+        print(f"REGRESSION: {k}: " + ("missing from the sweep" if r is None else f"{(r.get('error') or '')[:160]}"))
     gained = sorted(valid - floor)
     if gained:
         print(f"{len(gained)} entries are valid now and not in the floor; run with --update and commit it to keep them")

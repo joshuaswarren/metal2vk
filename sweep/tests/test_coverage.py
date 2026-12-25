@@ -44,11 +44,42 @@ class CoverageGateTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(self.floor.read_text().splitlines(), floor)
 
+    def test_all_failed_rows_cannot_erase_the_floor_on_update(self):
+        floor = ["uzu/kernel.metal::kept[-]"]
+        result = self.run_gate([row("kept", val="FAIL", error="invalid module")], floor, update=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no valid sweep entries", result.stderr)
+        self.assertEqual(self.floor.read_text().splitlines(), floor)
+
     def test_only_floor_entries_must_be_valid(self):
         floor = ["uzu/kernel.metal::kept[-]"]
         result = self.run_gate([row("kept"), row("new", val="FAIL", error="invalid module")], floor)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.floor.read_text().splitlines(), floor)
+
+    def test_update_rewrites_the_floor_with_valid_entries_sorted(self):
+        result = self.run_gate([
+            row("zeta"), row("alpha"), row("gone", val="FAIL", error="invalid module"),
+        ], ["uzu/kernel.metal::gone[-]", "uzu/kernel.metal::stale[-]"], update=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.floor.read_text().splitlines(),
+                         ["uzu/kernel.metal::alpha[-]", "uzu/kernel.metal::zeta[-]"])
+
+    def test_a_lost_entry_with_no_error_field_is_a_regression(self):
+        floor = ["uzu/kernel.metal::kept[-]"]
+        r = row("kept", spv="FAIL", val="")
+        del r["error"]
+        result = self.run_gate([r], floor)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(floor[0], result.stdout)
+
+    def test_a_timeout_without_the_clspv_note_is_a_regression(self):
+        floor = ["uzu/kernel.metal::broken[-]"]
+        result = self.run_gate([
+            row("broken", spv="FAIL", val="", error="timeout after 300 s"),
+        ], floor)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(floor[0], result.stdout)
 
     def test_missing_floor_entry_fails(self):
         missing = "uzu/kernel.metal::missing[-]"

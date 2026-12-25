@@ -99,6 +99,7 @@ def rewrite_function(chunk):
     # store, a second use of a gep or cast, anything else naming a managed name) skips
     # the array
     load_geps, bad = {}, set()
+    names = re.compile(r"%[\w.]+")
     for cname, arr in casts.items():
         # every use of the cast must be one of the dynamic geps of the same array
         other = 0
@@ -121,8 +122,17 @@ def rewrite_function(chunk):
             else:
                 load_geps[m.group(3)] = True
             continue
-        if STORE.match(line):
-            continue  # stores to the array or a const gep are always rewritable
+        sm = STORE.match(line)
+        if sm:
+            # Rewritable only as `store <value>, ptr <array|const gep>`: a store
+            # to a dynamic gep, or one naming a managed name as its value, is
+            # not, and neither is a target named twice in the line.
+            refs = names.findall(sm.group(0))
+            for name in list(dyn_geps) + list(const_geps):
+                if name in refs and not (
+                        name == sm.group(3) and name in const_geps and refs.count(name) == 1):
+                    bad.add(name)
+            continue
         for name in list(dyn_geps) + list(const_geps):
             if name in line and not re.match(rf"^\s*{re.escape(name)} = ", line):
                 bad.add(name)
@@ -131,6 +141,25 @@ def rewrite_function(chunk):
             arrays.pop(dyn_geps[name][0], None)
         elif name in const_geps:
             arrays.pop(const_geps[name][0], None)
+
+    # Every use of the array name itself must be one this pass rewrites: its
+    # alloca, a cast to addrspace(4), a const gep's base, or a store to its
+    # base. A lifetime marker, a foreign gep or cast, a call argument or any
+    # other use would be left pointing at a dropped alloca, so decline.
+    for arr in list(arrays):
+        for line in chunk:
+            refs = names.findall(line)
+            if arr not in refs:
+                continue
+            am = ALLOCA.match(line)
+            cm = CAST.match(line)
+            gm = GEP_CONST.match(line)
+            sm = STORE.match(line)
+            if refs.count(arr) != 1 or not (
+                    (am and am.group(2) == arr) or (cm and cm.group(3) == arr)
+                    or (gm and gm.group(3) == arr) or (sm and sm.group(3) == arr)):
+                arrays.pop(arr, None)
+                break
     if not arrays:
         return chunk, 0
 
