@@ -49,16 +49,22 @@ jobs:
         run: python3 -m unittest discover -s sweep/tests -p test_host_join.py -v
       - name: Pointer-phi pass tests (the verifier check skips without opt)
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_incomings.py -v
+      - name: psb pointer-to-int GEP offset tests
+        run: python3 -m unittest discover -s sweep/tests -p test_psb_ptr_to_int.py -v
       - name: PSB pointer-to-int layout tests
         run: python3 -m unittest discover -s sweep/tests -p test_psb_layout.py -v
       - name: Single-member struct flattening tests
         run: python3 -m unittest discover -s sweep/tests -p test_flatten_single_member_structs.py -v
       - name: Pointer-phi index-width tests
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_width.py -v
+      - name: Mixed-address-space memcpy expansion tests
+        run: python3 -m unittest discover -s sweep/tests -p test_memcpy_mixed_as.py -v
       - name: Pointer-phi advance-chain tests
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_advance.py -v
       - name: Overflow-check and threadgroup-vector pass tests (the verifier checks skip without opt)
         run: python3 -m unittest discover -s sweep/tests -p test_clspv_shapes.py -v
+      - name: Threadgroup GEP operand tests (the assembler check skips without llvm-as)
+        run: python3 -m unittest discover -s sweep/tests -p test_threadgroup_gep_operands.py -v
       - name: clspv apply-script tests
         run: python3 -m unittest discover -s clspv-patches -p test_apply_scripts.py -v
       - name: matmul2d cooperative-matrix lowering tests
