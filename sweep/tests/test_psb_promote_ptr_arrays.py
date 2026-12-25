@@ -74,6 +74,43 @@ class DeclineUnmanagedConsumersTest(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertEqual("".join(lines), source)
 
+    def test_out_of_range_constant_gep_declines(self):
+        # The demotion emits one i64 alloca per slot; a constant index at or past
+        # the array bound has no slot, so rewriting its store would leave a name
+        # that was never defined. The whole array stays for clspv.
+        source = BASE.replace(
+            "  %c =",
+            "  %g5 = getelementptr ptr addrspace(1), ptr %arr, i64 5\n"
+            "  store ptr addrspace(1) null, ptr %g5, align 8\n"
+            "  %c =", 1)
+        lines, count = rewrite(source)
+        self.assertEqual(count, 0)
+        self.assertEqual("".join(lines), source)
+
+    def test_one_past_the_end_constant_gep_declines(self):
+        # index == bound is already out of range: [4 x] holds slots 0..3
+        source = BASE.replace(
+            "  %c =",
+            "  %g4 = getelementptr ptr addrspace(1), ptr %arr, i64 4\n"
+            "  store ptr addrspace(1) null, ptr %g4, align 8\n"
+            "  %c =", 1)
+        lines, count = rewrite(source)
+        self.assertEqual(count, 0)
+        self.assertEqual("".join(lines), source)
+
+    def test_in_range_constant_gep_promotes(self):
+        source = BASE.replace(
+            "  %c =",
+            "  %g1 = getelementptr ptr addrspace(1), ptr %arr, i64 1\n"
+            "  store ptr addrspace(1) null, ptr %g1, align 8\n"
+            "  %c =", 1)
+        lines, count = rewrite(source)
+        text = "".join(lines)
+        self.assertEqual(count, 3)  # alloca demotion, slot store, dynamic load
+        self.assertNotIn("%g1", text)
+        self.assertIn("store i64 0, ptr %psbarr.s1, align 8", text)
+        self.assertIn("inttoptr i64 %psb", text)
+
 
 class SlotBoundsTest(unittest.TestCase):
     """An index outside the array must not produce a dangling slot name (static
