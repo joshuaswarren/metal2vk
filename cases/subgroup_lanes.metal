@@ -1,6 +1,6 @@
-// The bitwise reductions, the products and the quad reductions over a simdgroup with lanes that have already returned, and the lane moves
-// of bfloat and bfloat vectors. tools/tests/test_subgroup_lanes.py runs the kernels on the CPU against a reference and compiles them to
-// SPIR-V.
+// The bitwise reductions, the products and the quad reductions over a simdgroup with lanes that have already returned, the lane moves of
+// bfloat and bfloat vectors, and the shifts with a filling. tools/tests/test_subgroup_lanes.py runs the kernels on the CPU against a
+// reference and compiles them to SPIR-V.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -118,4 +118,37 @@ kernel void simd_fold_rows(device const uint* x [[buffer(0)]],
   r.word[14] = two(upto[0], upto[1]);
   r.word[15] = two(upto[2], upto[3]);
   out[at] = r;
+}
+
+struct FillRow {
+  uint word[8];
+};
+
+// One FillRow per lane that runs. The value and the filling differ from lane to lane, so a word names the lane and the operand it came
+// from. With the last lanes missing the shifts up are defined, and with the first ones missing the shifts down: only there does every
+// value come from a lane that runs.
+kernel void simd_fill_rows(device const uint* x [[buffer(0)]],
+                           device FillRow* out [[buffer(1)]],
+                           constant LaneArgs& p [[buffer(2)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint size [[threads_per_simdgroup]]) {
+  if (row >= p.rows || lane < p.first || lane >= p.first + p.cols) return;
+  const uint at = row * p.cols + (lane - p.first);
+  const uint v = x[at], f = ~v;
+  const bfloat4 a = bfloat4(bfloat(float(lane))), b = bfloat4(bfloat(float(lane + 64u)));  // exact in bfloat
+  if (p.first == 0u) {
+    out[at].word[0] = simd_shuffle_and_fill_up(v, f, ushort(4));
+    out[at].word[1] = simd_shuffle_and_fill_up(v, f, ushort(3), ushort(8));
+    out[at].word[2] = simd_shuffle_and_fill_up(v, f, ushort(size));
+    const bfloat4 up = simd_shuffle_and_fill_up(a, b, ushort(4));
+    out[at].word[3] = uint(float(up[0])) | (uint(float(up[3])) << 16);
+  }
+  if (p.first + p.cols == size) {
+    out[at].word[4] = simd_shuffle_and_fill_down(v, f, ushort(6));
+    out[at].word[5] = simd_shuffle_and_fill_down(v, f, ushort(3), ushort(8));
+    out[at].word[6] = simd_shuffle_and_fill_down(v, f, ushort(size));
+    const bfloat4 down = simd_shuffle_and_fill_down(a, b, ushort(6));
+    out[at].word[7] = uint(float(down[0])) | (uint(float(down[3])) << 16);
+  }
 }

@@ -169,6 +169,29 @@ M2V_SIMD_RED(simd_prefix_exclusive_product, m2v_simd_prefix_product<false>, _Pra
 M2V_SIMD_RED(simd_prefix_inclusive_sum, sub_group_scan_inclusive_add)
 M2V_SIMD_RED(simd_prefix_exclusive_sum, sub_group_scan_exclusive_add)
 
+// ---- the shifts that go on in a second value: simd_shuffle_and_fill_up and _down ----
+// Each block of `m` lanes shifts by `d`. Metal: where the shift reads past the edge of the block, it goes on in the filling from the other
+// edge. Up by 1, the first lane gets the filling of the last one, not its own. So every lane reads the lane a rotation reads, and a lane
+// whose reader is past the edge hands out its filling instead of its value.
+// The lane at the other edge may not run (the last simdgroup of a dispatch can be short of lanes). The reader then keeps its own filling,
+// which is the same value whenever the filling is the same in all lanes.
+template <typename T> METAL_FUNC T m2v_fill_up(T x, T f, uint d, uint m) {
+  const uint2 run = m2v_running();
+  const uint l = get_sub_group_local_id(), at = l % m, by = d % m;
+  const uint from = at >= by ? l - by : l - by + m;
+  const bool reads = at >= d || m2v_runs(run, from);
+  const T y = m2v_shuffle(at + d < m ? x : f, reads ? from : l);
+  return reads ? y : f;
+}
+template <typename T> METAL_FUNC T m2v_fill_down(T x, T f, uint d, uint m) {
+  const uint2 run = m2v_running();
+  const uint l = get_sub_group_local_id(), at = l % m, by = d % m;
+  const uint from = at + by < m ? l + by : l + by - m;
+  const bool reads = at + d < m || m2v_runs(run, from);
+  const T y = m2v_shuffle(at >= d ? x : f, reads ? from : l);
+  return reads ? y : f;
+}
+
 // ---- simd_and, simd_or, simd_xor ----
 // clspv has no bitwise subgroup reduction, and a butterfly of shuffles would read lanes that are inactive, which Metal skips. An
 // addition skips them too. Each of the 8 sums takes one bit of every byte: a byte holds the count of up to 128 lanes without a
@@ -407,20 +430,21 @@ template <typename T> METAL_FUNC T __metal_simd_xor(T x) { return m2v_simd_xor_b
 template <typename T> METAL_FUNC T __metal_simd_prefix_inclusive_product(T x) { return m2v_simd_prefix_product<true>(x); }
 template <typename T> METAL_FUNC T __metal_simd_prefix_exclusive_product(T x) { return m2v_simd_prefix_product<false>(x); }
 // ---- simd_shuffle_and_fill / rotate: no OpenCL builtin; exact for a power-of-two simdgroup over sub_group_shuffle.
-// Metal: fill puts `filling` where the shift reads past the block edge; rotate wraps around the block edge. Every lane takes part
+// Metal: fill goes on in `filling` from the other block edge (m2v_fill_up, m2v_fill_down); rotate wraps around. Every lane takes part
 // in the shuffle, and a lane without a source reads itself: under `in ? shuffle(x, l - d) : f` lane l - d can be on the other side
-// of the branch, and SPIR-V leaves a shuffle from an inactive lane undefined. The prefix products above do the same.
-template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_up(T x, T f, ushort d, ushort m) { const uint l = get_sub_group_local_id(); const bool in = (l % m) >= d; const T y = m2v_shuffle(x, in ? l - d : l); return in ? y : f; }
+// of the branch, and SPIR-V leaves a shuffle from an inactive lane undefined. The prefix products above do the same, and as there the
+// loop over the elements of a vector must not survive.
+template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_up(T x, T f, ushort d, ushort m) { return m2v_fill_up(x, f, d, m); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_up(T x, T f, ushort d) { return simd_shuffle_and_fill_up(x, f, d, (ushort)get_sub_group_size()); }
-template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_down(T x, T f, ushort d, ushort m) { const uint l = get_sub_group_local_id(); const bool in = (m - (l % m)) > d; const T y = m2v_shuffle(x, in ? l + d : l); return in ? y : f; }
+template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_down(T x, T f, ushort d, ushort m) { return m2v_fill_down(x, f, d, m); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_down(T x, T f, ushort d) { return simd_shuffle_and_fill_down(x, f, d, (ushort)get_sub_group_size()); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_rotate_up(T x, ushort d, ushort m) { const uint l = get_sub_group_local_id(); return m2v_shuffle(x, (l % m) >= d ? l - d : l - d + m); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_rotate_up(T x, ushort d) { return simd_shuffle_rotate_up(x, d, (ushort)get_sub_group_size()); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_rotate_down(T x, ushort d, ushort m) { const uint l = get_sub_group_local_id(); return m2v_shuffle(x, (l % m) + d < m ? l + d : l + d - m); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_rotate_down(T x, ushort d) { return simd_shuffle_rotate_down(x, d, (ushort)get_sub_group_size()); }
-template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_up(V x, V f, ushort d, ushort m) { V r; for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_shuffle_and_fill_up(x[i], f[i], d, m); return r; }
+template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_up(V x, V f, ushort d, ushort m) { V r; _Pragma("clang loop unroll(full)") for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_shuffle_and_fill_up(x[i], f[i], d, m); return r; }
 template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_up(V x, V f, ushort d) { return simd_shuffle_and_fill_up(x, f, d, (ushort)get_sub_group_size()); }
-template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_down(V x, V f, ushort d, ushort m) { V r; for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_shuffle_and_fill_down(x[i], f[i], d, m); return r; }
+template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_down(V x, V f, ushort d, ushort m) { V r; _Pragma("clang loop unroll(full)") for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_shuffle_and_fill_down(x[i], f[i], d, m); return r; }
 template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_down(V x, V f, ushort d) { return simd_shuffle_and_fill_down(x, f, d, (ushort)get_sub_group_size()); }
 template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_rotate_up(V x, ushort d, ushort m) { V r; for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_shuffle_rotate_up(x[i], d, m); return r; }
 template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_rotate_up(V x, ushort d) { return simd_shuffle_rotate_up(x, d, (ushort)get_sub_group_size()); }
@@ -539,20 +563,21 @@ template <typename T> METAL_FUNC T __metal_simd_xor(T x) { return m2v_simd_xor_b
 template <typename T> METAL_FUNC T __metal_simd_prefix_inclusive_product(T x) { return m2v_simd_prefix_product<true>(x); }
 template <typename T> METAL_FUNC T __metal_simd_prefix_exclusive_product(T x) { return m2v_simd_prefix_product<false>(x); }
 // ---- simd_shuffle_and_fill / rotate: no OpenCL builtin; exact for a power-of-two simdgroup over sub_group_shuffle.
-// Metal: fill puts `filling` where the shift reads past the block edge; rotate wraps around the block edge. Every lane takes part
+// Metal: fill goes on in `filling` from the other block edge (m2v_fill_up, m2v_fill_down); rotate wraps around. Every lane takes part
 // in the shuffle, and a lane without a source reads itself: under `in ? shuffle(x, l - d) : f` lane l - d can be on the other side
-// of the branch, and SPIR-V leaves a shuffle from an inactive lane undefined. The prefix products above do the same.
-template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_up(T x, T f, ushort d, ushort m) { const uint l = get_sub_group_local_id(); const bool in = (l % m) >= d; const T y = m2v_shuffle(x, in ? l - d : l); return in ? y : f; }
+// of the branch, and SPIR-V leaves a shuffle from an inactive lane undefined. The prefix products above do the same, and as there the
+// loop over the elements of a vector must not survive.
+template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_up(T x, T f, ushort d, ushort m) { return m2v_fill_up(x, f, d, m); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_up(T x, T f, ushort d) { return simd_shuffle_and_fill_up(x, f, d, (ushort)get_sub_group_size()); }
-template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_down(T x, T f, ushort d, ushort m) { const uint l = get_sub_group_local_id(); const bool in = (m - (l % m)) > d; const T y = m2v_shuffle(x, in ? l + d : l); return in ? y : f; }
+template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_down(T x, T f, ushort d, ushort m) { return m2v_fill_down(x, f, d, m); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_and_fill_down(T x, T f, ushort d) { return simd_shuffle_and_fill_down(x, f, d, (ushort)get_sub_group_size()); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_rotate_up(T x, ushort d, ushort m) { const uint l = get_sub_group_local_id(); return m2v_shuffle(x, (l % m) >= d ? l - d : l - d + m); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_rotate_up(T x, ushort d) { return simd_shuffle_rotate_up(x, d, (ushort)get_sub_group_size()); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_rotate_down(T x, ushort d, ushort m) { const uint l = get_sub_group_local_id(); return m2v_shuffle(x, (l % m) + d < m ? l + d : l + d - m); }
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_rotate_down(T x, ushort d) { return simd_shuffle_rotate_down(x, d, (ushort)get_sub_group_size()); }
-template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_up(V x, V f, ushort d, ushort m) { V r; for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_shuffle_and_fill_up(x[i], f[i], d, m); return r; }
+template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_up(V x, V f, ushort d, ushort m) { V r; _Pragma("clang loop unroll(full)") for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_shuffle_and_fill_up(x[i], f[i], d, m); return r; }
 template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_up(V x, V f, ushort d) { return simd_shuffle_and_fill_up(x, f, d, (ushort)get_sub_group_size()); }
-template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_down(V x, V f, ushort d, ushort m) { V r; for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_shuffle_and_fill_down(x[i], f[i], d, m); return r; }
+template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_down(V x, V f, ushort d, ushort m) { V r; _Pragma("clang loop unroll(full)") for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_shuffle_and_fill_down(x[i], f[i], d, m); return r; }
 template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_and_fill_down(V x, V f, ushort d) { return simd_shuffle_and_fill_down(x, f, d, (ushort)get_sub_group_size()); }
 template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_rotate_up(V x, ushort d, ushort m) { V r; for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_shuffle_rotate_up(x[i], d, m); return r; }
 template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffle_rotate_up(V x, ushort d) { return simd_shuffle_rotate_up(x, d, (ushort)get_sub_group_size()); }

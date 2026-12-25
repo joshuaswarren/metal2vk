@@ -136,7 +136,7 @@ The constructors (`uint2(a, b)`) are `constexpr`, so a table of vectors at progr
 
 ### Moving a value between lanes
 
-Every lane takes part in a shuffle. `simd_shuffle_and_fill_up(x, f, d)` gives lane `l` the value of lane `l - d`, and the first `d` lanes get `f`. Written as `l >= d ? shuffle(x, l - d) : f`, the shuffle is inside a branch that the first `d` lanes do not enter, and lane `d` reads lane 0 from there. SPIR-V leaves the result of a shuffle from an inactive lane undefined, and `spirv-val` does not see it. The shim gives a lane without a source its own index, shuffles in all lanes and picks afterwards. The same holds for the fill down and the rotations.
+Every lane takes part in a shuffle. `simd_shuffle_and_fill_up(x, f, d)` gives lane `l` the value of lane `l - d`, and the shift goes on in the filling: the first `d` lanes get the `f` of the last `d` lanes, not their own. So every lane reads the lane a rotation reads, and that lane hands out its `x` or its `f`. If it does not run, the reader keeps its own `f`. A shuffle also must not stand in a branch: in `l >= d ? shuffle(x, l - d) : f`, the first `d` lanes do not enter it, and lane `d` reads lane 0 from there. SPIR-V leaves the result of a shuffle from an inactive lane undefined, and `spirv-val` does not see it. The shim gives a lane without a source its own index, shuffles in all lanes and picks afterwards. The same holds for the fill down and the rotations.
 
 A bfloat changes lanes as its 16 bits in a 32-bit integer, so a NaN keeps its payload.
 

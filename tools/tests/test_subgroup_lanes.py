@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """simd_or, simd_and and simd_xor, the lane moves of bfloat (shuffles, broadcasts, fills, rotations, on scalars and vectors), the
-products and the quad reductions.
+products and the quad reductions, and which lane a shift with a filling reads.
 
 cases/subgroup_lanes.metal has a kernel for each group, checked two ways:
 
@@ -54,9 +54,11 @@ struct LaneArgs { uint rows, first, cols; };
 struct BitRow { uint word[6]; };
 struct MoveRow { uint word[12]; };
 struct FoldRow { uint word[16]; };
+struct FillRow { uint word[8]; };
 extern "C" void simd_bit_rows(const uint* x, BitRow* out, const LaneArgs* p, uint row, uint lane);
 extern "C" void simd_bfloat_moves(const unsigned short* x, MoveRow* out, const LaneArgs* p, uint row, uint lane);
 extern "C" void simd_fold_rows(const uint* x, FoldRow* out, const LaneArgs* p, uint row, uint lane);
+extern "C" void simd_fill_rows(const uint* x, FillRow* out, const LaneArgs* p, uint row, uint lane, uint size);
 
 // A simdgroup is one thread per lane. An operation is a meeting: a lane leaves its operand and waits until every lane that
 // is still running has left one too. A lane that has returned is inactive, and nobody waits for it.
@@ -138,14 +140,14 @@ float sub_group_reduce_add(float v) {
 }
 
 int main(int, char** argv) {
-  enum { BITS, MOVES, FOLDS };
+  enum { BITS, MOVES, FOLDS, FILLS };
   const int kernel = atoi(argv[1]);
   const LaneArgs p = {(uint)atoi(argv[2]), (uint)atoi(argv[3]), (uint)atoi(argv[4])};
   size = atoi(argv[5]);
   std::vector<uint> x(p.rows * p.cols);
   if (fread(x.data(), 4, x.size(), stdin) != x.size()) return 2;
   std::vector<unsigned short> half(x.begin(), x.end());
-  std::vector<uint> out(kernel == BITS ? p.rows * 6 : p.rows * p.cols * (kernel == MOVES ? 12 : 16), 0xDEADBEEFu);
+  std::vector<uint> out(kernel == BITS ? p.rows * 6 : p.rows * p.cols * (kernel == MOVES ? 12 : kernel == FILLS ? 8 : 16), 0xDEADBEEFu);
   for (uint row = 0; row <= p.rows; row++) {  // one simdgroup past the last row
     running = size;
     std::vector<std::thread> lanes;
@@ -153,6 +155,7 @@ int main(int, char** argv) {
       lane = l;
       if (kernel == MOVES) simd_bfloat_moves(half.data(), (MoveRow*)out.data(), &p, row, l);
       else if (kernel == FOLDS) simd_fold_rows(x.data(), (FoldRow*)out.data(), &p, row, l);
+      else if (kernel == FILLS) simd_fill_rows(x.data(), (FillRow*)out.data(), &p, row, l, size);
       else simd_bit_rows(x.data(), (BitRow*)out.data(), &p, row, l);
       std::lock_guard<std::mutex> lock(m);
       if (--running && waiting == running) conclude();
@@ -263,9 +266,33 @@ def fold_reference(row, first):
     return out
 
 
+def fill_reference(row, first, size):
+    """The words simd_fill_rows writes for each lane that runs, by the Metal specification: a shift past the edge of a block goes on in
+    the filling from the other edge. When that lane does not run, the filling is the reader's own."""
+    lanes = range(first, first + len(row))
+    value = {first + i: v for i, v in enumerate(row)}
+    fill = {lane: v ^ M32 for lane, v in value.items()}
+    small, large = {lane: lane for lane in lanes}, {lane: lane + 64 for lane in lanes}
+
+    def shifted(data, filling, lane, by, block):  # by is negative for a shift up
+        start, at = lane - lane % block, lane % block + by
+        return data[start + at] if 0 <= at < block else filling.get(start + at % block, filling[lane])
+
+    def words(lane, by, runs):
+        if not runs:
+            return [0xDEADBEEF] * 4
+        wide = shifted(small, large, lane, by, size)
+        sign = by // abs(by)
+        return [shifted(value, fill, lane, by, size), shifted(value, fill, lane, 3 * sign, 8), shifted(value, fill, lane, size * sign, size),
+                wide | wide << 16]
+    return [words(lane, -4, first == 0) + words(lane, 6, first + len(row) == size) for lane in lanes]
+
+
 # (lanes in a simdgroup, first lane with a value, values in a row)
 SHAPES = [(32, 0, 32), (32, 5, 20), (32, 31, 1), (64, 0, 64), (64, 30, 33)]
-BITS, MOVES, FOLDS = range(3)  # the driver's numbers for the kernels
+# with lanes missing at the end, and at the start: the lane at the other edge of a block runs for some lanes and not for others
+FILL_SHAPES = [(32, 0, 32), (64, 0, 64), (32, 0, 30), (32, 2, 30), (64, 0, 33), (64, 31, 33)]
+BITS, MOVES, FOLDS, FILLS = range(4)  # the driver's numbers for the kernels
 
 
 class Shim(unittest.TestCase):
@@ -282,7 +309,7 @@ class Shim(unittest.TestCase):
         r = subprocess.run([str(self.exe), str(kernel), str(len(rows)), str(first), str(cols), str(size)], input=raw,
                            capture_output=True, timeout=300, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
-        words, width = [int(w, 16) for w in r.stdout.split()], {BITS: 6, MOVES: 12, FOLDS: 16}[kernel]
+        words, width = [int(w, 16) for w in r.stdout.split()], {BITS: 6, MOVES: 12, FOLDS: 16, FILLS: 8}[kernel]
         return [words[i:i + width] for i in range(0, len(words), width)]
 
     def test_bitwise_reductions_skip_inactive_lanes(self):
@@ -301,6 +328,22 @@ class Shim(unittest.TestCase):
                 for k, want in enumerate(fold_reference(row, first)):
                     with self.subTest(size=size, first=first, cols=cols, row=i, lane=first + k):
                         self.assertEqual([f"{w:08x}" for w in out[i * cols + k]], [f"{w:08x}" for w in want or [0xDEADBEEF] * 16])
+
+    def test_a_fill_goes_on_from_the_other_edge_of_the_block(self):
+        rng = random.Random(11)
+        for size, first, cols in FILL_SHAPES:
+            rows = [[rng.getrandbits(32) for _ in range(cols)] for _ in range(2)]
+            out = self.run_rows(FILLS, rows, first, size)
+            for i, row in enumerate(rows):
+                for k, want in enumerate(fill_reference(row, first, size)):
+                    with self.subTest(size=size, first=first, cols=cols, row=i, lane=first + k):
+                        self.assertEqual([f"{w:08x}" for w in out[i * cols + k]], [f"{w:08x}" for w in want])
+
+    def test_the_fill_reference_is_the_table_of_the_specification(self):
+        # one simdgroup of 8 lanes, values 0..7 and their complements: up by 4 and down by 6
+        got = fill_reference(list(range(8)), 0, 8)
+        self.assertEqual([w[0] for w in got], [M32 ^ 4, M32 ^ 5, M32 ^ 6, M32 ^ 7, 0, 1, 2, 3])
+        self.assertEqual([w[4] for w in got], [6, 7, M32 ^ 0, M32 ^ 1, M32 ^ 2, M32 ^ 3, M32 ^ 4, M32 ^ 5])
 
     def test_bfloat_moves_keep_every_bit(self):
         rng = random.Random(7)
@@ -349,7 +392,7 @@ class FrontDoor(unittest.TestCase):
             env = dict(os.environ, CLANG=clang, OPT=opt, CLSPV=clspv,
                        PATH=os.pathsep.join([str(pathlib.Path(val).parent), os.environ["PATH"]]))
             text = {}
-            for name in ("simd_bit_rows", "simd_bfloat_moves", "simd_fold_rows"):
+            for name in ("simd_bit_rows", "simd_bfloat_moves", "simd_fold_rows", "simd_fill_rows"):
                 r = subprocess.run([sys.executable, str(ROOT / "tools/m2v-compile"), "--msl", str(CASE), "--name", name, "--out", td,
                                     "--cache", str(pathlib.Path(td) / "cache")], env=env, capture_output=True, text=True, timeout=600,
                                    check=False)
@@ -364,7 +407,8 @@ class FrontDoor(unittest.TestCase):
         self.assertIn("OpGroupNonUniformShuffle", text["simd_bfloat_moves"])
         self.assertIn("OpGroupNonUniformBroadcastFirst", text["simd_bfloat_moves"])
         # the lanes that run are asked for before any of them is read
-        self.assertRegex(text["simd_fold_rows"], r"(?s)OpGroupNonUniformBallot .*OpGroupNonUniformShuffle")
+        for name in ("simd_fold_rows", "simd_fill_rows"):
+            self.assertRegex(text[name], r"(?s)OpGroupNonUniformBallot .*OpGroupNonUniformShuffle")
 
 
 if __name__ == "__main__":
