@@ -183,6 +183,55 @@ def live_pointer_members(chunk):
     return still
 
 
+# LLVM's built-in integer ABI alignment table (in bits).
+LLVM_INTEGER_ABI = {1: 8, 8: 8, 16: 16, 32: 32, 64: 32}
+
+
+def parse_datalayout(text):
+    """Parse pointer and integer ABI layouts from a single target datalayout, or None."""
+    layouts = re.findall(r'^target datalayout = "([^"]*)"\s*$', text, re.M)
+    if len(layouts) != 1:
+        return None
+    ptrs = {}
+    int_abi = dict(LLVM_INTEGER_ABI)
+    for item in layouts[0].split("-"):
+        if not item:
+            continue
+        if m := re.fullmatch(r"p(\d*):(\d+):(\d+)(?::\d+){0,2}", item):
+            space = int(m[1] or 0)
+            size, abi = int(m[2]), int(m[3])
+            if space in ptrs or size == 0 or size % 8 or abi < 8 or abi & (abi - 1):
+                ptrs[space] = None
+            else:
+                ptrs[space] = (size, abi)
+        elif item.startswith("p"):
+            return None
+        elif m := re.fullmatch(r"i(\d+):(\d+)(?::\d+)?", item):
+            width, abi = int(m[1]), int(m[2])
+            if width == 0 or abi < 8 or abi & (abi - 1):
+                return None
+            int_abi[width] = abi
+        elif item.startswith("i"):
+            return None
+    return ptrs, sorted(int_abi.items())
+
+
+def retype_int_for_ptr(layout_info, space):
+    """Integer type matching ptr addrspace(space) in size and ABI alignment, or None."""
+    if layout_info is None:
+        return None
+    ptrs, int_abi = layout_info
+    # LLVM defaults p0 to 64:64 when omitted; other spaces inherit p0.
+    spec = ptrs.get(space, ptrs.get(0, (64, 64)))
+    if spec is None:
+        return None
+    size, ptr_abi = spec
+    i_abi = next((abi for width, abi in int_abi if width >= size), int_abi[-1][1])
+    if i_abi != ptr_abi:
+        return None
+    return f"i{size}"
+
+
 def main():
     if len(sys.argv) != 2:
         die("usage: hoist_struct_ptr_args.py FILE.ll")
@@ -190,13 +239,13 @@ def main():
     text = path.read_text()
     lines = text.splitlines(keepends=True)
 
-    # module-level struct member lists, and the pointer width from the layout
+    # module-level struct member lists, and the pointer layout per address space
     structs = {}
     for line in lines:
         sm = STRUCT_DEF.match(line)
         if sm and "ptr addrspace" in sm.group(2):
             structs[sm.group(1)] = split_top(sm.group(2))
-    int_ty = "i64" if re.search(r"e-p:64:64", text) else "i32"
+    layout_info = parse_datalayout(text)
 
     # collect per-function rewrite plans and the struct types addressed by
     # their arguments (even when no pointer member has to be hoisted).
@@ -310,10 +359,12 @@ def main():
                 continue
             changed = False
             for mi, mt in enumerate(members):
-                if (re.fullmatch(r"ptr addrspace\(\d+\)", mt)
-                        and (sm.group(1), mi) not in still):
-                    members[mi] = int_ty
-                    changed = True
+                pm = re.fullmatch(r"ptr addrspace\((\d+)\)", mt)
+                if pm and (sm.group(1), mi) not in still:
+                    int_ty = retype_int_for_ptr(layout_info, int(pm.group(1)))
+                    if int_ty is not None:
+                        members[mi] = int_ty
+                        changed = True
             if changed:
                 lines[i] = f"{sm.group(1)} = type {{ {', '.join(members)} }}\n"
                 nretyped += 1
