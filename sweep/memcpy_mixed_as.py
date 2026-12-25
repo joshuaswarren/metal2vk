@@ -41,8 +41,10 @@ def die(msg):
 
 
 def pointer_size(txt):
-    # spir64 modules carry 8-byte addresses; the 32-bit default keeps the byte expansion
-    if re.search(r'^target triple = "spir64"', txt, re.M):
+    # spir64 modules carry 8-byte addresses; the 32-bit default keeps the byte
+    # expansion. The triple is "spir64-unknown-unknown", not a bare "spir64" -
+    # matching the quote after "spir64" never hit, so 64-bit modules got 4.
+    if re.search(r'^target triple = "spir64', txt, re.M):
         return 8
     return 4
 
