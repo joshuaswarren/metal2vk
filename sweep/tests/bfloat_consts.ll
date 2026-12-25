@@ -47,5 +47,11 @@ exit:
   %nsum = fptrunc <4 x float> %sum to <4 x bfloat>
   %bv = getelementptr inbounds i16, ptr addrspace(1) %bout, i32 4
   store <4 x bfloat> %nsum, ptr addrspace(1) %bv, align 2
+  ; a bfloat <-> double conversion rides through float; a same-width bitcast to i16 is a copy, not a same-type bitcast
+  %dw = fpext bfloat %s to double
+  %dn = fptrunc double %dw to bfloat
+  %bc = bitcast bfloat %dn to i16
+  %bn3 = getelementptr inbounds i16, ptr addrspace(1) %bout, i32 3
+  store i16 %bc, ptr addrspace(1) %bn3, align 2
   ret void
 }
