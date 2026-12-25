@@ -11,11 +11,12 @@ what another one wrote before that write is visible. So the sweep keeps it: each
 clspv says which variable holds which argument: an `ArgumentStorageBuffer` instruction of NonSemantic.ClspvReflection
 gives the argument's ordinal, descriptor set and binding. The pass is on the binary module, with no SPIR-V library.
 
-Two kinds of module cannot take the decoration, and the pass says so instead of writing one:
+The pass refuses modules for which it cannot place a decoration:
 
 - A module with the Vulkan memory model (the cooperative-matrix modules). That model has no `Coherent`; it marks each
   access instead, which this pass does not do.
 - A module whose buffers are addresses (physical storage buffers): there is no buffer variable to decorate.
+- A module with multiple entry points: argument ordinals are local to an entry and this pass takes no entry name.
 
 Usage: spv_coherent.py MODULE.spv ORDINAL...   decorates in place; exit 1 says why an argument could not be decorated.
 """
@@ -24,6 +25,7 @@ import sys
 
 MAGIC = 0x07230203
 OP_EXT_INST_IMPORT, OP_EXT_INST, OP_MEMORY_MODEL, OP_CONSTANT, OP_CONSTANT_NULL, OP_VARIABLE, OP_DECORATE, OP_MEMBER_DECORATE = 11, 12, 14, 43, 46, 59, 71, 72
+OP_ENTRY_POINT = 15
 DECORATION_COHERENT, DECORATION_BINDING, DECORATION_DESCRIPTOR_SET = 23, 33, 34
 STORAGE_BUFFER = 12
 MEMORY_MODEL_VULKAN = 3
@@ -66,6 +68,8 @@ def decorate(data, ordinals, count=None):
     words = list(struct.unpack(f"<{len(data) // 4}I", data))
     if words[0] != MAGIC:
         raise NotCoherent("not a little-endian SPIR-V module")
+    requested = sorted(set(ordinals))
+    entry_count = 0
     reflection = set()      # ids of the reflection instruction sets
     constant = {}           # id -> value of a 32-bit integer constant
     where = {}              # id -> {decoration: value} for DescriptorSet and Binding
@@ -79,6 +83,12 @@ def decorate(data, ordinals, count=None):
             reflection.add(ops[0])
         elif opcode == OP_MEMORY_MODEL and ops[1] == MEMORY_MODEL_VULKAN:
             raise NotCoherent("the module uses the Vulkan memory model, which has no Coherent decoration")
+        elif opcode == OP_ENTRY_POINT:
+            # Even an entry with no reflected arguments makes the caller's
+            # ordinal ambiguous: its unused buffer could belong to a sibling.
+            entry_count += 1
+            if requested and entry_count > 1:
+                raise NotCoherent("multiple entry points: cannot resolve argument ordinals without an entry name")
         elif opcode == OP_CONSTANT and len(ops) == 3:
             constant[ops[1]] = ops[2]
         elif opcode == OP_CONSTANT_NULL:
@@ -105,7 +115,7 @@ def decorate(data, ordinals, count=None):
         raise NotCoherent(f"the module places argument {', '.join(beyond)}, the kernel has {count}")
     at_binding = {(d.get(DECORATION_DESCRIPTOR_SET), d.get(DECORATION_BINDING)): v for v, d in where.items() if v in buffers}
     added, absent = [], []
-    for ordinal in sorted(set(ordinals)):
+    for ordinal in requested:
         if ordinal not in numbers:
             absent.append(ordinal)
             continue
