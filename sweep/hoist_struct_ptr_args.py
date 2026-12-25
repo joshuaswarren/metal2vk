@@ -141,6 +141,48 @@ def analyse(chunk):
     return sig, structs, loads
 
 
+def function_ranges(lines):
+    """Yield the spans starting at each function definition in printed IR."""
+    start = None
+    for i, line in enumerate(lines):
+        if line.startswith("define "):
+            if start is not None:
+                yield start, i
+            start = i
+    if start is not None:
+        yield start, len(lines)
+
+
+def live_pointer_members(chunk):
+    """Struct slots still read in one function, or None if a load is unknown."""
+    # SSA identifiers (including arguments and numbered temporaries) are
+    # local to the function. Never follow a cast or GEP defined in another one.
+    casts_or_loads, member_geps, allocas, sources = {}, {}, set(), []
+    for line in chunk[1:]:
+        if m := LOADP.match(line):
+            sources.append(m.group(5))
+        if m := GEP_STRUCT.match(line):
+            member_geps[m.group(2)] = (m.group(3), int(m.group(6)))
+        elif m := re.match(r"^\s*(%[\w.]+) = addrspacecast ptr addrspace\(\d+\) ([\w.%]+) to", line):
+            casts_or_loads[m.group(1)] = m.group(2)
+        elif m := re.match(r"^\s*(%[\w.]+) = load [\w ]+, ptr addrspace\(\d+\) ([\w.%]+),", line):
+            casts_or_loads[m.group(1)] = m.group(2)
+        elif m := re.match(r"^\s*(%[\w.]+) = alloca\b", line):
+            allocas.add(m.group(1))
+
+    still = set()
+    for v in sources:
+        seen = set()
+        while v in casts_or_loads and v not in seen:
+            seen.add(v)
+            v = casts_or_loads[v]
+        if v in member_geps:
+            still.add(member_geps[v])
+        elif v not in allocas and not v.startswith("@"):
+            return None
+    return still
+
+
 def main():
     if len(sys.argv) != 2:
         die("usage: hoist_struct_ptr_args.py FILE.ll")
@@ -156,37 +198,25 @@ def main():
             structs[sm.group(1)] = split_top(sm.group(2))
     int_ty = "i64" if re.search(r"e-p:64:64", text) else "i32"
 
-    # collect per-function rewrite plans
+    # collect per-function rewrite plans and the struct types addressed by
+    # their arguments (even when no pointer member has to be hoisted).
     plans = []  # (start, end, sig, loads)
-    start = None
-    for i, line in enumerate(lines + ["}"]):
-        if start is None and line.startswith("define "):
-            start = i
+    arg_structs = set()
+    for start, end in function_ranges(lines):
+        chunk = lines[start:end]
+        sig, _structs, loads = analyse(chunk)
+        if not sig:
             continue
-        if start is not None and (line.startswith("define ") or i == len(lines)):
-            chunk = lines[start:i]
-            sig, _structs, loads = analyse(chunk)
-            if sig and loads:
-                fname = sig.group(1)
-                outside = "".join(lines[:start]) + "".join(lines[i:])
-                if not re.search(r"@%s\s*\(" % re.escape(fname), outside):
-                    plans.append((start, i, sig, loads))
-            start = i if i < len(lines) else None
-    if not plans:
-        pass  # the retype below still applies (dead pointer members)
-    arg_structs = {st for (_a, _b, _s, loads) in plans
-                   for (_arg, _m, st, _al) in loads.values()}
-    # every struct type a function parameter addresses (from any gep on it):
-    # the retype also covers arg structs whose pointer members are all dead
-    params = set()
-    for i, line in enumerate(lines):
-        sig = SIG.match(line)  # None for a lambda, whose name is quoted; only a kernel takes argument structs
-        if sig:
-            params |= set(arg_names(sig.group(2)))
-    for line in lines:
-        m = GEP_STRUCT.match(line)
-        if m and m.group(5) in params:
-            arg_structs.add(m.group(3))
+        params = set(arg_names(sig.group(2)))
+        for line in chunk[1:]:
+            m = GEP_STRUCT.match(line)
+            if m and m.group(5) in params:
+                arg_structs.add(m.group(3))
+        if loads:
+            fname = sig.group(1)
+            outside = "".join(lines[:start]) + "".join(lines[end:])
+            if not re.search(r"@%s\s*\(" % re.escape(fname), outside):
+                plans.append((start, end, sig, loads))
 
     # rewrite bottom-up so earlier chunk bounds stay valid
     new_args_total = 0
@@ -258,62 +288,17 @@ def main():
     # does not handle (for example a runtime-indexed table) keeps its pointer
     # type; if any remaining pointer load cannot be traced away from the arg
     # structs at all, the retype is skipped entirely.
-    def_line = {}
-    for i, line in enumerate(lines):
-        m = re.match(r"^\s*([\w.%]+) = (\w+)[^\n]*$", line)
-        if m and m.group(1).startswith("%"):
-            def_line[m.group(1)] = (m.group(2), line)
-    arg_names_mod = {}
-    ascast = {}
-    gep_member_mod = {}
-    for name, (op, line) in def_line.items():
-        m = re.match(r"^\s*[\w.%]+ = addrspacecast ptr addrspace\(\d+\) ([\w.%]+) to", line)
-        if m:
-            ascast[name] = m.group(1)
-            continue
-        m = GEP_STRUCT.match(line)
-        if m:
-            gep_member_mod[name] = (m.group(3), int(m.group(6)))
-            continue
-        m = re.match(r"^\s*[\w.%]+ = load [\w ]+, ptr addrspace\(\d+\) ([\w.%]+),", line)
-        if m:
-            arg_names_mod[name] = m.group(1)
-
-    def trace(v, depth=0):
-        """Follow a pointer value back to its origin; None = unknown."""
-        while True:
-            if v in ascast:
-                v = ascast[v]
-            elif v in gep_member_mod:
-                return ("member",) + gep_member_mod[v]
-            elif v in arg_names_mod:
-                v = arg_names_mod[v]
-            elif v in def_line and depth < 6:
-                op, line = def_line[v]
-                if op == "load":
-                    m = re.match(r"^\s*[\w.%]+ = load [\w ]+, ptr addrspace\(\d+\) ([\w.%]+),", line)
-                    if not m:
-                        return None
-                    v = m.group(1)
-                    depth += 1
-                elif op == "alloca" or v.startswith("@"):
-                    return ("private",)
-                else:
-                    return None
-            else:
-                return ("private",) if (v.startswith("@") or v in def_line and def_line[v][0] == "alloca") else None
-
-    unsure = False
+    # Re-split after the hoists, since removing loads can move the ranges.
     still = set()
-    for line in lines:
-        m = LOADP.match(line)
-        if not m:
-            continue
-        t = trace(m.group(5))
-        if t is None:
-            unsure = True
-        elif t[0] == "member":
-            still.add((t[1], t[2]))
+    unsure = False
+    if arg_structs:
+        for start, end in function_ranges(lines):
+            live = live_pointer_members(lines[start:end])
+            if live is None:
+                unsure = True
+                break
+            still.update(live)
+
     nretyped = 0
     if not unsure:
         for i, line in enumerate(lines):
