@@ -56,18 +56,22 @@ def die(msg):
     sys.exit("pointer_phi_to_index: " + msg)
 
 
-def pointer_index_bits(text):
-    """The module's default pointer index width (the datalayout p: spec's idx field,
-    or its size when no idx field is given), or None when ambiguous. Same reading
-    as promote_ptr_arrays.py's helper."""
+def pointer_index_widths(text):
+    """Explicit datalayout index widths by address space (ambiguous entries are None)."""
     layouts = re.findall(r'^target datalayout = "([^"]*)"\s*$', text, re.M)
-    if len(layouts) != 1:
-        return None
-    defaults = [item for item in layouts[0].split("-") if item.startswith(("p:", "p0:"))]
-    if len(defaults) != 1:
-        return None
-    match = re.fullmatch(r"p(?:0)?:([0-9]+):[0-9]+(?::[0-9]+)?(?::([0-9]+))?", defaults[0])
-    return int(match.group(2) or match.group(1)) if match else None
+    widths = {}
+    if len(layouts) == 1:
+        for item in layouts[0].split("-"):
+            match = re.fullmatch(r"p(\d*):(\d+):\d+(?::\d+)?(?::(\d+))?", item)
+            if match:
+                space = int(match[1] or 0)
+                widths[space] = None if space in widths else int(match[3] or match[2])
+    return widths
+
+
+def pointer_index_bits(text):
+    """The explicit default pointer index width, or None when absent or ambiguous."""
+    return pointer_index_widths(text).get(0)
 
 
 def incomings(phi):
@@ -277,10 +281,19 @@ def ptr_anchor(func, i):
     return j if j < len(func.lines) else i
 
 
-def rewrite_function(text, n, bits=64, abi=()):
+def rewrite_function(text, n, bits=64, abi=(), *, address_space_bits=None):
     lines = text.splitlines(keepends=True)
     func = Func(lines, abi)
-    plans = [p for i, ln in enumerate(lines) if (m := PHI.match(ln)) and (p := plan_phi(func, i, m, bits))]
+    widths = address_space_bits or {}
+    plans = []
+    for i, ln in enumerate(lines):
+        if match := PHI.match(ln):
+            space = re.search(r"addrspace\((\d+)\)", match[3])
+            # An unspecified address space inherits p0. Use the index
+            # width, which can be narrower than the pointer itself.
+            width = widths.get(int(space[1]) if space else 0, bits)
+            if width in (32, 64) and (plan := plan_phi(func, i, match, width)):
+                plans.append(plan)
     # loop-exit phis that forward one value (the gate_up tail shape) are replaced by that value: a
     # single-incoming phi is its incoming, and dropping the last pointer phis leaves clspv nothing
     # pointer-shaped to fold around
@@ -333,13 +346,13 @@ def main():
         die("usage: pointer_phi_to_index.py FILE.ll")
     path = pathlib.Path(sys.argv[1])
     text = path.read_text()
-    # LLVM's default for a module without an unambiguous p: spec is a 64-bit
-    # pointer; an i64 byte index stays exact modulo the real pointer width
-    bits = pointer_index_bits(text) or 64
+    widths = pointer_index_widths(text)
+    bits = widths.get(0, 64)  # LLVM's implicit pointer index width
     abi = abi_alignments(text)
     n = [0]
     # value names repeat per function, so each function is planned and rewritten on its own
-    result = "".join(rewrite_function(p, n, bits, abi) if p.startswith("define") else p
+    result = "".join(rewrite_function(p, n, bits, abi, address_space_bits=widths)
+                     if p.startswith("define") else p
                      for p in re.split(r"(?m)^(?=define\s)", text))
     if result != text:
         path.write_text(result)
