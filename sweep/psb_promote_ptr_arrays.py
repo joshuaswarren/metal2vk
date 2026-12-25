@@ -114,7 +114,8 @@ def rewrite_function(chunk):
             m = GEP_DYN.match(line)
             if m and m.group(4) == cname:
                 continue
-            if cname in line:
+            # exact name refs, not a substring test: %c is not a use of %cab
+            if cname in names.findall(line):
                 other += 1
         if other:
             bad.add(cname)
@@ -138,8 +139,10 @@ def rewrite_function(chunk):
                         name == sm.group(3) and name in const_geps and refs.count(name) == 1):
                     bad.add(name)
             continue
+        # exact name refs, not a substring test: %g is not a use of %g1
+        refs = names.findall(line)
         for name in list(dyn_geps) + list(const_geps):
-            if name in line and not re.match(rf"^\s*{re.escape(name)} = ", line):
+            if name in refs and not re.match(rf"^\s*{re.escape(name)} = ", line):
                 bad.add(name)
     for name in bad:
         if name in dyn_geps:
@@ -189,7 +192,9 @@ def rewrite_function(chunk):
             continue  # its load is rewritten below
         m = CAST.match(line)
         if m and m.group(2) in casts and casts[m.group(2)] in arrays:
-            continue  # dropped; a surviving user is checked after the pass
+            # dropped with the array: the use scan above ran before emission, so
+            # the cast's own line still names the array and is expected here
+            continue
         m = STORE.match(line)
         if m and m.group(3) in const_geps and const_geps[m.group(3)][0] in arrays:
             arr, j = const_geps[m.group(3)]
