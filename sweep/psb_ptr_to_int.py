@@ -226,10 +226,22 @@ def gep_offset(src_ty, idxs, types, integer_abi=SPIR64_INTEGER_ABI, vector_abi=N
             # lanes are adjacent and have no individual ABI padding.
             stride = el[0] if v else align_up(*el)
         if re.fullmatch(r"\d+", iop):
-            off += int(iop) * stride
+            # An index operand is signed at its own width; LLVM accepts a
+            # literal spelled up to 2**width - 1, so i8 255 and
+            # i64 18446744073709551615 are -1, not a large positive offset.
+            w = int(ity[1:])
+            v = int(iop)
+            if w < 1 or v >= 1 << w:
+                return None  # a literal that does not fit its index type
+            if v >= 1 << (w - 1):
+                v -= 1 << w
+            off += v * stride
         else:
             ssa.append((iop, ity, stride))
-    return (off, ssa)
+    # Index arithmetic is mod 2**64 on this layout; a literal emitted beyond
+    # the signed i64 range is malformed, so spell the offset two's-complement.
+    off = ((off + (1 << 63)) % (1 << 64)) - (1 << 63)
+    return (off, [(name, ty, stride % (1 << 64)) for name, ty, stride in ssa])
 
 
 def flatten_geps(lines, types):
@@ -252,15 +264,19 @@ def flatten_geps(lines, types):
                     off, ssa = r
                     total = None
                     for name, ity, stride in ssa:
+                        # The index rides at i64: narrower operands sign-extend,
+                        # wider ones (i128 and up are legal GEP index types)
+                        # truncate — sext to a narrower type is malformed IR.
+                        w = int(ity[1:])
+                        if w != 64:
+                            seq += 1
+                            op = "sext" if w < 64 else "trunc"
+                            out.append(f"{indent}%psbg{seq} = {op} {ity} {name} to i64\n")
+                            name = f"%psbg{seq}"
                         seq += 1
                         v = f"%psbg{seq}"
-                        if ity != "i64":
-                            out.append(f"{indent}{v} = sext {ity} {name} to i64\n")
-                            seq += 1
-                            v = f"%psbg{seq}"
-                            out.append(f"{indent}{v} = mul i64 {v}, {stride}\n")
-                        else:
-                            out.append(f"{indent}{v} = mul i64 {name}, {stride}\n")
+                        lit = stride - (1 << 64) if stride >= 1 << 63 else stride
+                        out.append(f"{indent}{v} = mul i64 {name}, {lit}\n")
                         if total is None:
                             total = v
                         else:

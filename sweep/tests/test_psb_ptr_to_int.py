@@ -70,3 +70,63 @@ class GepBoundTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IndexWidthTest(unittest.TestCase):
+    """GEP index operands are signed at their own width and ride at the
+    pointer's i64 index width after scaling. Before the fix the pass read
+    every literal as unsigned (an `i8 255` or `i64 18446744073709551615`
+    — both legal spellings of -1 — stepped FORWARD) and spelled a wider
+    operand as `sext i128 to i64`, which is malformed: sext must widen."""
+
+    def test_unsigned_spelled_literal_is_signed_at_its_width(self):
+        # i8 255 == -1: stepping back one i32 is byte offset -4, not +1020.
+        self.assertEqual(
+            psb.gep_offset("[8 x i32]", [("i64", "0"), ("i8", "255")], {}),
+            (-4, []))
+
+    def test_i64_literal_at_unsigned_edge_is_minus_one(self):
+        self.assertEqual(
+            psb.gep_offset("[8 x i32]", [("i64", "0"), ("i64", "18446744073709551615")], {}),
+            (-4, []))
+
+    def test_literal_beyond_its_index_type_declines(self):
+        self.assertIsNone(
+            psb.gep_offset("[8 x i32]", [("i64", "0"), ("i8", "256")], {}))
+
+    def test_accumulated_offset_wraps_to_signed(self):
+        # i64 4611686018427387904 * 8 = 2^65: the byte offset wraps mod 2^64
+        # to 0 instead of spelling an out-of-range i64 literal.
+        self.assertEqual(
+            psb.gep_offset("[8 x i32]", [("i64", "0"), ("i64", "4611686018427387904")], {}),
+            (0, []))
+
+    def test_wider_dynamic_index_truncates_to_i64(self):
+        line = ("  %g = getelementptr [4 x ptr addrspace(1)], "
+                "ptr addrspace(1) %base, i32 0, i128 %big\n")
+        out, changed = psb.flatten_geps([line], {})
+        text = "".join(out)
+        self.assertEqual(changed, 1)
+        self.assertIn("= trunc i128 %big to i64", text)
+        self.assertNotIn("sext i128", text)
+        self.assertIn("getelementptr i8, ptr addrspace(1) %base, i64", text)
+
+    def test_narrower_and_i64_indices_unchanged(self):
+        line = ("  %g = getelementptr [4 x ptr addrspace(1)], "
+                "ptr addrspace(1) %base, i32 0, i32 %i\n")
+        out, _ = psb.flatten_geps([line], {})
+        self.assertIn("= sext i32 %i to i64", "".join(out))
+        line64 = ("  %h = getelementptr [4 x ptr addrspace(1)], "
+                  "ptr addrspace(1) %base, i32 0, i64 %i\n")
+        out64, _ = psb.flatten_geps([line64], {})
+        text = "".join(out64)
+        self.assertIn("= mul i64 %i, 8", text)
+        self.assertNotIn("trunc", text)
+
+    def test_oversized_stride_spells_signed(self):
+        # [2**60 x ptr] whole-object stride is 2**63: the mul literal must
+        # spell -2**63 signed, not an out-of-range unsigned one.
+        line = ("  %g = getelementptr [1152921504606846976 x ptr addrspace(1)], "
+                "ptr addrspace(1) %base, i64 %i\n")
+        out, changed = psb.flatten_geps([line], {})
+        self.assertIn("mul i64 %i, -9223372036854775808", "".join(out))
