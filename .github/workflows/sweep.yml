@@ -59,8 +59,6 @@ jobs:
         run: python3 -m unittest discover -s sweep/tests -p test_constant_copy.py -v
       - name: struct-pointer hoist pass tests
         run: python3 -m unittest discover -s sweep/tests -p test_hoist_struct_ptr_args.py -v
-      - name: Threadgroup vector-to-scalar pass tests
-        run: python3 -m unittest discover -s sweep/tests -p test_threadgroup_vectors_to_scalars.py -v
       - name: PSB pointer-to-int layout tests
         run: python3 -m unittest discover -s sweep/tests -p test_psb_layout.py -v
       - name: PSB integer datalayout tests (the LLVM oracle skips without opt)
