@@ -65,7 +65,8 @@ class StructShapeGuardTest(unittest.TestCase):
         # [M x [N x %s]] hides the struct inside a second array: the flat
         # [N x %s] element-type fullmatch never fired, so a trailing i32 0
         # member walk survived flattening and left an index into the bare
-        # vector — invalid IR.
+        # vector — LLVM accepts that index, but it is exactly the unaccounted
+        # shape the pass refuses to hand clspv.
         body = "  %g = getelementptr [2 x [4 x %s.v]], ptr %p, i64 0, i32 1, i32 %d, i32 0"
         self.assertTrue(flatten.needs_struct_shape("s.v", body))
 
@@ -75,12 +76,28 @@ class StructShapeGuardTest(unittest.TestCase):
         body = "  %g = getelementptr { %s.v, i32 }, ptr %p, i64 0, i32 0, i32 0"
         self.assertTrue(flatten.needs_struct_shape("s.v", body))
 
-    def test_nested_element_index_is_conservative(self):
-        # A three-index nested-array GEP is refused even when the last
-        # index only lands on the element: the guard cannot prove that,
-        # so it keeps the struct.
-        body = "  %g = getelementptr [2 x [4 x %s.v]], ptr %p, i64 0, i32 1, i32 %d"
+    def test_trailing_struct_member_walk_refuses(self):
+        # { i32, %s } hides the candidate behind an inner comma: operand
+        # splitting cut the source type there, so the name was never seen
+        # and the walk was not refused.
+        body = "  %g = getelementptr { i32, %s.v }, ptr %p, i64 0, i32 1, i32 0"
         self.assertTrue(flatten.needs_struct_shape("s.v", body))
+
+    def test_array_of_struct_member_walk_refuses(self):
+        # [4 x { i32, %s }]: pointer step + array select + struct select reach
+        # the candidate; the fourth index walks into it.
+        body = "  %g = getelementptr [4 x { i32, %s.v }], ptr %p, i64 0, i32 1, i32 1, i32 0"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+        # ...while the select that lands on the candidate itself is allowed.
+        body = "  %g = getelementptr [4 x { i32, %s.v }], ptr %p, i64 0, i32 1, i32 1"
+        self.assertFalse(flatten.needs_struct_shape("s.v", body))
+
+    def test_nested_element_index_is_allowed(self):
+        # Pointer step + one select per array level lands on the element:
+        # this is the dynamic-index case the pass exists to flatten, not a
+        # member walk.
+        body = "  %g = getelementptr [2 x [4 x %s.v]], ptr %p, i64 0, i32 1, i32 %d"
+        self.assertFalse(flatten.needs_struct_shape("s.v", body))
 
     def test_nested_outer_index_only_is_allowed(self):
         body = "  %g = getelementptr [2 x [4 x %s.v]], ptr %p, i64 0, i32 1"
@@ -91,6 +108,14 @@ class StructShapeGuardTest(unittest.TestCase):
             '[4 x %"struct.metal::pair<float, float>"], ptr %p, i64 0, i64 2, i32 0')
         self.assertEqual(len(parts), 5)
         self.assertEqual(parts[0].strip(), '[4 x %"struct.metal::pair<float, float>"]')
+
+    def test_operands_respects_commas_inside_type_delimiters(self):
+        parts = flatten.operands('{ i32, %s.v }, ptr %p, i64 0, i32 1, i32 0')
+        self.assertEqual(parts[0].strip(), '{ i32, %s.v }')
+        self.assertEqual(len(parts), 5)
+        parts = flatten.operands('[4 x { i32, %s.v }], ptr %p, i64 0, i32 1')
+        self.assertEqual(parts[0].strip(), '[4 x { i32, %s.v }]')
+        self.assertEqual(len(parts), 4)
 
 
 if __name__ == "__main__":
