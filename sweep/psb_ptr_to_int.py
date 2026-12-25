@@ -100,7 +100,11 @@ def layout(ty, types):
         bits = int(m.group(1))
         if bits % 8:
             return None
-        return (bits // 8, max(1, bits // 8))
+        # LLVM's default integer alignment is that of the smallest listed
+        # integer kind >= the width (i24 rides at i32's 4 bytes, i96 at
+        # i128's 16); a 3- or 5-byte alignment does not exist.
+        size = bits // 8
+        return (size, min(1 << max(0, size - 1).bit_length(), 16))
     if body := deref(ty, types):
         return layout(body, types)
     if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
@@ -115,7 +119,15 @@ def layout(ty, types):
         e = layout(elem, types)
         if not e:
             return None
-        return (n * e[0], e[0])
+        # LLVM pads a vector's store size to a power-of-two element count
+        # (<3 x i32> allocates 16 bytes, not 12) and aligns it to that
+        # padded size (the v<bits> default alignments); a struct member or
+        # array element past it sits on the padded bound, so n*esize
+        # misplaces everything after a float3/half3 member.
+        size = e[0] << (n - 1).bit_length()
+        if size > 128:
+            return None  # past the v1024 default, the alignment is unclear
+        return (size, size)
     if ty.startswith("{") and ty.endswith("}"):
         off, align = 0, 1
         for mem in split_top(ty[1:-1]):
