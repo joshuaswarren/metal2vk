@@ -92,6 +92,24 @@ class StructShapeGuardTest(unittest.TestCase):
         body = "  %g = getelementptr [4 x { i32, %s.v }], ptr %p, i64 0, i32 1, i32 1"
         self.assertFalse(flatten.needs_struct_shape("s.v", body))
 
+    def test_closed_sibling_bracket_does_not_inflate_depth(self):
+        # { [4 x i32], %s } has one enclosing level at the candidate — the
+        # sibling's [ ] pair is closed before the name appears. A three-index
+        # walk into the member must still refuse.
+        body = "  %g = getelementptr { [4 x i32], %s.v }, ptr %p, i64 0, i32 1, i32 0"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+        body = "  %g = getelementptr { [4 x i32], %s.v }, ptr %p, i64 0, i32 1"
+        self.assertFalse(flatten.needs_struct_shape("s.v", body))
+
+    def test_shallowest_occurrence_sets_the_bound(self):
+        # { [2 x %s], %s } carries the name twice: deeper inside the array
+        # member, shallower as a direct member. The walk past the shallow
+        # occurrence must refuse — the first match must not set the bound.
+        body = "  %g = getelementptr { [2 x %s.v], %s.v }, ptr %p, i64 0, i32 1, i32 0"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+        body = "  %g = getelementptr { [2 x %s.v], %s.v }, ptr %p, i64 0, i32 1"
+        self.assertFalse(flatten.needs_struct_shape("s.v", body))
+
     def test_nested_element_index_is_allowed(self):
         # Pointer step + one select per array level lands on the element:
         # this is the dynamic-index case the pass exists to flatten, not a
