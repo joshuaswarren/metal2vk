@@ -109,7 +109,10 @@ class Hoist(unittest.TestCase):
             "  %g2 = getelementptr %struct.A, ptr addrspace(2) %a, i32 0, i32 0\n"
             "  %c2 = load ptr addrspace(1), ptr addrspace(2) %g2, align 8\n"
             "  ret void\n}\n"))
-        self.assertEqual(new.count("ptr addrspace(1) noundef align 4 %m2vh0_of_a"), 2)
+        # the hoisted argument claims the load's own alignment (align 8 here),
+        # not a hardcoded 4 - same rule test_the_claimed_align_is_the_loads_own
+        # pins for the packed case
+        self.assertEqual(new.count("ptr addrspace(1) noundef align 8 %m2vh0_of_a"), 2)
         self.assertIn("hoisted 2 pointer member(s)", note)
 
 
