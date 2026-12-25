@@ -45,6 +45,13 @@ class StructShapeGuardTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn("type { <2 x i16> }", run_pass(name, ", i32 0"))
 
+    def test_quoted_semicolon_name_member_walk_refuses(self):
+        # `%"a;b"` is a legal identifier: the comment strip used to cut the
+        # line at the quote's semicolon, the surviving half no longer matched
+        # the type token, and the member-walk guard never saw the use - the
+        # pass flattened the type out from under a live struct walk.
+        self.assertIn("type { <2 x i16> }", run_pass('%"a;b"', ", i32 0"))
+
     def test_plain_index_gep_still_flattens(self):
         for name in ('%s.v', '%"struct.metal::pair<float, float>"'):
             with self.subTest(name=name):
