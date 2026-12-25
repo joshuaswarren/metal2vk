@@ -80,7 +80,12 @@ def rewrite_function(chunk):
     for line in chunk:
         m = GEP_CONST.match(line)
         if m and m.group(3) in arrays:
-            const_geps[m.group(2)] = (m.group(3), int(m.group(4)))
+            if int(m.group(4)) >= arrays[m.group(3)]:
+                # a constant index past the last slot has no slot alloca to
+                # rewrite its store to; leave the whole array for clspv
+                arrays.pop(m.group(3), None)
+            else:
+                const_geps[m.group(2)] = (m.group(3), int(m.group(4)))
 
     casts = {}  # cast name -> array
     for line in chunk:
