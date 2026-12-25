@@ -181,11 +181,16 @@ def rewrite_function(chunk):
             # the original array goes away entirely; a dynamically indexed array
             # also gets a dedicated zero slot, whose load feeds the select's
             # out-of-range arm (a literal i64 0 there folds to OpConstantNull on
-            # a PhysicalStorageBuffer pointer, which spirv-val rejects)
+            # a PhysicalStorageBuffer pointer, which spirv-val rejects). Its
+            # accesses are volatile: a plain store+load of 0 folds right back
+            # to the literal when the index resolves to a constant.
             indent, name, slots = m.group(1), m.group(2), arrays[m.group(2)]
-            for j in range(slots + (1 if name in dyn_arrays else 0)):
+            for j in range(slots):
                 out.append(f"{indent}{slot(name, j)} = alloca i64, align 8\n")
                 out.append(f"{indent}store i64 0, ptr {slot(name, j)}, align 8\n")
+            if name in dyn_arrays:
+                out.append(f"{indent}{slot(name, slots)} = alloca i64, align 8\n")
+                out.append(f"{indent}store volatile i64 0, ptr {slot(name, slots)}, align 8\n")
             changed += 1
             continue
         m = GEP_CONST.match(line)
@@ -228,7 +233,7 @@ def rewrite_function(chunk):
                 out.append(f"{indent}%psb{seq} = load i64, ptr {slot(arr, j)}, align 8\n")
                 vals.append(f"%psb{seq}")
             seq += 1
-            out.append(f"{indent}%psb{seq} = load i64, ptr {slot(arr, slots)}, align 8\n")
+            out.append(f"{indent}%psb{seq} = load volatile i64, ptr {slot(arr, slots)}, align 8\n")
             sel = f"%psb{seq}"  # the extra always-zero slot: out-of-range -> null
             for j in range(slots - 1, -1, -1):
                 seq += 1

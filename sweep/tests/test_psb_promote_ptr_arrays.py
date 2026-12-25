@@ -115,7 +115,9 @@ class SlotBoundsTest(unittest.TestCase):
         # clspv folds the constant arm into OpConstantNull on a
         # PhysicalStorageBuffer pointer, which spirv-val rejects.
         self.assertIn("%psbarr.s4 = alloca i64", text)
-        self.assertIn("%psb5 = load i64, ptr %psbarr.s4", text)
+        # volatile, so the load of the stored 0 cannot fold back to a
+        # literal i64 0 and reintroduce the constant-null the load exists to avoid
+        self.assertIn("%psb5 = load volatile i64, ptr %psbarr.s4", text)
         self.assertIn("select i1 %psb6c, i64 %psb4, i64 %psb5", text)
         self.assertIn("icmp eq i64 %i, 3", text)
         self.assertIn("icmp eq i64 %i, 0", text)
