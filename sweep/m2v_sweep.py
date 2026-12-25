@@ -2020,9 +2020,9 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["features"] = ["flat:" + norm_msg(row["error"])]
         row["primary"] = row["features"][0]
         return row, {}, [], m4
-    # two shapes clspv turns into a module it cannot finish: an overflow check on a widened product (InstCombine folds it to an
-    # intrinsic without a lowering), and a threadgroup array of bfloat vectors that is also addressed by element (no-ops otherwise)
-    for tag2, script in (("ovf", "mul_overflow_check.py"), ("tgv", "threadgroup_vectors_to_scalars.py")):
+    # a shape clspv turns into a module it cannot finish: an overflow check on a widened product (InstCombine folds it to an
+    # intrinsic without a lowering). The threadgroup bfloat-vector shape belongs to PR #206 again.
+    for tag2, script in (("ovf", "mul_overflow_check.py"),):
         rc, out, _ = sh([sys.executable, str(HERE / script), str(ll)])
         if rc != 0:
             row["ir"] = "FAIL"
