@@ -52,14 +52,14 @@ class FailureRowTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as cm:
                     mod.main(["--msl", str(msl), "--out", str(out),
                               "--cache", str(cache)])
-            return cm.exception.code, cache
+            return cm.exception.code, list((cache / "logs").glob("*.log"))
 
     def test_empty_features_fail_is_a_logged_compile_error(self):
         # feature_keys maps only 3 clang spellings; "file not found" leaves []
-        code, cache = self.run_cli(fail_row(
+        code, logs = self.run_cli(fail_row(
             "fatal error: 'metal_stdlib' file not found", []))
         self.assertEqual(code, 4)
-        self.assertTrue(list((cache / "logs").glob("*.log")))
+        self.assertTrue(logs)
 
     def test_select_fail_still_exits_usage(self):
         code, _cache = self.run_cli(fail_row(
