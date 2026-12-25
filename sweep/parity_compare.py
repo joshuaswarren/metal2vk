@@ -134,6 +134,17 @@ def dispatch(kern, row, spv, entry, inputs, runner, work, fake, perturb):
     return "ok", "", {n: p.read_bytes() for n, p in dump_paths.items()}, wall
 
 
+def _want_from_mlx(kdir, outputs):
+    """The mlx side's saved outputs, or None unless every output was saved."""
+    want = {}
+    for o in outputs:
+        p = kdir / f"out_{o[0]}.npy"
+        if not p.exists():
+            return None
+        want[o[0]] = np.load(p)
+    return want
+
+
 def ref_outputs(kern, kdir):
     """numpy reference outputs for a refused kernel (saved-output form)."""
     inputs = {}
@@ -231,12 +242,8 @@ def compare_only(mlx_out, cmp_out, only, tsv):
                 except Exception as e:  # a broken secondary must not mask the verdict
                     rec["note"] += f"; composed-op check: error ({e})"
         else:
-            want_all, src = {}, "omarchy output"
-            for o in kern["outputs"]:
-                p = kdir / f"out_{o[0]}.npy"
-                if p.exists():
-                    want_all[o[0]] = np.load(p)
-            if len(want_all) != len(kern["outputs"]):
+            want_all, src = _want_from_mlx(kdir, kern["outputs"]), "omarchy output"
+            if want_all is None:
                 rec["status"] = "no-reference"
                 rec["note"] += f"; mlx outputs missing ({mstat})"
                 rows.append(rec)
@@ -377,13 +384,8 @@ def main():
                 continue
             want_all = ref_outputs(kern, kdir)
         else:
-            want_all = None
-            for o in kern["outputs"]:
-                p = kdir / f"out_{o[0]}.npy"
-                if p.exists():
-                    want_all = want_all or {}
-                    want_all[o[0]] = np.load(p)
-        if want_all is None:
+            want_all = _want_from_mlx(kdir, kern["outputs"])
+        if want_all is None or len(want_all) != len(kern["outputs"]):
             rec["status"] = "no-reference"
             rec["note"] += f"; mlx outputs missing ({mstat})"
             rows.append(rec)
