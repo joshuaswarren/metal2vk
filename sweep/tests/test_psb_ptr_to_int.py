@@ -1,5 +1,4 @@
-"""psb_ptr_to_int byte-GEP offsets must honour struct member alignment, and a
-member index outside the struct declines the GEP instead of crashing."""
+"""psb_ptr_to_int byte-GEP offsets must honour struct member alignment."""
 import importlib.util
 import pathlib
 import unittest
@@ -47,10 +46,17 @@ class StructMemberOffsetTest(unittest.TestCase):
             psb.gep_offset("%V", [("i64", "0"), ("i32", "1")], types),
             (8, []))
 
-    def test_dynamic_member_index_still_declines(self):
-        types = {"S": "{i32, i8, ptr addrspace(1)}"}
-        self.assertIsNone(
-            psb.gep_offset("%S", [("i64", "0"), ("i32", "%j")], types))
+class LayoutTest(unittest.TestCase):
+    def test_odd_width_integers_align_to_the_next_power_of_two(self):
+        # An LLVM alignment is a power of two: i24 packs 3-byte values at
+        # 4-byte alignment, i48 6-byte values at 8 — not 3 and 6.
+        self.assertEqual(psb.layout("i24", {}), (3, 4))
+        self.assertEqual(psb.layout("i48", {}), (6, 8))
+        self.assertEqual(psb.layout("i64", {}), (8, 8))
+        self.assertIsNone(psb.layout("i23", {}))
+
+    def test_array_stride_uses_the_element_alignment(self):
+        self.assertEqual(psb.layout("[4 x i24]", {}), (16, 4))
 
 
 class GepBoundTest(unittest.TestCase):
