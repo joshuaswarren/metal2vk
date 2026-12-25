@@ -215,10 +215,12 @@ def main():
             if int(tl.group(1) if tl else 0) != lanes:
                 die(f"fpext changes the lane count: {code.strip()}")
             if "double" in ty:
-                # bf16 widens exactly to float; a further fpext carries it to double losslessly
-                widen_value(f"{dst}w", tok, lanes, out)
+                # bf16 widens exactly to float; a further fpext carries it to double losslessly.
+                # The float step's name starts with a letter: LLVM's lexer reads a name that
+                # starts with a digit as a value number, so %7w would be value 7 plus a stray w.
+                widen_value(f"f{dst}w", tok, lanes, out)
                 vf = f"<{lanes} x float>" if lanes else "float"
-                out.append(f"  %{dst} = fpext {vf} %{dst}w to {ty}\n")
+                out.append(f"  %{dst} = fpext {vf} %f{dst}w to {ty}\n")
             else:
                 widen_value(dst, tok, lanes, out)
             continue
@@ -314,9 +316,9 @@ def main():
         ln = re.sub(r"(?<![\w.])(?<!float )(?<!double )(?<!half )"
                     r"(-?\d+\.\d+e[+-]\d+|-?\d+\.\d+|[-+]?inf|[-+]?[qs]?nan(?:\(0x[0-9A-Fa-f]+\))?)(?![\w.(])",
                     lambda mm: str(bf16_bits(mm.group(1))), ln)
-        bm = re.match(r"^(\s*%[\w.$.-]+\s*=\s*bitcast\s+)((?:<\d+ x )?\w+>?)\s+\S+\s+to\s+((?:<\d+ x )?\w+>?)", ln)
-        if bm and bm.group(2) == bm.group(3):
-            die(f"bitcast respelled to the same type: {ln.strip()}")
+        # a same-width bfloat->bfloat bitcast respells to i16->i16, which is valid LLVM
+        # (CastInst::castIsValid accepts any two non-pointer types of equal width, the
+        # same type included); it keeps the cast as written
         if bare.search(ln.split(";")[0]):
             die(f"unhandled bfloat reference after the rewrite: {ln.strip()}")
         out.append(ln)
@@ -339,4 +341,5 @@ def main():
     p.write_text("".join(respell_phi(ln) for ln in out))
 
 
-main()
+if __name__ == "__main__":
+    main()
