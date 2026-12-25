@@ -131,6 +131,34 @@ done:
         third = loop.replace("THIRD", f", [ {NULL}, %other ]").replace("MORE", ", [ 0, %other ]")
         self.assertEqual(rewrite(third), (third, 0))
 
+    def test_a_two_hop_constant_stride_sums_the_whole_chain(self):
+        # the advance incoming may walk more than one constant GEP before its
+        # base reaches the phi; the stride is the summed chain, not the last
+        # hop alone (a +=256 loop rewritten with a 128 step reads half memory)
+        loop = """define spir_kernel void @strided(ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %n) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
+  %p = phi ptr addrspace(1) [ %x, %entry ], [ %adv, %loop ]
+  %v = load i8, ptr addrspace(1) %p, align 1
+  store i8 %v, ptr addrspace(1) %out, align 1
+  %a1 = getelementptr inbounds i8, ptr addrspace(1) %p, i32 128
+  %adv = getelementptr inbounds i8, ptr addrspace(1) %a1, i32 128
+  %i.next = add i32 %i, 1
+  %again = icmp ult i32 %i.next, %n
+  br i1 %again, label %loop, label %done
+
+done:
+  ret void
+}
+"""
+        out, count = rewrite(loop)
+        self.assertEqual(count, 1)
+        self.assertIn("%m2v.p.next = add i64 %m2v.p.idx, 256\n", out)
+        self.assertIn("%m2v.p.idx = phi i64 [ 0, %entry ], [ %m2v.p.next, %loop ]\n", out)
+
     def test_the_module_still_verifies(self):
         opt = shutil.which(os.environ.get("OPT") or "opt")
         if not opt:
