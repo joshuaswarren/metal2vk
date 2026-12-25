@@ -34,10 +34,12 @@ import test_coopmat_epilogue as harness
 
 # ---- Pass: modules built word by word ----
 
-OP = dict(ext_inst_import=11, ext_inst=12, memory_model=14, constant=43, variable=59, decorate=71)
+OP = dict(ext_inst_import=11, ext_inst=12, memory_model=14, entry_point=15, constant=43, variable=59, decorate=71)
 COHERENT, BINDING, DESCRIPTOR_SET, NON_WRITABLE = 23, 33, 34, 24
 STORAGE_BUFFER, UNIFORM = 12, 2
 REFLECTION, UINT, PTR, KERNEL = 1, 2, 3, 4      # ids: the reflection set, a type, a pointer type, the Kernel instruction
+ENTRY, OTHER_ENTRY, OTHER_KERNEL = 5, 6, 7
+GL_COMPUTE = 5
 
 
 def inst(opcode, *operands):
@@ -50,7 +52,8 @@ def text(s):
     return list(struct.unpack(f"<{len(raw) // 4}I", raw))
 
 
-def module(buffers, others=(), memory_model=1, storage=STORAGE_BUFFER, reflection="NonSemantic.ClspvReflection.5"):
+def module(buffers, others=(), memory_model=1, storage=STORAGE_BUFFER, reflection="NonSemantic.ClspvReflection.5",
+           *, other_buffers=None):
     """A module with one storage buffer variable per (ordinal, descriptor set, binding) of `buffers` and one argument of
     another kind (a POD in push constants) per ordinal of `others`. -> (bytes, {ordinal: variable id})."""
     next_id = [10]
@@ -67,18 +70,24 @@ def module(buffers, others=(), memory_model=1, storage=STORAGE_BUFFER, reflectio
             const_words.extend(inst(OP["constant"], UINT, consts[v], v))
         return consts[v]
 
-    variables = {ordinal: new() for ordinal, _, _ in buffers}
+    variables = {}
     decorations, var_words, refl = [], [], []
-    for ordinal, dset, binding in buffers:
-        v = variables[ordinal]
-        decorations += inst(OP["decorate"], v, DESCRIPTOR_SET, dset) + inst(OP["decorate"], v, BINDING, binding)
-        var_words += inst(OP["variable"], PTR, v, storage)
-        refl += inst(OP["ext_inst"], UINT, new(), REFLECTION, 3, KERNEL, const(ordinal), const(dset), const(binding))
+    for kernel, entries in ((KERNEL, buffers), (OTHER_KERNEL, other_buffers or ())):
+        for ordinal, dset, binding in entries:
+            v = new()
+            if kernel == KERNEL:
+                variables[ordinal] = v
+            decorations += inst(OP["decorate"], v, DESCRIPTOR_SET, dset) + inst(OP["decorate"], v, BINDING, binding)
+            var_words += inst(OP["variable"], PTR, v, storage)
+            refl += inst(OP["ext_inst"], UINT, new(), REFLECTION, 3, kernel, const(ordinal), const(dset), const(binding))
     for ordinal in others:
         refl += inst(OP["ext_inst"], UINT, new(), REFLECTION, 7, KERNEL, const(ordinal), const(0), const(4))
     decorations += inst(OP["decorate"], PTR, NON_WRITABLE)       # an annotation after the buffers' own
     words = [spv_coherent.MAGIC, 0x00010500, 0, 0, 0]
     words += inst(OP["ext_inst_import"], REFLECTION, *text(reflection)) + inst(OP["memory_model"], 0, memory_model)
+    words += inst(OP["entry_point"], GL_COMPUTE, ENTRY, *text("main"))
+    if other_buffers is not None:
+        words += inst(OP["entry_point"], GL_COMPUTE, OTHER_ENTRY, *text("other"))
     words += decorations + const_words + var_words + refl
     words[3] = next_id[0] + 1
     return struct.pack(f"<{len(words)}I", *words), variables
@@ -121,6 +130,29 @@ class Pass(unittest.TestCase):
     def test_nothing_asked_nothing_changed(self):
         data, _ = module([(0, 0, 0)])
         self.assertEqual(spv_coherent.decorate(data, []), (data, [], []))
+
+    def test_other_entry_points_do_not_supply_argument_ordinals(self):
+        for other_buffers in ([(0, 0, 7)], []):
+            with self.subTest(other_buffers=other_buffers):
+                data, _ = module([(0, 0, 0)], other_buffers=other_buffers)
+                # The first case aliases ordinal zero to another binding.
+                # The second can still steal an unused ordinal from a sibling.
+                with self.assertRaisesRegex(spv_coherent.NotCoherent, "multiple entry points"):
+                    spv_coherent.decorate(data, [0], count=1)
+                self.assertEqual(spv_coherent.decorate(data, []), (data, [], []))
+
+    def test_cli_refusal_leaves_a_multi_entry_module_untouched(self):
+        data, _ = module([(0, 0, 0)], other_buffers=[(0, 0, 7)])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "two-entries.spv"
+            path.write_bytes(data)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "sweep" / "spv_coherent.py"), str(path), "0"],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("multiple entry points", result.stderr)
+            self.assertEqual(path.read_bytes(), data)
 
     def test_an_argument_that_is_not_a_storage_buffer_is_refused(self):
         data, _ = module([(0, 0, 0)], others=[1])
