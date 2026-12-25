@@ -51,6 +51,10 @@ jobs:
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_incomings.py -v
       - name: psb pointer-to-int GEP offset tests
         run: python3 -m unittest discover -s sweep/tests -p test_psb_ptr_to_int.py -v
+      - name: Overflow-check and parity-judge pass tests
+        run: |
+          python3 -m unittest discover -s sweep/tests -p test_mul_overflow_check.py -v
+          python3 -m unittest discover -s sweep/tests -p test_parity_compare.py -v
       - name: PSB pointer-to-int layout tests
         run: python3 -m unittest discover -s sweep/tests -p test_psb_layout.py -v
       - name: PSB integer datalayout tests (the LLVM oracle skips without opt)
