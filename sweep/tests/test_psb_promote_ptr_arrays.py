@@ -133,3 +133,19 @@ class SlotBoundsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_a_module_already_using_the_psb_namespace_is_left_untouched(self):
+        # The demotion invents %psb<array>.s<j> slots and %psbi<n> temporaries;
+        # a module that already carries such a name would get a duplicate SSA
+        # definition. The function declines instead.
+        source = BASE.replace("define i64 @use(i64 %i) {",
+                              "define i64 @use(i64 %i) {\n  %psbfoo.s0 = alloca i64, align 8")
+        lines, count = rewrite(source)
+        self.assertEqual(count, 0)
+        self.assertEqual(lines, source.splitlines(keepends=True))
+
+    def test_an_array_named_in_the_psb_namespace_declines(self):
+        source = BASE.replace("%arr", "%psbarr")
+        lines, count = rewrite(source)
+        self.assertEqual(count, 0)
+        self.assertIn("%psbarr = alloca", "".join(lines))

@@ -89,6 +89,14 @@ def rewrite_function(chunk):
         if arr in arrays and j >= arrays[arr]:
             arrays.pop(arr)
 
+    # The pass invents %psb<array>.s<j> slot names and %psbi<n> temporaries and
+    # assumes it owns that namespace: an input module already carrying such a
+    # name would come out of the rewrite with a duplicate SSA definition, which
+    # clspv rejects after the pass has already claimed success. A function that
+    # uses the prefix anywhere is left untouched instead.
+    for line in chunk:
+        if re.search(r"%psb[\w.-]", line):
+            return chunk, 0
     casts = {}  # cast name -> array
     for line in chunk:
         m = CAST.match(line)
