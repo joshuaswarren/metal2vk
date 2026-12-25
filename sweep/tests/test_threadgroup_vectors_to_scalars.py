@@ -33,9 +33,8 @@ class ThreadgroupVectorsToScalars(unittest.TestCase):
     def test_an_unread_use_leaves_the_module_byte_for_byte(self):
         # a whole-struct store the pass does not read: rewrite_struct rewrites
         # the declaration and the GEP first and only refuses at its final
-        # left-in-threadgroup-memory scan, so the old code returned a
-        # half-rewritten module (scalar variable, old-typed store) instead of
-        # the promised untouched original
+        # left-in-threadgroup-memory scan; rewrite() then returns the module
+        # unchanged, and this test pins that byte-for-byte
         text = BASE.replace("  ret void",
                             '  store %"struct.metal::bfloat4" zeroinitializer, '
                             "ptr addrspace(3) @tg\n  ret void")
