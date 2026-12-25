@@ -115,10 +115,6 @@ class Hoist(unittest.TestCase):
         self.assertEqual(new.count("ptr addrspace(1) noundef align 8 %m2vh0_of_a"), 2)
         self.assertIn("hoisted 2 pointer member(s)", note)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_the_claimed_align_is_the_loads_own_not_a_hardcoded_four(self):
         # a packed-struct member load can carry align 1: claiming 4 for the
         # hoisted argument would overstate the alignment the caller must
@@ -136,3 +132,7 @@ if __name__ == "__main__":
         )
         new = self._run(module)
         self.assertIn("ptr addrspace(1) noundef align 1 %m2vh0_of_a", new)
+
+
+if __name__ == "__main__":
+    unittest.main()
