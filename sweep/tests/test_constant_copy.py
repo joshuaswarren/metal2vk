@@ -9,7 +9,6 @@ bracket checks.
 """
 import importlib.util
 import pathlib
-import tempfile
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -19,7 +18,7 @@ spec.loader.exec_module(pass_)
 
 TEXT = "kernel void k() { S s = q; }"  # 28 columns, no trailing newline
 PATH = "/tmp/k.cl"
-NOTE = ("  note: candidate constructor (the implicit copy constructor) not viable: cannot bind "
+NOTE = (PATH + ":1:10: note: candidate constructor (the implicit copy constructor) not viable: cannot bind "
         "reference in address space '__constant' to object in address space '__generic' in 1st argument")
 
 
