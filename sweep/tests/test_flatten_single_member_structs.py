@@ -61,6 +61,31 @@ class StructShapeGuardTest(unittest.TestCase):
         self.assertTrue(flatten.needs_struct_shape(
             "s.v", "  %g = getelementptr %s.v, ptr %p, i64 0, i32 0"))
 
+    def test_nested_array_member_walk_refuses(self):
+        # [M x [N x %s]] hides the struct inside a second array: the flat
+        # [N x %s] element-type fullmatch never fired, so a trailing i32 0
+        # member walk survived flattening and left an index into the bare
+        # vector — invalid IR.
+        body = "  %g = getelementptr [2 x [4 x %s.v]], ptr %p, i64 0, i32 1, i32 %d, i32 0"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+
+    def test_struct_field_member_walk_refuses(self):
+        # { %s, i32 } carries the candidate as a member; the last i32 0
+        # walks into the former struct's own member.
+        body = "  %g = getelementptr { %s.v, i32 }, ptr %p, i64 0, i32 0, i32 0"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+
+    def test_nested_element_index_is_conservative(self):
+        # A three-index nested-array GEP is refused even when the last
+        # index only lands on the element: the guard cannot prove that,
+        # so it keeps the struct.
+        body = "  %g = getelementptr [2 x [4 x %s.v]], ptr %p, i64 0, i32 1, i32 %d"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+
+    def test_nested_outer_index_only_is_allowed(self):
+        body = "  %g = getelementptr [2 x [4 x %s.v]], ptr %p, i64 0, i32 1"
+        self.assertFalse(flatten.needs_struct_shape("s.v", body))
+
     def test_operands_respects_quoted_commas(self):
         parts = flatten.operands(
             '[4 x %"struct.metal::pair<float, float>"], ptr %p, i64 0, i64 2, i32 0')

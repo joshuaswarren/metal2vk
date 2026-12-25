@@ -105,6 +105,11 @@ def needs_struct_shape(name, body):
                 # Indices are everything after the pointer operand; a third one walks the (former) struct.
                 if len(parts) - 2 > 2:
                     return True
+            elif re.search(toks, src) and len(parts) - 2 > 2:
+                # A deeper nesting ([M x [N x %s]], { %s, i32 }) still carries the type in a position the
+                # flat fullmatch cannot see: an index past the pointer step and the two array selects may
+                # be a member walk, so the struct shape must stay.
+                return True
         # By-value use: on a call, define or declare the type name directly followed by a value, function or
         # struct literal opening. (A store or phi spelling the type before a value or bracket list survives
         # flattening, because the name keeps aliasing a first-class type.)
