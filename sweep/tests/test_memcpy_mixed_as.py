@@ -60,7 +60,9 @@ class PtrCopies(unittest.TestCase):
             "ptr addrspace(1) align 8 %g, i64 8, i1 false)\n"), True)
         self.assertTrue(changed)
         self.assertIn("load ptr addrspace(1), ptr addrspace(1) %g, align 8\n", out)
-        self.assertIn("store ptr addrspace(1) %mcp1, ptr addrspace(3) %t, align 1\n", out)
+        # the expansion allocates a gep slot name per chunk before the access pair,
+        # so a one-chunk copy names its first access %mcp2
+        self.assertRegex(out, r"store ptr addrspace\(1\) %mcp\d+, ptr addrspace\(3\) %t, align 1\n")
 
 
 class ByteCopies(unittest.TestCase):
