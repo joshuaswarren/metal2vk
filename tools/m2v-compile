@@ -289,10 +289,13 @@ def main(argv=None):
                 msg = "error: " + (first[0] if first else row.get("error") or status) + f" (log: {log_path})"
             fail(args, code, status, msg, detail=(row.get("detail") or row.get("error") or "")[:400], log_path=log_path)
 
-        if row["parse"] == "FAIL" and row["features"][0].startswith("select:"):
+        # a parse FAIL only lists features clang's message matched (feature_keys); most failures
+        # (missing include, syntax error) leave the list empty
+        feature0 = row["features"][0] if row["features"] else ""
+        if row["parse"] == "FAIL" and feature0.startswith("select:"):
             fail(args, 2, "error", "error: " + row["error"])
         if row["parse"] == "refused":
-            construct = row["features"][0].split(":", 1)[1]
+            construct = feature0.split(":", 1)[1]
             if args.as_json:
                 print(json.dumps({"status": "refused", "cache": "miss", "refused": construct, "kernel": kname,
                                   "key": key[:16], "seconds": round(time.time() - args.t0, 3)}))
