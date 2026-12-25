@@ -117,6 +117,11 @@ def rewrite(text):
         return text, 0
     for name, (scalar, n) in vector_structs(text).items():
         try:
+            # rewrite_struct works on its own copy and returns it only on
+            # success: when it raises Unread the assignment never happens,
+            # so `text` here is still byte-for-byte the module as it
+            # arrived - no restore line is needed (or possible: the failed
+            # call's half-changed copy is unreachable garbage).
             text, k = rewrite_struct(text, name, scalar, n)
         except Unread as e:
             print(f"{name} stays: {e}")
