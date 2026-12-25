@@ -110,6 +110,62 @@ class Hoist(unittest.TestCase):
         self.assertEqual(new.count("ptr addrspace(1) noundef align 4 %m2vh0_of_a"), 2)
         self.assertIn("hoisted 2 pointer member(s)", note)
 
+    def test_a_reused_gep_name_does_not_hide_a_live_member(self):
+        head = HEAD.replace("{ ptr addrspace(1), i32 }",
+                            "{ ptr addrspace(1), ptr addrspace(1), i32 }")
+        helper = (
+            "define internal ptr addrspace(1) @read_a(ptr addrspace(2) %a) #0 {\n"
+            "entry:\n"
+            "  %g = getelementptr %struct.A, ptr addrspace(2) %a, i32 0, i32 0\n"
+            "  %field = load ptr addrspace(1), ptr addrspace(2) %g, align 4\n"
+            "  ret ptr addrspace(1) %field\n}\n"
+        )
+        kernel = (
+            "define spir_kernel void @k(ptr addrspace(2) %a) #0 {\n"
+            "entry:\n"
+            "  %g = alloca i32, align 4\n"
+            "  %v = call ptr addrspace(1) @read_a(ptr addrspace(2) %a)\n"
+            "  ret void\n}\n"
+        )
+        for first, second in ((helper, kernel), (kernel, helper)):
+            with self.subTest(helper_first=first == helper):
+                new, note = self._run(head + first + second)
+                # Field 0 is still read by the called helper. Field 1 really
+                # is dead and can still become an integer.
+                self.assertIn("%struct.A = type { ptr addrspace(1), i32, i32 }", new)
+                self.assertIn(helper, new)
+                self.assertIn("hoisted 0 pointer member(s), retyped 1 struct(s)", note)
+
+    def test_same_name_in_another_signature_does_not_make_a_local_an_argument(self):
+        text = HEAD + (
+            "define internal i32 @local(ptr addrspace(2) %base) #0 {\n"
+            "entry:\n"
+            "  %a = getelementptr i8, ptr addrspace(2) %base, i32 0\n"
+            "  %g = getelementptr %struct.A, ptr addrspace(2) %a, i32 0, i32 1\n"
+            "  %value = load i32, ptr addrspace(2) %g, align 4\n"
+            "  ret i32 %value\n}\n"
+            "define spir_kernel void @k(i32 %a) #0 {\n"
+            "entry:\n"
+            "  ret void\n}\n"
+        )
+        self.assertEqual(self._run(text), (text, ""))
+
+    def test_other_functions_cannot_resolve_an_unknown_pointer_origin(self):
+        text = HEAD + (
+            "define internal ptr addrspace(1) @pick(i1 %which, ptr addrspace(2) %x, ptr addrspace(2) %y) #0 {\n"
+            "entry:\n"
+            "  %src = select i1 %which, ptr addrspace(2) %x, ptr addrspace(2) %y\n"
+            "  %value = load ptr addrspace(1), ptr addrspace(2) %src, align 4\n"
+            "  ret ptr addrspace(1) %value\n}\n"
+            "define spir_kernel void @k(ptr addrspace(2) %a) #0 {\n"
+            "entry:\n"
+            "  %src = alloca i32, align 4\n"
+            "  %g = getelementptr %struct.A, ptr addrspace(2) %a, i32 0, i32 1\n"
+            "  %n = load i32, ptr addrspace(2) %g, align 4\n"
+            "  ret void\n}\n"
+        )
+        self.assertEqual(self._run(text), (text, ""))
+
 
 if __name__ == "__main__":
     unittest.main()
