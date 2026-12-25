@@ -123,6 +123,53 @@ class SameWidthBitcast(unittest.TestCase):
         self.assertNotIn("bfloat", out)
 
 
+class BareIntegerConstants(unittest.TestCase):
+    def test_a_phi_incoming_integer_spelling_keeps_the_float_value(self):
+        # clang 23 spells a float constant as a bare integer in the type-less
+        # phi incoming position: `[ 1, %a ]` is the float 1.0 (bf16 0x3F80),
+        # `-0` is -0.0 (0x8000). A bfloat phi reaches respell_phi already
+        # spelled i16, where the literal is a valid integer but the wrong
+        # value: 1.0 used to come back as the subnormal bit pattern 0x0001.
+        out = rewrite("  %p = phi bfloat [ 1, %a ], [ -0, %b ], [ %x, %c ]\n")
+        self.assertIn("phi i16 [ 16256, %a ], [ 32768, %b ], [ %x, %c ]", out)
+        self.assertNotIn("bfloat", out)
+
+    def test_a_typed_bare_integer_is_the_float_value(self):
+        # the same clang 23 spelling in a typed operand position:
+        # `bfloat 1` is the float 1.0, i16 bits 0x3F80 = 16256
+        out = rewrite("  %s = select i1 %c, bfloat 1, bfloat %x\n")
+        self.assertIn("select i1 %c, i16 16256, i16 %x", out)
+        self.assertNotIn("bfloat", out)
+
+    def test_an_integer_phi_incoming_is_untouched(self):
+        # a phi that was always i16 keeps its integer literal: the respell
+        # only applies while the phi type is still spelled bfloat
+        out = rewrite("  %p = phi i16 [ 1, %a ], [ %v, %b ]\n  %w = fpext bfloat %x to float\n")
+        self.assertIn("phi i16 [ 1, %a ]", out)
+
+    def test_a_typed_decimal_constant_keeps_the_decimal_spelling(self):
+        # `bfloat 1.000000e+00` is already the float spelling; the bare-integer
+        # respell once took the `1` as an integer and the line read `i16
+        # 16256.000000e+00`, which the decimal pass then converted a second time
+        # to the bits of 16256.0 (w71's report).
+        out = rewrite("  %s = select i1 %c, bfloat 1.000000e+00, bfloat %x\n")
+        self.assertIn("select i1 %c, i16 16256, i16 %x", out)
+        self.assertNotIn("bfloat", out)
+
+    def test_a_typed_decimal_with_exponent_and_minus_sign(self):
+        # `bfloat -2.500000e+00` is -2.5, i16 bits 0xC020 = 49184; the integer
+        # respell once took the `-2` and the sign plus fraction were lost.
+        out = rewrite("  %s = select i1 %c, bfloat -2.500000e+00, bfloat %x\n")
+        self.assertIn("select i1 %c, i16 49184, i16 %x", out)
+        self.assertNotIn("bfloat", out)
+
+    def test_a_typed_plain_decimal_constant(self):
+        # `bfloat 1.5` (no exponent) is 1.5, i16 bits 0x3FC0 = 16320
+        out = rewrite("  %s = select i1 %c, bfloat 1.5, bfloat %x\n")
+        self.assertIn("select i1 %c, i16 16320, i16 %x", out)
+        self.assertNotIn("bfloat", out)
+
+
 class ModuleImport(unittest.TestCase):
     def test_import_does_not_run_the_pass(self):
         # the pass used to end in a bare main(), so importing it under a test

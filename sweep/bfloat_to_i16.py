@@ -307,6 +307,21 @@ def main():
         if "@llvm." in code and ".bf16" in code:
             die(f"unhandled llvm intrinsic at bfloat: {code.strip()}")
         ln = rx_hex.sub(const_hex, ln)
+        # clang 23 also spells a float constant as a bare integer wherever the
+        # type keyword already sits (`bfloat 1` is 1.0). Retyped to i16 the
+        # literal would read as the bit pattern 0x0001 instead of 0x3F80:
+        # 1.0 would come back as a subnormal. Respell through bf16_bits (an
+        # integer-looking "-0" is -0.0, which keeps its sign through float()). The
+        # lookahead keeps the integer pattern out of a decimal head: `bfloat 1.000000e+00`
+        # is the float spelling already and must reach the decimal pass untouched.
+        ln = re.sub(r"\bbfloat (-?\d+)(?![\w.])", lambda mm: f"i16 {bf16_bits(mm.group(1))}", ln)
+        if re.match(r"^\s*%[\w.$.-]+ = phi (?:<\d+ x )?bfloat", code):
+            # The phi incoming position carries no type keyword at all:
+            # `phi bfloat [ 1, %bb ]` means 1.0 the same way. respell_phi
+            # covers `phi float`; a bfloat phi reaches it already spelled
+            # i16, where the integer literal is valid but wrong, so the
+            # incoming is respelled here while the type still says bfloat.
+            ln = re.sub(r"\[ (-?\d+), ", lambda mm: f"[ {bf16_bits(mm.group(1))}, ", ln)
         ln = re.sub(r"\bbfloat\b", "i16", ln)
         # Bare constants inherit the instruction's (former bfloat, now i16) type: phi incomings and select arms
         # spelled as decimal floats or bare 0xHhhhh. Skip literals carrying an explicit float type keyword.
