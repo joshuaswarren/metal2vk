@@ -130,10 +130,6 @@ class SlotBoundsTest(unittest.TestCase):
         self.assertIn("icmp eq i64 %i, 0", text)
         self.assertIn("select i1 %psb3c, i64 %psb1, i64 %psb2", text)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_a_module_already_using_the_psb_namespace_is_left_untouched(self):
         # The demotion invents %psb<array>.s<j> slots and %psbi<n> temporaries;
         # a module that already carries such a name would get a duplicate SSA
@@ -149,3 +145,7 @@ if __name__ == "__main__":
         lines, count = rewrite(source)
         self.assertEqual(count, 0)
         self.assertIn("%psbarr = alloca", "".join(lines))
+
+
+if __name__ == "__main__":
+    unittest.main()
