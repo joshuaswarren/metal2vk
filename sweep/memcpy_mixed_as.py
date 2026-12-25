@@ -92,7 +92,10 @@ def expand(txt, ptr_mode):
             continue
         dst, src = parse_ptr(cargs[0]), parse_ptr(cargs[1])
         size_m = re.fullmatch(r"i32 (\d+)", cargs[2]) or re.fullmatch(r"i64 (\d+)", cargs[2])
-        vol = cargs[3].strip() == "true"
+        # the flag is spelled `i1 true`: comparing the whole operand with
+        # "true" never matched, so every volatile copy expanded to plain
+        # accesses and lost the qualifier that keeps them from folding
+        vol = cargs[3].strip() == "i1 true"
         if not dst or not src or not size_m or dst[2] is None or src[2] is None:
             out.append(line)
             continue
