@@ -1,0 +1,111 @@
+"""sweep/memcpy_mixed_as.py --ptr-copies claims no more alignment than the call gave.
+
+The pointer-copy expansion used to emit `align 8` on every load and store it made. The
+align attribute of each memcpy operand is what the address provably has: a copy of
+pointer bytes out of a packed field or a `char` staging buffer declares align 1 or 4,
+and an `align 8` load on such an address is an over-aligned access - undefined in LLVM
+and a misaligned device-memory read in the SPIR-V clspv emits. The emitted accesses now
+cap each side's claim at its declared alignment (an operand with no align attribute
+promises 1), still copying one pointer-sized chunk per load/store pair.
+"""
+import importlib.util
+import pathlib
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("memcpy_mixed_as", HERE.parent / "memcpy_mixed_as.py")
+pass_ = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pass_)
+
+HEAD = """target triple = "spir64-unknown-unknown"
+target datalayout = "e-p:64:64-G1"
+
+define spir_kernel void @cp(ptr addrspace(1) %g, ptr addrspace(3) %t) {
+"""
+
+TAIL = """  ret void
+}
+"""
+
+
+def module(call):
+    return HEAD + call + TAIL
+
+
+class PtrCopies(unittest.TestCase):
+    def test_each_side_claims_only_its_declared_alignment(self):
+        out, changed = pass_.expand(module(
+            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
+            "ptr addrspace(1) align 1 %g, i64 16, i1 false)\n"), True)
+        self.assertTrue(changed)
+        self.assertIn("load ptr addrspace(1), ptr addrspace(1) %g, align 1\n", out)
+        self.assertIn("store ptr addrspace(1) %mcp", out)
+        self.assertIn(", ptr addrspace(3) %t, align 4\n", out)
+        self.assertNotIn("align 8", out)
+
+    def test_an_aligned_copy_still_claims_the_pointer_width(self):
+        out, changed = pass_.expand(module(
+            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 8 %t, "
+            "ptr addrspace(1) align 8 %g, i64 24, i1 false)\n"), True)
+        self.assertTrue(changed)
+        self.assertEqual(out.count("load ptr addrspace(1)"), 3)
+        self.assertIn(", align 8\n", out)
+        # later chunks step through i8 GEPs at pointer-sized offsets
+        self.assertIn("getelementptr i8, ptr addrspace(1) %g, i64 8\n", out)
+        self.assertIn("getelementptr i8, ptr addrspace(3) %t, i64 16\n", out)
+
+    def test_an_operand_without_an_align_attribute_promises_1(self):
+        out, changed = pass_.expand(module(
+            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) %t, "
+            "ptr addrspace(1) align 8 %g, i64 8, i1 false)\n"), True)
+        self.assertTrue(changed)
+        self.assertIn("load ptr addrspace(1), ptr addrspace(1) %g, align 8\n", out)
+        self.assertIn("store ptr addrspace(1) %mcp1, ptr addrspace(3) %t, align 1\n", out)
+
+
+class ByteCopies(unittest.TestCase):
+    def test_a_copy_short_of_a_pointer_goes_byte_wise(self):
+        out, changed = pass_.expand(module(
+            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
+            "ptr addrspace(1) align 4 %g, i64 12, i1 false)\n"), True)
+        self.assertTrue(changed)
+        self.assertNotIn("load ptr", out)
+        self.assertEqual(out.count("load i8"), 12)
+        self.assertEqual(out.count("store i8"), 12)
+
+    def test_a_32_bit_module_copies_4_byte_pointers(self):
+        out, changed = pass_.expand(module(
+            "  call void @llvm.memcpy.p3.p1.i32(ptr addrspace(3) align 8 %t, "
+            "ptr addrspace(1) align 8 %g, i32 16, i1 false)\n").replace(
+            '"spir64-unknown-unknown"', '"spir-unknown-unknown"').replace(
+            '"e-p:64:64-G1"', '"e-p:32:32-G1"'), True)
+        self.assertTrue(changed)
+        # the pointer width caps the declared alignment: align 8 on a 32-bit
+        # module is still a 4-byte-aligned access
+        self.assertEqual(out.count("load ptr addrspace(1), ptr addrspace(1) %g, align 4"), 1)
+        self.assertEqual(out.count("load ptr addrspace(1)"), 4)
+        self.assertNotIn("align 8", out)
+
+    def test_without_ptr_copies_everything_is_bytes(self):
+        out, changed = pass_.expand(module(
+            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 8 %t, "
+            "ptr addrspace(1) align 8 %g, i64 16, i1 false)\n"), False)
+        self.assertTrue(changed)
+        self.assertNotIn("load ptr", out)
+        self.assertEqual(out.count("load i8"), 16)
+
+    def test_same_address_space_is_left_for_clspv(self):
+        call = ("  call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) align 8 %g, "
+                "ptr addrspace(1) align 8 %t, i64 16, i1 false)\n")
+        out, changed = pass_.expand(module(call), True)
+        self.assertFalse(changed)
+        self.assertIn(call, out)
+
+    def test_a_module_without_the_shape_is_untouched(self):
+        out, changed = pass_.expand(HEAD + TAIL, True)
+        self.assertFalse(changed)
+        self.assertEqual(out, HEAD + TAIL)
+
+
+if __name__ == "__main__":
+    unittest.main()

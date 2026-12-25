@@ -71,14 +71,8 @@ def parse_ptr(arg):
     return (int(m.group(1) or 0), int(m.group(2) or 0), m.group("val"))
 
 
-def main():
-    args = [a for a in sys.argv[1:]]
-    ptr_mode = "--ptr-copies" in args
-    args = [a for a in args if a != "--ptr-copies"]
-    if len(args) != 1:
-        die("usage: memcpy_mixed_as.py [--ptr-copies] FILE.ll")
-    path = pathlib.Path(args[0])
-    txt = path.read_text()
+def expand(txt, ptr_mode):
+    """The module text with its mixed-address-space memcpys expanded -> (text, whether any was)."""
     psize = pointer_size(txt) if ptr_mode else 0
     lines = txt.splitlines(keepends=True)
 
@@ -110,7 +104,12 @@ def main():
             continue  # drop the no-op copy
         stail = ", volatile\n" if vol else "\n"
         if psize and size % psize == 0:
-            # pointer copies: one typed load/store pair per pointer-sized chunk
+            # pointer copies: one typed load/store pair per pointer-sized chunk. A side
+            # claims no more alignment than the call declared for it (an operand with no
+            # align attribute promises 1): pointer bytes copied out of a packed or char
+            # field are not an 8-byte-aligned access.
+            sal = min(psize, src[1]) if src[1] else 1
+            dal = min(psize, dst[1]) if dst[1] else 1
             for k in range(size // psize):
                 seq += 1
                 if k == 0:
@@ -123,8 +122,8 @@ def main():
                     out.append(f"{indent}%mcp{seq}g = getelementptr i8, ptr addrspace({dst[0]}) {dst[2]}, i64 {k * psize}\n")
                     dptr = f"%mcp{seq}g"
                 seq += 1
-                out.append(f"{indent}%mcp{seq} = load ptr addrspace(1), ptr addrspace({src[0]}) {sptr}, align {psize}{stail}")
-                out.append(f"{indent}store ptr addrspace(1) %mcp{seq}, ptr addrspace({dst[0]}) {dptr}, align {psize}{', volatile' if vol else ''}\n")
+                out.append(f"{indent}%mcp{seq} = load ptr addrspace(1), ptr addrspace({src[0]}) {sptr}, align {sal}{stail}")
+                out.append(f"{indent}store ptr addrspace(1) %mcp{seq}, ptr addrspace({dst[0]}) {dptr}, align {dal}{', volatile' if vol else ''}\n")
             continue
         # loads first: every source byte, in offset order
         names = []
@@ -148,8 +147,19 @@ def main():
                 dptr = f"%mcp{seq}g"
             out.append(f"{indent}store i8 {names[i]}, ptr addrspace({dst[0]}) {dptr}, align 1{', volatile' if vol else ''}\n")
 
+    return "".join(out), changed
+
+
+def main():
+    args = [a for a in sys.argv[1:]]
+    ptr_mode = "--ptr-copies" in args
+    args = [a for a in args if a != "--ptr-copies"]
+    if len(args) != 1:
+        die("usage: memcpy_mixed_as.py [--ptr-copies] FILE.ll")
+    path = pathlib.Path(args[0])
+    new, changed = expand(path.read_text(), ptr_mode)
     if changed:
-        path.write_text("".join(out))
+        path.write_text(new)
         print(f"memcpy_mixed_as: expanded mixed-address-space memcpy calls in {path}")
     else:
         print("memcpy_mixed_as: no mixed-address-space memcpy calls")

@@ -51,6 +51,8 @@ jobs:
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_incomings.py -v
       - name: Pointer-phi index-width tests
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_width.py -v
+      - name: Mixed-address-space memcpy expansion tests
+        run: python3 -m unittest discover -s sweep/tests -p test_memcpy_mixed_as.py -v
       - name: Overflow-check and threadgroup-vector pass tests (the verifier checks skip without opt)
         run: python3 -m unittest discover -s sweep/tests -p test_clspv_shapes.py -v
       - name: clspv apply-script tests
