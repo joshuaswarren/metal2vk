@@ -34,11 +34,52 @@ class CoverageGateTests(unittest.TestCase):
             command.append("--update")
         return subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
 
+    def test_empty_sweep_fails_without_rewriting_the_floor(self):
+        floor = ["uzu/kernel.metal::kept[-]"]
+        for update in (False, True):
+            with self.subTest(update=update):
+                result = self.run_gate([], floor, update=update)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("no sweep entries", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(self.floor.read_text().splitlines(), floor)
+
+    def test_all_failed_rows_cannot_erase_the_floor_on_update(self):
+        floor = ["uzu/kernel.metal::kept[-]"]
+        result = self.run_gate([row("kept", val="FAIL", error="invalid module")], floor, update=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no valid sweep entries", result.stderr)
+        self.assertEqual(self.floor.read_text().splitlines(), floor)
+
     def test_only_floor_entries_must_be_valid(self):
         floor = ["uzu/kernel.metal::kept[-]"]
         result = self.run_gate([row("kept"), row("new", val="FAIL", error="invalid module")], floor)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.floor.read_text().splitlines(), floor)
+
+    def test_update_rewrites_the_floor_with_valid_entries_sorted(self):
+        result = self.run_gate([
+            row("zeta"), row("alpha"), row("gone", val="FAIL", error="invalid module"),
+        ], ["uzu/kernel.metal::gone[-]", "uzu/kernel.metal::stale[-]"], update=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.floor.read_text().splitlines(),
+                         ["uzu/kernel.metal::alpha[-]", "uzu/kernel.metal::zeta[-]"])
+
+    def test_a_lost_entry_with_no_error_field_is_a_regression(self):
+        floor = ["uzu/kernel.metal::kept[-]"]
+        r = row("kept", spv="FAIL", val="")
+        del r["error"]
+        result = self.run_gate([r], floor)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(floor[0], result.stdout)
+
+    def test_a_timeout_without_the_clspv_note_is_a_regression(self):
+        floor = ["uzu/kernel.metal::broken[-]"]
+        result = self.run_gate([
+            row("broken", spv="FAIL", val="", error="timeout after 300 s"),
+        ], floor)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(floor[0], result.stdout)
 
     def test_missing_floor_entry_fails(self):
         missing = "uzu/kernel.metal::missing[-]"
@@ -107,6 +148,23 @@ class CoverageGateTests(unittest.TestCase):
             result = subprocess.run(["bash", "-e", "-c", step.group(1)], cwd=self.directory,
                                     capture_output=True, text=True, timeout=30, check=False)
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def test_new_valid_entries_are_reported_without_failing(self):
+        result = self.run_gate([row("kept"), row("fresh")], ["uzu/kernel.metal::kept[-]"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("1 entries are valid now and not in the floor", result.stdout)
+        self.assertIn("run with --update", result.stdout)
+        self.assertEqual(self.floor.read_text().splitlines(), ["uzu/kernel.metal::kept[-]"])
+
+    def test_a_row_without_a_variant_reads_as_the_bare_entry(self):
+        # every writer stamps variant ("-" when the entry has none); a hand-made row without
+        # the field must not crash the gate with a KeyError traceback
+        result = self.run_gate([{"set": "uzu", "file": "kernel.metal", "entry": "kept",
+                                 "parse": "ok", "spv": "ok", "val": "ok", "error": ""}],
+                               ["uzu/kernel.metal::kept[-]"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("1 of 1 entries", result.stdout)
 
     def test_update_replaces_floor_with_sorted_valid_entries(self):
         result = self.run_gate([

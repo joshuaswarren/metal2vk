@@ -39,5 +39,13 @@ exit:
   store bfloat %pick, ptr addrspace(1) %bnext, align 2
   %bq = getelementptr inbounds i16, ptr addrspace(1) %bout, i32 2
   store bfloat %q, ptr addrspace(1) %bq, align 2
+  ; one value in every lane of a bfloat vector: the front end adds it to a zero vector
+  %zero = fpext <4 x bfloat> zeroinitializer to <4 x float>
+  %one = insertelement <4 x float> poison, float %r, i32 0
+  %every = shufflevector <4 x float> %one, <4 x float> poison, <4 x i32> zeroinitializer
+  %sum = fadd <4 x float> %zero, %every
+  %nsum = fptrunc <4 x float> %sum to <4 x bfloat>
+  %bv = getelementptr inbounds i16, ptr addrspace(1) %bout, i32 4
+  store <4 x bfloat> %nsum, ptr addrspace(1) %bv, align 2
   ret void
 }
