@@ -657,6 +657,23 @@ def bind(doc, bufs, pods):
     return [bufs[a["metal_name"]] for a in sb], bytes(push), {a["metal_name"]: i for i, a in enumerate(sb)}
 
 
+def gemm_bind(kern, regions, pods):
+    """The gemm case's argument walk checked against the reflection, where bind() cannot describe the 15-argument
+    uzu signature. A module that does not match the contract gets a typed refusal instead of a StopIteration, a
+    KeyError or a misplaced push write. -> (args by binding, --buf index of the output, push block size)."""
+    binds = sorted((a for a in kern["args"] if a["kind"] in ("storage_buffer", "uniform_buffer")), key=lambda a: a["binding"])
+    c_index = next((i for i, a in enumerate(binds) if a["ordinal"] == 2), None)
+    if c_index is None:
+        raise CaseFail("error", "gemm's reflection has no buffer argument at ordinal 2 (the output d)")
+    pods_ref = [a for a in kern["args"] if a["kind"] == "pod_push_constant"]
+    for a in pods_ref:
+        if a["ordinal"] not in pods or a["size"] != 4:
+            raise CaseFail("error", f"gemm's POD argument at ordinal {a.get('ordinal')} is {a.get('size')} bytes; "
+                                    f"the case pushes one u32 each for ordinals {sorted(pods)}")
+    ends = [r["offset"] + r["size"] for r in regions.values()] + [a["offset"] + a["size"] for a in pods_ref]
+    return binds, c_index, max(ends, default=0)
+
+
 def same(got, ref):
     """Bitwise equality, element by element (no tolerance). -> (True, None) or (False, where the first difference is)."""
     got, ref = np.asarray(got), np.asarray(ref)
@@ -879,7 +896,10 @@ def _run_cases():
             elif case == "gemm":
                 # uzu Gemm (cases/gemm.cl), f32, transposed B (B is [N, K]); entry from M2V_GEMM_ENTRY (default the 64x64x32 tiling), sizes from M2V_SIZES
                 entry = os.environ.get("M2V_GEMM_ENTRY", "gemm_f32_t64x64x32")
-                bm, bn, bk = [int(x) for x in entry.split("_t")[1].split("x")]
+                try:
+                    bm, bn, bk = [int(x) for x in entry.split("_t")[1].split("x")]
+                except (IndexError, ValueError):
+                    raise CaseFail("error", f"M2V_GEMM_ENTRY {entry!r} is not shaped like gemm_f32_t64x64x32")
                 for M in [int(x) for x in os.environ.get("M2V_SIZES", "256,1024").split(",")]:
                     N = K = M
                     A = rng.standard_normal((M, K)).astype(np.float32)
@@ -888,22 +908,24 @@ def _run_cases():
                     params = struct.pack("<13I?3xf", M, N, K, K, K, 0, 0, 0, 0, N, tpc, tpr, K // bk, False, 1.0)
                     dummy = np.zeros(4, np.uint32)
                     refl = json.load(open(os.path.join(spvdir, "gemm.json")))
-                    kern = next(k for k in refl["kernels"] if k["name"] == entry)
+                    kern = next((k for k in refl["kernels"] if k["name"] == entry), None)
+                    if kern is None:
+                        raise CaseFail("error", f"gemm.json has no kernel {entry!r} (see M2V_GEMM_ENTRY)")
                     # argument ordinals of Gemm: 0 a, 1 b, 2 d, 3 scales, 4 biases, 5 zero_points, 6 output_bias, 7 rht_factors, 8 a_int8,
                     # 9 a_scales, 10 a_group_sums, 11 params, 12 counts, 13 transform_bits, 14 alignment_bits
                     files = {0: w("gm_a.bin", A), 1: w("gm_b.bin", B), 2: w("gm_c.bin", np.zeros((M, N), np.float32)),
                              11: w("gm_params.bin", np.frombuffer(params.ljust(64, b"\0"), np.uint8)),
                              12: w("gm_counts.bin", np.array([tpr, tpc, 1], np.uint32))}
-                    binds = sorted((a for a in kern["args"] if a["kind"] in ("storage_buffer", "uniform_buffer")), key=lambda a: a["binding"])
-                    bufs = [files.get(a["ordinal"]) or w(f"gm_dummy{a['ordinal']}.bin", dummy) for a in binds]
-                    c_index = next(i for i, a in enumerate(binds) if a["ordinal"] == 2)
                     pods = {13: 0, 14: 0}  # transform_bits, alignment_bits
                     regions = refl.get("push_constant_regions", {})
-                    size = max([r["offset"] + r["size"] for r in regions.values()] + [a["offset"] + a["size"] for a in kern["args"] if a["kind"] == "pod_push_constant"])
+                    binds, c_index, size = gemm_bind(kern, regions, pods)
+                    bufs = [files.get(a["ordinal"]) or w(f"gm_dummy{a['ordinal']}.bin", dummy) for a in binds]
                     push_buf = bytearray(size)
                     if "PushConstantNumWorkgroups" in regions:
-                        o = regions["PushConstantNumWorkgroups"]["offset"]
-                        push_buf[o:o + 12] = struct.pack("<3I", tpr, tpc, 1)
+                        reg = regions["PushConstantNumWorkgroups"]
+                        if reg["size"] < 12:
+                            raise CaseFail("error", "gemm's PushConstantNumWorkgroups region is smaller than the 12 bytes the case writes")
+                        push_buf[reg["offset"]:reg["offset"] + 12] = struct.pack("<3I", tpr, tpc, 1)
                     for a in kern["args"]:
                         if a["kind"] == "pod_push_constant":
                             push_buf[a["offset"]:a["offset"] + 4] = struct.pack("<I", pods[a["ordinal"]])

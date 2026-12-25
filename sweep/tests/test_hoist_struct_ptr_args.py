@@ -47,7 +47,10 @@ class Hoist(unittest.TestCase):
             "  %c = load ptr addrspace(1), ptr addrspace(2) %g, align 8\n"
             "  %r = call i32 @use(ptr addrspace(1) %c)\n"
             "  ret void\n}\n"))
-        self.assertIn("ptr addrspace(1) noundef align 4 %m2vh0_of_a", new)
+        # the hoisted argument claims no alignment: the load's align describes
+        # the slot, not the buffer, so nothing from it is evidence (w82)
+        self.assertIn("ptr addrspace(1) noundef %m2vh0_of_a", new)
+        self.assertNotIn("noundef align 8 %m2vh0_of_a", new)
         self.assertIn("call i32 @use(ptr addrspace(1) %m2vh0_of_a)", new)
         self.assertNotIn("%c = load", new)
         self.assertIn("hoisted 1 pointer member(s)", note)
@@ -107,8 +110,31 @@ class Hoist(unittest.TestCase):
             "  %g2 = getelementptr %struct.A, ptr addrspace(2) %a, i32 0, i32 0\n"
             "  %c2 = load ptr addrspace(1), ptr addrspace(2) %g2, align 8\n"
             "  ret void\n}\n"))
-        self.assertEqual(new.count("ptr addrspace(1) noundef align 4 %m2vh0_of_a"), 2)
+        # the hoisted arguments claim no alignment (see the w82 note on the
+        # single-hoist test): the slot's align is not the buffer's
+        self.assertEqual(new.count("ptr addrspace(1) noundef %m2vh0_of_a"), 2)
+        self.assertNotIn("align 8 %m2vh0_of_a", new)
         self.assertIn("hoisted 2 pointer member(s)", note)
+
+    def test_the_hoisted_argument_claims_no_alignment_even_for_packed_align_1(self):
+        # a packed-struct member load can carry align 1: both older spellings
+        # (hardcoded 4, copied load align) would overstate the alignment the
+        # provide - the miscompile direction. The argument inherits the
+        # load's own alignment verbatim.
+        module = (
+            'target datalayout = "e-m:e-p:32:32-p1:64:64:64-i64:64-f80:128-n8:16:32"\n'
+            '%struct.S = type { ptr addrspace(1), i32 }\n'
+            "define spir_kernel void @k(ptr addrspace(1) noundef align 1 %a, i32 %n) #0 {\n"
+            "  %g = getelementptr %struct.S, ptr addrspace(2) %a, i32 0, i32 0\n"
+            "  %c = load ptr addrspace(1), ptr addrspace(2) %g, align 1\n"
+            "  store ptr addrspace(1) %c, ptr addrspace(1) %out, align 4\n"
+            "  ret void\n"
+            "}\n"
+        )
+        new, _note = self._run(module)
+        self.assertIn("ptr addrspace(1) noundef %m2vh0_of_a", new)
+        self.assertNotIn("align 1 %m2vh0_of_a", new)
+        self.assertNotIn("align 4 %m2vh0_of_a", new)
 
 
 if __name__ == "__main__":

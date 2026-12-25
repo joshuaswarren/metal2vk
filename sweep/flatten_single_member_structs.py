@@ -68,13 +68,28 @@ def operands(rest):
     return parts
 
 
+def strip_comment(line):
+    """The code of one line: drop the tail comment, honouring semicolons inside quoted
+    names. `%"a;b"` is a legal identifier, and a plain split(";") cut the line at the
+    quote's semicolon - the half that survived no longer matched the type token, so the
+    guard skipped a use it must refuse (the same hazard operands() fixes for commas)."""
+    out, quoted = [], False
+    for ch in line:
+        if ch == '"':
+            quoted = not quoted
+        elif ch == ";" and not quoted:
+            break
+        out.append(ch)
+    return "".join(out)
+
+
 def needs_struct_shape(name, body):
     """True when some instruction uses the struct shape of the type and would not survive flattening."""
     # spellings() already returns escaped patterns; escaping them a second time turns `s\.v` into
     # `s\\.v` and the guard matches nothing at all — the check was dead for every dotted name.
     toks = "|".join(spellings(name))
     for ln in body.splitlines():
-        code = ln.split(";")[0]
+        code = strip_comment(ln)
         if not re.search(toks, code):
             continue
         if "extractvalue" in code or "insertvalue" in code:
