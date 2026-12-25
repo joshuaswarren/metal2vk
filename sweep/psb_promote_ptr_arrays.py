@@ -28,7 +28,8 @@ bits are unchanged, so each pointer is exactly the raw table address the source 
 Each slot starts as 0, so an out-of-range index yields a null pointer exactly where the
 source had undefined behaviour. The array alloca, its geps and its cast are dropped when
 nothing reads them anymore. Anything else (a dynamic store, a second user of the cast,
-more than 16 slots, a pointer address space other than 1) is left untouched for clspv,
+more than 16 slots, a static slot index outside the array, a pointer address space
+other than 1) is left untouched for clspv,
 which then fails the module visibly instead of miscompiling it. Run after the dead
 row-copy structs are removed (opt -passes=function(dse)), which is what leaves every
 surviving pointer alloca in the shape this pass matches.
@@ -81,6 +82,12 @@ def rewrite_function(chunk):
         m = GEP_CONST.match(line)
         if m and m.group(3) in arrays:
             const_geps[m.group(2)] = (m.group(3), int(m.group(4)))
+    # a const gep index must land on a slot the demotion actually creates; an
+    # out-of-range one would be dropped with its stores aimed at a slot name
+    # that never existed, so the array stays untouched for clspv
+    for arr, j in const_geps.values():
+        if arr in arrays and j >= arrays[arr]:
+            arrays.pop(arr)
 
     casts = {}  # cast name -> array
     for line in chunk:
@@ -163,17 +170,27 @@ def rewrite_function(chunk):
     if not arrays:
         return chunk, 0
 
+    dyn_arrays = {arr for arr, _idxty, _idx in dyn_geps.values()}
+
     seq = 0
     out = []
     changed = 0
     for line in chunk:
         m = ALLOCA.match(line)
         if m and m.group(2) in arrays:
-            # the original array goes away entirely
+            # the original array goes away entirely; a dynamically indexed array
+            # also gets a dedicated zero slot, whose load feeds the select's
+            # out-of-range arm (a literal i64 0 there folds to OpConstantNull on
+            # a PhysicalStorageBuffer pointer, which spirv-val rejects). Its
+            # accesses are volatile: a plain store+load of 0 folds right back
+            # to the literal when the index resolves to a constant.
             indent, name, slots = m.group(1), m.group(2), arrays[m.group(2)]
             for j in range(slots):
                 out.append(f"{indent}{slot(name, j)} = alloca i64, align 8\n")
                 out.append(f"{indent}store i64 0, ptr {slot(name, j)}, align 8\n")
+            if name in dyn_arrays:
+                out.append(f"{indent}{slot(name, slots)} = alloca i64, align 8\n")
+                out.append(f"{indent}store volatile i64 0, ptr {slot(name, slots)}, align 8\n")
             changed += 1
             continue
         m = GEP_CONST.match(line)
@@ -215,16 +232,15 @@ def rewrite_function(chunk):
                 seq += 1
                 out.append(f"{indent}%psb{seq} = load i64, ptr {slot(arr, j)}, align 8\n")
                 vals.append(f"%psb{seq}")
-            if slots == 1:
-                out.append(f"{indent}{m.group(2)} = inttoptr i64 {vals[0]} to ptr addrspace(1)\n")
-            else:
-                sel = vals[-1]
-                for j in range(slots - 2, -1, -1):
-                    seq += 1
-                    out.append(f"{indent}%psb{seq}c = icmp eq {idxty} {idx}, {j}\n")
-                    out.append(f"{indent}%psb{seq}s = select i1 %psb{seq}c, i64 {vals[j]}, i64 {sel}\n")
-                    sel = f"%psb{seq}s"
-                out.append(f"{indent}{m.group(2)} = inttoptr i64 {sel} to ptr addrspace(1)\n")
+            seq += 1
+            out.append(f"{indent}%psb{seq} = load volatile i64, ptr {slot(arr, slots)}, align 8\n")
+            sel = f"%psb{seq}"  # the extra always-zero slot: out-of-range -> null
+            for j in range(slots - 1, -1, -1):
+                seq += 1
+                out.append(f"{indent}%psb{seq}c = icmp eq {idxty} {idx}, {j}\n")
+                out.append(f"{indent}%psb{seq}s = select i1 %psb{seq}c, i64 {vals[j]}, i64 {sel}\n")
+                sel = f"%psb{seq}s"
+            out.append(f"{indent}{m.group(2)} = inttoptr i64 {sel} to ptr addrspace(1)\n")
             changed += 1
             continue
         out.append(line)
