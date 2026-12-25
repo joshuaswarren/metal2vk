@@ -522,6 +522,17 @@ def main():
     sys.exit(1 if fails else 0)
 
 
+def result_line(stdout, stderr):
+    """The runner's last-line JSON result, or an error-shaped dict when the process died before printing one —
+    a crash is a failed check, not a reason to lose the per-kernel failure table this block exists to print."""
+    if stdout.strip():
+        try:
+            return json.loads(stdout.splitlines()[-1])
+        except json.JSONDecodeError:
+            pass
+    return {"status": "error", "detail": (stderr.strip().splitlines() or ["no output"])[-1][:200]}
+
+
 def run_sibling(root):
     """The 32 sibling kernels: 30 ok, the dextents one refused (3), wide_partial invalid (5); every module
     byte-identical to what the sweep produces for the same entry."""
@@ -540,7 +551,7 @@ def run_sibling(root):
                 t0 = time.time()
                 r = subprocess.run([sys.executable, str(CLI), "--msl", str(f), "--out", str(out),
                                     "--cache", str(cache), "--json"], capture_output=True, text=True, env=env)
-                line = json.loads(r.stdout.splitlines()[-1])
+                line = result_line(r.stdout, r.stderr)
                 name = line.get("name") or line.get("kernel") or f.stem
                 if line["status"] == "ok":
                     times[name] = time.time() - t0
@@ -557,7 +568,10 @@ def run_sibling(root):
         sout = td / "sweep"
         r = subprocess.run([sys.executable, str(REPO / "sweep" / "m2v_sweep.py"), str(sout), "--set", "tf", "--jobs", "8"],
                            capture_output=True, text=True, env=env)
-        rows = {r2["entry"]: r2 for r2 in json.loads((sout / "sweep.json").read_text())}
+        sweep_json = sout / "sweep.json"
+        rows = {r2["entry"]: r2 for r2 in json.loads(sweep_json.read_text())} if sweep_json.is_file() else {}
+        check(bool(rows), f"the sweep produced a result table for byte-identity ({r.returncode}: "
+                          f"{(r.stderr.strip().splitlines() or ['no output'])[-1][:120]})")
         same, diff = 0, []
         for f, (rc, line, name, spv) in statuses.items():
             if rc != 0:
@@ -570,6 +584,9 @@ def run_sibling(root):
         check(same == 30 and not diff, f"every CLI module is byte-identical to the sweep's ({same}, {diff})")
         for label, times in (("cold", cold), ("warm", warm)):
             ts = sorted(times.values())
+            if not ts:
+                print(f"sibling {label}: no successful compiles")
+                continue
             med = ts[len(ts) // 2]
             print(f"sibling {label}: n={len(ts)} median {med:.3f} s min {ts[0]:.3f} s max {ts[-1]:.3f} s")
 
