@@ -49,6 +49,8 @@ jobs:
         run: python3 -m unittest discover -s sweep/tests -p test_host_join.py -v
       - name: Pointer-phi pass tests (the verifier check skips without opt)
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_incomings.py -v
+      - name: PSB pointer-to-int layout tests
+        run: python3 -m unittest discover -s sweep/tests -p test_psb_layout.py -v
       - name: Overflow-check and threadgroup-vector pass tests (the verifier checks skip without opt)
         run: python3 -m unittest discover -s sweep/tests -p test_clspv_shapes.py -v
       - name: clspv apply-script tests
