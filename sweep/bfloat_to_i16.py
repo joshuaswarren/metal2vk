@@ -29,6 +29,9 @@ import re
 import sys
 
 VT = r"(?:<(\d+) x )?(bfloat|float)(?: x \d+)?>?"  # scalar or vector float type, lane count in group 1
+FMF = r"(?:(?:nnan|ninf|nsz|arcp|contract|afn|reassoc|fast)\s+)*"
+BF16_SUFFIX = re.compile(r"\.(?:v\d+)?bf16\b")
+BF16_SIGN_INTRINSIC = re.compile(r"^@llvm\.(fabs|copysign)\.(?:v\d+)?bf16$")
 
 
 def die(msg):
@@ -37,6 +40,40 @@ def die(msg):
 
 def splat(lanes, text):
     return "<" + ", ".join([text] * lanes) + ">"
+
+
+def i16_mask(lanes, value):
+    return splat(lanes, f"i16 {value}") if lanes else str(value)
+
+
+def bf16_i16_tok(tok, lanes):
+    """An i16 operand spelling for a bfloat register or scalar/zero literal, or None for complex vector constants."""
+    if tok.startswith("%"):
+        return tok
+    if tok == "zeroinitializer":
+        return "zeroinitializer" if lanes else "0"
+    if lanes:
+        return None
+    if tok.startswith("0xH"):
+        return str(int(tok[3:], 16))
+    if re.fullmatch(r"-?\d+(?:\.\d+)?(?:e[+-]\d+)?|[-+]?inf|[-+]?[qs]?nan(?:\(0x[0-9A-Fa-f]+\))?", tok):
+        return str(bf16_bits(tok))
+    return None
+
+
+def emit_bitwise_sign(dst, op, lanes, srcs, serial, out):
+    """Emit exact 16-bit bitwise IEEE-754 sign operations (fneg, fabs, copysign) directly on i16 bits."""
+    v16 = f"<{lanes} x i16>" if lanes else "i16"
+    if op == "fneg":
+        out.append(f"  %{dst} = xor {v16} {srcs[0]}, {i16_mask(lanes, 0x8000)}\n")
+    elif op == "fabs":
+        out.append(f"  %{dst} = and {v16} {srcs[0]}, {i16_mask(lanes, 0x7FFF)}\n")
+    elif op == "copysign":
+        out.append(f"  %cs{serial}m = and {v16} {srcs[0]}, {i16_mask(lanes, 0x7FFF)}\n")
+        out.append(f"  %cs{serial}s = and {v16} {srcs[1]}, {i16_mask(lanes, 0x8000)}\n")
+        out.append(f"  %{dst} = or {v16} %cs{serial}m, %cs{serial}s\n")
+    else:
+        die(f"unknown bitwise sign op: {op}")
 
 
 def widen_value(dst, tok, lanes, out):
@@ -162,13 +199,28 @@ def main():
         return
     out = []
     serial = 0
-    rx_binop = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*(fadd|fsub|fmul|fdiv|frem)\s+{VT}\s+(\S+)\s*,\s*(\S+)\s*$")
-    rx_fneg = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fneg\s+{VT}\s+(\S+)\s*$")
-    rx_fcmp = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fcmp\s+(\w+)\s+{VT}\s+(\S+)\s*,\s*(\S+)\s*$")
+    fpext_src = {}
+    float_sign_op = {}
+    rx_binop = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*(fadd|fsub|fmul|fdiv|frem)\s+{FMF}{VT}\s+(\S+)\s*,\s*(\S+)\s*$")
+    rx_fneg = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fneg\s+{FMF}{VT}\s+(\S+)\s*$")
+    rx_fcmp = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fcmp\s+{FMF}(\w+)\s+{VT}\s+(\S+)\s*,\s*(\S+)\s*$")
     rx_fpext = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fpext\s+{VT}\s+(\S+)\s+to\s+((?:<\d+ x )?(?:float|double)(?: x \d+)?>?)\s*$")
     rx_fptrunc = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fptrunc\s+((?:<\d+ x )?(?:float|double)(?: x \d+)?>?)\s+(\S+)\s+to\s+{VT}\s*$")
-    rx_call = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*call\s+{VT}\s+(@llvm\.[\w.]+)\((.*)\)\s*$")
+    rx_call = re.compile(
+        rf"^\s*%([\w.$.-]+)\s*=\s*(?:(?:tail|musttail|notail)\s+)?call\s+{FMF}{VT}\s+(@llvm\.[\w.]+)\((.*)\)(?:\s+#\d+)?\s*$"
+    )
     rx_decl = re.compile(rf"^declare\s+{VT}\s+(@llvm\.[\w.]+)\(([^)]*)\)\s*(#.*)?$")
+    rx_float_fneg = re.compile(rf"^\s*%([\w.$.-]+)\s*=\s*fneg\s+{FMF}(?:<(\d+) x )?float>?\s+(%[\w.$.-]+)\s*$")
+    rx_float_fabs = re.compile(
+        rf"^\s*%([\w.$.-]+)\s*=\s*(?:(?:tail|musttail|notail)\s+)?call\s+{FMF}(?:spir_func\s+)?(?:<(\d+) x )?float>?\s+"
+        rf"(?:@llvm\.fabs\.(?:v\d+)?f32|@_Z4fabs(?:f|Dv\d+_f))\((?:<(\d+) x )?float>?\s+(?:noundef\s+)?(%[\w.$.-]+)\)(?:\s+#\d+)?\s*$"
+    )
+    rx_float_copysign = re.compile(
+        rf"^\s*%([\w.$.-]+)\s*=\s*(?:(?:tail|musttail|notail)\s+)?call\s+{FMF}(?:spir_func\s+)?(?:<(\d+) x )?float>?\s+"
+        rf"(?:@llvm\.copysign\.(?:v\d+)?f32|@_Z8copysign(?:ff|Dv\d+_fS_))\("
+        rf"(?:<(\d+) x )?float>?\s+(?:noundef\s+)?(%[\w.$.-]+)\s*,\s*"
+        rf"(?:<(\d+) x )?float>?\s+(?:noundef\s+)?(%[\w.$.-]+)\)(?:\s+#\d+)?\s*$"
+    )
     rx_hex = re.compile(r"\bbfloat 0xH([0-9A-Fa-f]{4})\b")
     float_intrinsics = set(re.findall(r"^declare\s+\S+\s+(@llvm\.[\w.]+)\(", txt, flags=re.M))
 
@@ -177,7 +229,33 @@ def main():
 
     for ln in txt.splitlines(keepends=True):
         code = ln.split(";")[0]
+        if code.lstrip().startswith("define "):
+            fpext_src.clear()
+            float_sign_op.clear()
         if "bfloat" not in code:
+            if fpext_src:
+                mf = rx_float_fneg.match(code)
+                if mf:
+                    dst, lanes, src = mf.group(1), int(mf.group(2) or 0), mf.group(3)
+                    hit = fpext_src.get(src)
+                    if hit is not None and hit[0] == lanes:
+                        float_sign_op[f"%{dst}"] = ("fneg", lanes, (hit[1],))
+                else:
+                    mf = rx_float_fabs.match(code)
+                    if mf:
+                        dst, lanes, alanes, src = mf.group(1), int(mf.group(2) or 0), int(mf.group(3) or 0), mf.group(4)
+                        hit = fpext_src.get(src)
+                        if lanes == alanes and hit is not None and hit[0] == lanes:
+                            float_sign_op[f"%{dst}"] = ("fabs", lanes, (hit[1],))
+                    else:
+                        mf = rx_float_copysign.match(code)
+                        if mf:
+                            dst = mf.group(1)
+                            lanes = int(mf.group(2) or 0)
+                            al, a, bl, b = int(mf.group(3) or 0), mf.group(4), int(mf.group(5) or 0), mf.group(6)
+                            ha, hb = fpext_src.get(a), fpext_src.get(b)
+                            if lanes == al == bl and ha is not None and hb is not None and ha[0] == hb[0] == lanes:
+                                float_sign_op[f"%{dst}"] = ("copysign", lanes, (ha[1], hb[1]))
             out.append(ln)
             continue
         m = rx_binop.match(code)
@@ -194,10 +272,14 @@ def main():
         if m:
             serial += 1
             dst, lanes, a = m.group(1), int(m.group(2) or 0), m.group(4)
-            ta = widen_tok(a, f"fn{serial}a", lanes, out)
-            vf = f"<{lanes} x float>" if lanes else "float"
-            out.append(f"  %fn{serial} = fneg {vf} {ta}\n")
-            narrow_value(dst, f"%fn{serial}", lanes, out)
+            i16_a = bf16_i16_tok(a, lanes)
+            if i16_a is not None:
+                emit_bitwise_sign(dst, "fneg", lanes, (i16_a,), serial, out)
+            else:
+                ta = widen_tok(a, f"fn{serial}a", lanes, out)
+                vf = f"<{lanes} x float>" if lanes else "float"
+                out.append(f"  %fn{serial} = fneg {vf} {ta}\n")
+                narrow_value(dst, f"%fn{serial}", lanes, out)
             continue
         m = rx_fcmp.match(code)
         if m:
@@ -223,6 +305,9 @@ def main():
                 out.append(f"  %{dst} = fpext {vf} %f{dst}w to {ty}\n")
             else:
                 widen_value(dst, tok, lanes, out)
+                i16_tok = bf16_i16_tok(tok, lanes)
+                if i16_tok is not None:
+                    fpext_src[f"%{dst}"] = (lanes, i16_tok)
             continue
         m = rx_fptrunc.match(code)
         if m:
@@ -238,7 +323,12 @@ def main():
                 out.append(f"  %dt{serial} = fptrunc {ty} {tok} to {vf}\n")
                 narrow_value(dst, f"%dt{serial}", lanes, out)
             else:
-                narrow_value(dst, tok, lanes, out)
+                fused = float_sign_op.get(tok)
+                if fused is not None and fused[1] == lanes:
+                    serial += 1
+                    emit_bitwise_sign(dst, fused[0], lanes, fused[2], serial, out)
+                else:
+                    narrow_value(dst, tok, lanes, out)
             continue
         m = re.match(rf"^\s*%([\w.$.-]+)\s*=\s*([su])itofp\s+((?:<\d+ x )?i\d+>?)\s+(\S+)\s+to\s+{VT}\s*$", code)
         if m:
@@ -275,15 +365,30 @@ def main():
             out.append(f"  %{dst} = or {v16} {bitcast_tok(tok, lanes)}, {'zeroinitializer' if lanes else '0'}\n")
             continue
         m = rx_call.match(code)
-        if m and ".bf16" in m.group(4):
+        if m and BF16_SUFFIX.search(m.group(4)):
             serial += 1
             dst, lanes, callee, argstr = m.group(1), int(m.group(2) or 0), m.group(4), m.group(5)
-            newname = callee.replace(".bf16", f".v{lanes}f32" if lanes else ".f32")
+            sign_m = BF16_SIGN_INTRINSIC.match(callee)
+            if sign_m:
+                raw_args = arg_tokens(argstr)
+                want_n = 1 if sign_m.group(1) == "fabs" else 2
+                parsed = []
+                if len(raw_args) == want_n:
+                    for ar in raw_args:
+                        am = re.match(rf"^{VT}\s+(?:noundef\s+)?(\S+)$", ar)
+                        if am and am.group(2) == "bfloat" and int(am.group(1) or 0) == lanes:
+                            tok16 = bf16_i16_tok(am.group(3), lanes)
+                            if tok16 is not None:
+                                parsed.append(tok16)
+                if len(parsed) == want_n:
+                    emit_bitwise_sign(dst, sign_m.group(1), lanes, tuple(parsed), serial, out)
+                    continue
+            newname = BF16_SUFFIX.sub(f".v{lanes}f32" if lanes else ".f32", callee)
             if newname == callee:
                 die(f"unsupported intrinsic spelling: {code.strip()}")
             wargs = []
             for i, ar in enumerate(arg_tokens(argstr)):
-                am = re.match(rf"^{VT}\s+(\S+)$", ar)
+                am = re.match(rf"^{VT}\s+(?:noundef\s+)?(\S+)$", ar)
                 if am and am.group(2) == "bfloat":
                     wargs.append(widen_tok(am.group(3), f"cl{serial}x{i}", int(am.group(1) or 0), out, typed=True))
                 else:
@@ -293,10 +398,12 @@ def main():
             narrow_value(dst, f"%bfcl{serial}", lanes, out)
             continue
         m = rx_decl.match(code)
-        if m and ".bf16" in m.group(3):
+        if m and BF16_SUFFIX.search(m.group(3)):
             lanes, callee, params = int(m.group(1) or 0), m.group(3), m.group(4)
+            if BF16_SIGN_INTRINSIC.match(callee):
+                continue
             vf = f"<{lanes} x float>" if lanes else "float"
-            newname = callee.replace(".bf16", f".v{lanes}f32" if lanes else ".f32")
+            newname = BF16_SUFFIX.sub(f".v{lanes}f32" if lanes else ".f32", callee)
             nparams = len(arg_tokens(params)) if params.strip() else 0
             if newname not in float_intrinsics:
                 attrs = m.group(5)
@@ -304,7 +411,7 @@ def main():
             continue
         if re.search(r"\b(fadd|fsub|fmul|fdiv|frem|fneg|fcmp|fpext|fptrunc|fptosi|fptoui|[su]itofp)\b", code):
             die(f"unhandled float op on a bfloat: {code.strip()}")
-        if "@llvm." in code and ".bf16" in code:
+        if "@llvm." in code and BF16_SUFFIX.search(code):
             die(f"unhandled llvm intrinsic at bfloat: {code.strip()}")
         ln = rx_hex.sub(const_hex, ln)
         # clang 23 also spells a float constant as a bare integer wherever the
