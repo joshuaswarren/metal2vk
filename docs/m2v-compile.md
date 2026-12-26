@@ -30,6 +30,18 @@ the patched `clspv`, `spirv-tools`). Binaries come from the same environment as 
 Set `CLSPV` to an absolute executable path. The current fingerprint code opens that path to hash the binary.
 A bare PATH name passes tool validation but fails fingerprinting when no matching file exists in the working directory.
 
+## Workgroup read forwarding (opt-in)
+
+`M2V_DEFS=-DM2V_FORWARD_WORKGROUP_READS` reuses scalar tile loads across complete,
+straight-line workgroup fence phases when the allocation cannot escape and has
+no store in either phase. A write invalidates the whole allocation, even when
+its index differs. Volatile or otherwise specially ordered loads are not
+forwarded. The pass leaves all barriers and stores in place.
+
+The [lavapipe receipt](../bench/workgroup-reads-lavapipe-abba.json) measures a
+synthetic repeated-read tile. It is software Vulkan timing, not physical GPU or
+model throughput. This optimization is off by default.
+
 ## Math options
 
 `--native-builtins none|fma` chooses how `fma()` is translated.
