@@ -2209,6 +2209,10 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_workgroup_atomics import rewrite_file
 
         row["workgroup_atomic_adds_removed"] = rewrite_file(spv)
+    if "-DM2V_DEAD_WG_VAR" in M2V_DEFS:
+        from spv_dead_wg_var import rewrite_file
+
+        row["dead_wg_vars"] = rewrite_file(spv)
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"
