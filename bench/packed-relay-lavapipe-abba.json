@@ -1,0 +1,59 @@
+{
+  "scope": "Vulkan device timestamps on a synthetic packed-word shuffle shader",
+  "device": {
+    "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+    "type": "cpu",
+    "vendor_id": 65541,
+    "device_id": 0,
+    "api_version": "1.3.230",
+    "driver_version": 1,
+    "driver_id": 13,
+    "driver_name": "llvmpipe",
+    "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+  },
+  "groups": 256,
+  "local_size": 64,
+  "cpu_affinity": [
+    45
+  ],
+  "lp_num_threads": "1",
+  "pairs_folded": 24,
+  "before": {
+    "function_ops": 269,
+    "subgroup_shuffles": 48,
+    "sha256": "e7f7900b51d9ad14944bd5ea724f5a53b9d42802a44b93dd34f31ece3b9df845"
+  },
+  "after": {
+    "function_ops": 245,
+    "subgroup_shuffles": 24,
+    "sha256": "9391669fc14afc7489f8bcf3659a52f7973351cfe33ffa2fdd453a5260ca277b"
+  },
+  "oracle_output_sha256": "2e2c1e138f5289259b897da932d611c2afd46f009e2fee49dd2fd5f977101542",
+  "order": "ABBA",
+  "paired_median_speedup": 1.2153609641420404,
+  "paired_speedups": [
+    1.0174161257527177,
+    1.0686414933062272,
+    1.2579133258566144,
+    1.279863695433871,
+    1.4295735398689293,
+    1.3420777948193592,
+    1.1780565703764347,
+    1.0452051822464667,
+    1.2153609641420404
+  ],
+  "paired_faster": 9,
+  "baseline_median_us_per_dispatch": 427.89,
+  "candidate_median_us_per_dispatch": 352.9188888888889,
+  "rounds": [
+    [{"timestamps":true,"iters":45,"warmup":2,"wall_us":20260.8,"gpu_us":20154.6},{"timestamps":true,"iters":45,"warmup":2,"wall_us":19314.1,"gpu_us":19180.9},{"timestamps":true,"iters":45,"warmup":2,"wall_us":19313.5,"gpu_us":19180.1},{"timestamps":true,"iters":45,"warmup":2,"wall_us":18983.2,"gpu_us":18874.5}],
+    [{"timestamps":true,"iters":45,"warmup":2,"wall_us":17408.5,"gpu_us":17291.7},{"timestamps":true,"iters":45,"warmup":2,"wall_us":16750.7,"gpu_us":16635.5},{"timestamps":true,"iters":45,"warmup":2,"wall_us":18081.1,"gpu_us":17993.7},{"timestamps":true,"iters":45,"warmup":2,"wall_us":19833.7,"gpu_us":19714.5}],
+    [{"timestamps":true,"iters":45,"warmup":2,"wall_us":20395.1,"gpu_us":20271.6},{"timestamps":true,"iters":45,"warmup":2,"wall_us":14807.2,"gpu_us":14712.2},{"timestamps":true,"iters":45,"warmup":2,"wall_us":15264.3,"gpu_us":15158.3},{"timestamps":true,"iters":45,"warmup":2,"wall_us":17394.3,"gpu_us":17302.9}],
+    [{"timestamps":true,"iters":45,"warmup":2,"wall_us":15689.0,"gpu_us":15610.7},{"timestamps":true,"iters":45,"warmup":2,"wall_us":13635.7,"gpu_us":13556.5},{"timestamps":true,"iters":45,"warmup":2,"wall_us":13641.1,"gpu_us":13529.9},{"timestamps":true,"iters":45,"warmup":2,"wall_us":19180.4,"gpu_us":19056.2}],
+    [{"timestamps":true,"iters":45,"warmup":2,"wall_us":15954.9,"gpu_us":15876.3},{"timestamps":true,"iters":45,"warmup":2,"wall_us":16014.6,"gpu_us":15906.0},{"timestamps":true,"iters":45,"warmup":2,"wall_us":15382.6,"gpu_us":15313.8},{"timestamps":true,"iters":45,"warmup":2,"wall_us":28951.6,"gpu_us":28754.7}],
+    [{"timestamps":true,"iters":45,"warmup":2,"wall_us":18433.0,"gpu_us":18347.6},{"timestamps":true,"iters":45,"warmup":2,"wall_us":15932.3,"gpu_us":15856.7},{"timestamps":true,"iters":45,"warmup":2,"wall_us":12394.6,"gpu_us":12309.7},{"timestamps":true,"iters":45,"warmup":2,"wall_us":19609.2,"gpu_us":19453.9}],
+    [{"timestamps":true,"iters":45,"warmup":2,"wall_us":16319.4,"gpu_us":16229.5},{"timestamps":true,"iters":45,"warmup":2,"wall_us":16153.4,"gpu_us":16065.6},{"timestamps":true,"iters":45,"warmup":2,"wall_us":14948.8,"gpu_us":14837.5},{"timestamps":true,"iters":45,"warmup":2,"wall_us":20270.9,"gpu_us":20176.1}],
+    [{"timestamps":true,"iters":45,"warmup":2,"wall_us":19874.9,"gpu_us":19756.5},{"timestamps":true,"iters":45,"warmup":2,"wall_us":16915.8,"gpu_us":16806.4},{"timestamps":true,"iters":45,"warmup":2,"wall_us":15568.8,"gpu_us":15457.6},{"timestamps":true,"iters":45,"warmup":2,"wall_us":14031.9,"gpu_us":13966.0}],
+    [{"timestamps":true,"iters":45,"warmup":2,"wall_us":23808.1,"gpu_us":23695.3},{"timestamps":true,"iters":45,"warmup":2,"wall_us":17861.4,"gpu_us":17772.0},{"timestamps":true,"iters":45,"warmup":2,"wall_us":17960.1,"gpu_us":17874.2},{"timestamps":true,"iters":45,"warmup":2,"wall_us":19705.3,"gpu_us":19627.7}]
+  ]
+}
