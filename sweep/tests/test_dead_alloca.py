@@ -191,7 +191,9 @@ class ScopingAndCascade(unittest.TestCase):
             "  %y = mul i32 %x, 3\n"
             "  store i32 %y, ptr %a, align 4\n"))
         self.assertTrue(changed)
-        for op in ("alloca", "add", "mul", "store"):
+        # 'add'/'mul' are substrings of 'addrspace'/'multi-line' text; pin the
+        # instruction spellings instead of bare op names
+        for op in ("alloca", "add i32", "mul i32", "store i32"):
             self.assertNotIn(op, out)
 
     def test_a_module_without_the_shapes_is_a_no_op(self):
