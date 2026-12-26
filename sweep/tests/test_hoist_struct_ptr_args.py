@@ -194,6 +194,73 @@ class Hoist(unittest.TestCase):
         self.assertIn("%struct.Row = type { ptr addrspace(1), i32 }", new)
         self.assertIn("%field = addrspacecast ptr addrspace(4) %view to ptr addrspace(1)", new)
 
+    def test_retype_honors_64bit_and_per_address_space_datalayouts(self):
+        cases = (
+            ("e-m:e-p:64:64-i64:64-n8:16:32", "i64", "i64"),
+            ("e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-G1", "i64", "i64"),
+            ("e-m:e-p:32:32-p1:64:64:64-i64:64-n8:16:32", "i64", "i32"),
+            ("e-p:32:32-p1:64:64:64:32-p2:32:32-i64:64", "i64", "i32"),
+        )
+        for dl, as1_ty, as2_ty in cases:
+            with self.subTest(datalayout=dl):
+                text = (
+                    f'target datalayout = "{dl}"\n'
+                    "%struct.Mixed = type { ptr addrspace(1), ptr addrspace(2), i32 }\n\n"
+                    "define spir_kernel void @k(ptr addrspace(2) byval(%struct.Mixed) %a) #0 {\n"
+                    "entry:\n"
+                    "  %g = getelementptr %struct.Mixed, ptr addrspace(2) %a, i32 0, i32 2\n"
+                    "  %v = load i32, ptr addrspace(2) %g, align 4\n"
+                    "  ret void\n}\n"
+                )
+                new, note = self._run(text)
+                self.assertIn(f"%struct.Mixed = type {{ {as1_ty}, {as2_ty}, i32 }}", new)
+                self.assertIn("retyped 1 struct(s)", note)
+
+    def test_retype_refuses_when_integer_abi_alignment_differs_from_pointer(self):
+        cases = (
+            # Without i64:64, LLVM's default i64 ABI alignment is 32 bits, while p:64:64
+            # has 64-bit ABI alignment; retyping would shift member 1 from byte 8 to 4.
+            ("e-p:64:64", "%struct.Padded = type { i8, ptr addrspace(1), i32 }"),
+            # p1 has 32-bit ABI alignment while i64 has 64-bit ABI alignment; retyping
+            # would shift member 1 from byte 4 to 8.
+            ("e-p:32:32-p1:64:32-i64:64", "%struct.Padded = type { i8, ptr addrspace(1), i32 }"),
+        )
+        for dl, expected_struct in cases:
+            with self.subTest(datalayout=dl):
+                text = (
+                    f'target datalayout = "{dl}"\n'
+                    "%struct.Padded = type { i8, ptr addrspace(1), i32 }\n\n"
+                    "define spir_kernel void @k(ptr addrspace(2) byval(%struct.Padded) %a) #0 {\n"
+                    "entry:\n"
+                    "  %g = getelementptr %struct.Padded, ptr addrspace(2) %a, i32 0, i32 2\n"
+                    "  %v = load i32, ptr addrspace(2) %g, align 4\n"
+                    "  ret void\n}\n"
+                )
+                new, note = self._run(text)
+                self.assertIn(expected_struct, new)
+                self.assertEqual(note, "")
+
+    def test_retype_refuses_missing_or_ambiguous_datalayout(self):
+        body = (
+            "%struct.S = type { ptr addrspace(1), i32 }\n\n"
+            "define spir_kernel void @k(ptr addrspace(2) byval(%struct.S) %a) #0 {\n"
+            "entry:\n"
+            "  %g = getelementptr %struct.S, ptr addrspace(2) %a, i32 0, i32 1\n"
+            "  %v = load i32, ptr addrspace(2) %g, align 4\n"
+            "  ret void\n}\n"
+        )
+        headers = (
+            "",
+            'target datalayout = "e-p:32:32"\ntarget datalayout = "e-p:64:64-i64:64"\n',
+            'target datalayout = "e-p:32:32-p1:64:64-p1:32:32-i64:64"\n',
+            'target datalayout = "e-p:32:32-p0:64:64-i64:64"\n',
+        )
+        for header in headers:
+            with self.subTest(header=header):
+                new, note = self._run(header + body)
+                self.assertIn("%struct.S = type { ptr addrspace(1), i32 }", new)
+                self.assertEqual(note, "")
+
 
 if __name__ == "__main__":
     unittest.main()
