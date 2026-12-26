@@ -86,6 +86,18 @@ other lanes undefined; unlike the portable shim, the opt-in path does not substi
 value. Descending-offset GEMV reductions that only store lane zero's result meet this condition for
 full subgroups. The recipe does not change the kernel's required subgroup size.
 
+### Packed integer bitfield extraction (opt-in)
+
+For shaders that unpack 32-bit words (for example, packed Q4 weights), set `M2V_DEFS=-DM2V_BITFIELD_EXTRACT`.
+The SPIR-V post-pass combines eligible single-use shift/mask and sign-extension pairs into
+`OpBitFieldUExtract` and `OpBitFieldSExtract` before validation. It leaves LLVM IR, loads, stores, and
+floating-point operations unchanged, and adds no Vulkan capability requirement. `M2V_DEFS` separates
+the compilation cache entries.
+
+The `sweep` CI gate verifies the pre-pass LLVM IR, compares SPIR-V instruction counts on a captured MLX
+Q4 GEMV, and checks signed and unsigned INT4 extraction bit-for-bit on lavapipe. The paired lavapipe timing
+is a diagnostic, not a hardware performance claim or a pass/fail threshold.
+
 ## Outputs
 
 A successful invocation writes two files. It does not clear previous outputs or unrelated files from DIR:

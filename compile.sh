@@ -2,7 +2,7 @@
 # metal2vk: Metal kernel (through the metal_stdlib shim, C++ for OpenCL) -> LLVM IR (clang) -> Vulkan SPIR-V (clspv).
 # Usage: compile.sh OUTDIR [case ...]
 # env: UZU_ROOT (uzu checkout), CLSPV (patched clspv binary), CLANG, OPT (LLVM opt of the same version as clang),
-#      M2V_DEFS (extra clang flags, e.g. -DM2V_NO_COOPMAT),
+#      M2V_DEFS (extra clang flags, e.g. -DM2V_NO_COOPMAT, and -DM2V_BITFIELD_EXTRACT for packed SPIR-V arithmetic),
 #      M2V_OPT (clang optimisation flags; default is the typed-GEP route below; the old route is
 #      M2V_OPT="-O2 -fno-slp-vectorize -fno-vectorize -mllvm -inline-threshold=100000")
 # clang is the front end because it accepts the generic-address-space-free C++ for OpenCL dialect that makes Metal's `thread`
@@ -78,6 +78,13 @@ for c in $CASES; do
   # a pointer pass that gave up leaves a half rewritten module that clspv still compiles into wrong code: keep no SPIR-V.
   # M2V-GIVEUP marks every give-up/skip path of the pointer-bitcast pass; a module that hit one is not provably correct.
   if grep -qE "did not converge|M2V-GIVEUP:" "$OUT/$c.clspv.log"; then echo "clspv pointer pass gave up for $c: the module would be miscompiled, no SPIR-V kept"; rm -f "$OUT/$c.spv"; fi
+  case " ${M2V_DEFS:-} " in
+    *" -DM2V_BITFIELD_EXTRACT "*)
+      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_bitfields.py" "$OUT/$c.spv"; then
+        rm -f "$OUT/$c.spv"
+        continue
+      fi ;;
+  esac
   [ -s "$OUT/$c.spv" ] && { spirv-val --target-env vulkan1.3 "$OUT/$c.spv" 2>&1 | head -5; echo "spirv-val rc=${PIPESTATUS[0]} size=$(stat -c %s "$OUT/$c.spv")"; }
   # clspv drops unused arguments, so bindings and push offsets differ per module: write the reflection next to the module
   [ -s "$OUT/$c.spv" ] && python3 "$H/m2v-reflect.py" "$OUT/$c.spv" > "$OUT/$c.json" 2> /dev/null

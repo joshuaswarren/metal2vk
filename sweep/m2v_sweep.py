@@ -63,6 +63,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))   # host_join and spv_coherent sit beside this file, whichever way this module was loaded
 import constant_copy
 import host_join
+import spv_bitfields
 import spv_coherent
 
 INC = pathlib.Path(os.environ.get("M2V_INCLUDE", HERE.parent / "include"))  # another shim, to measure a baseline
@@ -2141,6 +2142,11 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["detail"] = "\n".join(lines[:6])[:600]
         return row, {}, [], m4
     row["spv"] = "ok"
+    if "-DM2V_BITFIELD_EXTRACT" in M2V_DEFS:
+        data, combined = spv_bitfields.fold(spv.read_bytes())
+        if combined:
+            spv.write_bytes(data)
+        row["bitfield_extracts"] = combined
     kernel_args = [p for p in params if p.kernel_decl]
     device_coherent = [n for n, p in enumerate(kernel_args) if p.tags.get("coherent") == ["device"]]
     system_coherent = [p.name for p in kernel_args if p.tags.get("coherent") == ["system"]]
