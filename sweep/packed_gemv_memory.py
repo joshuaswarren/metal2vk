@@ -31,7 +31,8 @@ VALUE = rf"(?:{SSA}|-?\d+)"
 FLAGS = r"(?:(?:inbounds|nuw|nusw|nsw) )*"
 PTR = "ptr addrspace(1)"
 SSA_RE = re.compile(SSA)
-ARG = re.compile(rf"{re.escape(PTR)}\b([^,%]*?)({SSA})(?=\s*[,)])")
+# The type ends in ')', so a word boundary cannot match its following space.
+ARG = re.compile(rf"{re.escape(PTR)}(?=\s)([^,%]*?)({SSA})(?=\s*[,)])")
 DEF = re.compile(rf"({SSA}) = (.*)")
 GEP = re.compile(rf"getelementptr {FLAGS}(i8|i16|i32), {re.escape(PTR)} ({SSA}), i32 ({VALUE})")
 INDEX = re.compile(rf"(shl|mul|add) {FLAGS}i32 ({SSA}), (-?\d+)")
