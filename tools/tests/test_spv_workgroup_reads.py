@@ -109,6 +109,13 @@ class TestWorkgroupReads(unittest.TestCase):
             self.assertEqual((loads, chains), (0, 0))
             self.assertEqual(raw, candidate)
 
+    def test_preserves_read_with_an_untracked_result_use(self):
+        source = FIXTURE.replace("%sum = OpIAdd %uint %a %b",
+                                 "%pop = OpBitCount %uint %b\n%sum = OpIAdd %uint %pop %b")
+        raw, candidate, loads, chains, _ = self._rewrite(source)
+        self.assertEqual((loads, chains), (0, 0))
+        self.assertEqual(raw, candidate)
+
     def test_unknown_call_does_not_join_phases(self):
         source = FIXTURE.replace("%q =", "%call = OpFunctionCall %void %helper\n%q =")
         source += "%helper = OpFunction %void None %fn\n%helper_block = OpLabel\nOpReturn\nOpFunctionEnd\n"
