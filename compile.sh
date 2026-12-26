@@ -53,7 +53,7 @@ for c in $CASES; do
   # only an optimisation hint
   sed -i -E 's/, !(alias\.scope|noalias) ![0-9]+//g; /llvm\.experimental\.noalias\.scope\.decl/d' "$OUT/$c.ll"
   if [ -z "${M2V_KEEP_BARRIERS:-}" ]; then
-    python3 "$H/sweep/coalesce_barriers.py" "$OUT/$c.ll" || continue
+    python3 "$H/sweep/coalesce_barriers.py" "$OUT/$c.ll" || exit 1
   fi
   # the shim's bfloat is a real __bf16 on clang 20+; clspv rejects that LLVM type, so retype it to i16 first (no-op otherwise)
   grep -qE '(^|[^A-Za-z0-9_.])bfloat\b' "$OUT/$c.ll" && python3 "$H/sweep/bfloat_to_i16.py" "$OUT/$c.ll"

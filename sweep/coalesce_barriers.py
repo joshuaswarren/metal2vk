@@ -15,11 +15,12 @@ CALL = re.compile(
 SSA = r'\s*%(?:[-\w.]+|"[^"]+")\s*=\s*'
 REGISTER_OP = re.compile(
     SSA + r"(?:add|sub|mul|ashr|lshr|shl|and|or|xor|icmp|fcmp|fadd|fsub|fmul|fneg|"
-    r"sext|zext|trunc|fpext|fptrunc|sitofp|uitofp|fptoui|fptosi|bitcast|addrspacecast|"
-    r"ptrtoint|inttoptr|getelementptr|select|extractelement|insertelement|shufflevector|"
+    r"sext|zext|trunc|fpext|fptrunc|sitofp|uitofp|fptoui|fptosi|bitcast|"
+    r"getelementptr|select|extractelement|insertelement|shufflevector|"
     r"extractvalue|insertvalue|freeze)\s"
 )
 ACCESS = r"(?!atomic\s|volatile\s)[^,\n]+,\s*ptr"
+# SPIR AS0 is private. Require a bare pointer type followed by an SSA value, not addrspace(...).
 PRIVATE_ACCESS = re.compile(r"(?:" + SSA + r"load\s|\s*store\s)" + ACCESS + r"\s+%")
 WORKGROUP_READ = re.compile(SSA + r"load\s" + ACCESS + r" addrspace\(3\)\s")
 
