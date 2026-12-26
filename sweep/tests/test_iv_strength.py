@@ -248,6 +248,24 @@ class RedundantPhis(unittest.TestCase):
         self.assertEqual(out.count("phi i32"), 1)
         self.assertEqual(out.count("store i32 %p"), 2)   # %q's uses rewrote to %p
 
+    def test_identical_phi_incomings_with_different_types_do_not_merge(self):
+        src = HEAD + (
+            "entry:\n"
+            "  %take_a = icmp ne i32 %n, 0\n"
+            "  br i1 %take_a, label %a, label %b\n"
+            "a:\n"
+            "  br label %join\n"
+            "b:\n"
+            "  br label %join\n"
+            "join:\n"
+            "  %narrow = phi i32 [ 1, %a ], [ 2, %b ]\n"
+            "  %wide = phi i64 [ 1, %a ], [ 2, %b ]\n"
+            "  store i32 %narrow, ptr addrspace(1) %buf, align 4\n"
+            "  store i64 %wide, ptr addrspace(1) %buf, align 8\n") + TAIL
+        out, changed = process(src)
+        self.assertFalse(changed)
+        self.assertEqual(out, src)
+
     def test_a_single_incoming_exit_phi_collapses(self):
         src = HEAD + LOOP + (
             "  %i.next = add i32 %i, 1\n"

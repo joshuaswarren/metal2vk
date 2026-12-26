@@ -302,9 +302,9 @@ def transform_body(body, protected):
             pm = PHI.match(rhs[i])
             if not pm:
                 continue
-            phi_pairs[name] = (i, frozenset(
+            phi_pairs[name] = (i, pm.group(1), frozenset(
                 (v.strip(), l) for v, l in INCOMING.findall(pm.group(2))))
-        for name, (i, pairs) in phi_pairs.items():
+        for name, (i, ty, pairs) in phi_pairs.items():
             if name in protected or '"' in name:
                 continue
             others = [v for v, _ in pairs if v != name]
@@ -314,8 +314,8 @@ def transform_body(body, protected):
                     subst[name] = rep
                     drop.add(i)
                 continue
-            for other, (j, qs) in phi_pairs.items():
-                if j < i and line_blk[j] == line_blk[i] and qs == pairs:
+            for other, (j, other_ty, qs) in phi_pairs.items():
+                if j < i and line_blk[j] == line_blk[i] and (other_ty, qs) == (ty, pairs):
                     subst[name] = other
                     drop.add(i)
                     break
