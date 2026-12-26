@@ -2167,8 +2167,13 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             row["coherent"] = {"args": system_coherent, "module": note}
     from spv_vector import rewrite as vector_peepholes
 
-    data, counts = vector_peepholes(spv.read_bytes())
-    if counts.instructions_removed:
+    try:
+        data, counts = vector_peepholes(spv.read_bytes())
+    except spv_coherent.NotCoherent:
+        # a malformed module is spirv-val's call, not the peephole's: fall
+        # through so the row records the validator's FAIL like any other
+        counts = None
+    if counts and counts.instructions_removed:
         spv.write_bytes(data)
         row["vector_peepholes"] = vars(counts)
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])

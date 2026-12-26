@@ -192,7 +192,13 @@ def rewrite(data):
 
 if __name__ == "__main__":
     path = Path(sys.argv[1])
-    data, counts = rewrite(path.read_bytes())
+    try:
+        data, counts = rewrite(path.read_bytes())
+    except NotCoherent as e:
+        # the peephole is an optimiser, not the validator: a module it cannot
+        # parse passes through unchanged for spirv-val to judge and record
+        print(json.dumps({**vars(Counts()), "skipped": str(e)}, sort_keys=True))
+        sys.exit(0)
     if counts.instructions_removed:
         path.write_bytes(data)
     print(json.dumps(vars(counts), sort_keys=True))

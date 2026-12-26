@@ -1,4 +1,5 @@
 """Instruction counts, LLVM verification, and Vulkan bit parity for vector peepholes."""
+import json
 import os
 import re
 import shutil
@@ -130,3 +131,15 @@ class VectorPeepholeTests(unittest.TestCase):
                                         env=env, capture_output=True, text=True, timeout=30, check=False)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(out.read_bytes(), expected)
+
+    def test_cli_passes_an_unparseable_module_through_for_spirv_val(self):
+        # compile.sh runs the peephole before spirv-val: a module it cannot
+        # parse must exit 0 untouched so the validator records the FAIL
+        script = ROOT / "sweep" / "spv_vector.py"
+        blob = b"\xde\xad\xbe\xef" * 6
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.spv"
+            bad.write_bytes(blob)
+            out = subprocess.check_output([sys.executable, str(script), str(bad)], text=True, timeout=30)
+            self.assertEqual(json.loads(out)["skipped"], "not a little-endian SPIR-V module")
+            self.assertEqual(bad.read_bytes(), blob)
