@@ -63,6 +63,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))   # host_join and spv_coherent sit beside this file, whichever way this module was loaded
 import constant_copy
 import host_join
+import packed_gemv_memory
 import spv_coherent
 
 INC = pathlib.Path(os.environ.get("M2V_INCLUDE", HERE.parent / "include"))  # another shim, to measure a baseline
@@ -2106,6 +2107,24 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             row["primary"] = row["features"][0]
             return row, {}, [], m4
         txt = ll.read_text()
+    # A packed view is compatible with the original descriptor bytes but not
+    # with mixed scalar accesses to the same argument. The pass proves a single
+    # typed view per buffer; LICM handles aliasing and loop entry independently.
+    if ("-DM2V_PACKED_GEMV" in (*M2V_DEFS, *defs) and not psb_case(tag)
+            and not any(p.tags.get("coherent") for p in params if p.kernel_decl)):
+        packed, loads, stores = packed_gemv_memory.coalesce(txt)
+        if loads or stores:
+            ll.write_text(packed)
+            cleaned = ll.with_suffix(".packed.ll")
+            rc, out, _ = sh([OPT, "-passes=" + packed_gemv_memory.CLEANUP_PASSES, "-S", str(ll), "-o", str(cleaned)])
+            if rc or not cleaned.exists():
+                row["ir"] = "FAIL"
+                row["error"] = (out.strip().splitlines() or ["packed GEMV LICM failed"])[0][:140]
+                row["features"] = ["packed-gemv:" + norm_msg(row["error"])]
+                row["primary"] = row["features"][0]
+                return row, {}, [], m4
+            cleaned.replace(ll)
+            row["packed_gemv"] = {"vector_loads": loads, "vector_stores": stores}
     spv = d / "spv" / (tag + ".spv")
     spv.parent.mkdir(parents=True, exist_ok=True)
     psb = psb_case(tag)
