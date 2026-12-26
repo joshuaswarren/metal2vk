@@ -74,6 +74,18 @@ argument beats an inherited `M2V_NATIVE_BUILTINS`; with no argument the variable
 An empty argument is rejected; only an unset or empty variable means `none`. Adding the field changed every cache key
 once, including the default recipe's: entries from an older `m2v-compile` are misses, not wrong hits.
 
+### Native relative subgroup shuffles (opt-in)
+
+For devices with compute subgroups and `VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT`, set
+`M2V_DEFS=-DM2V_NATIVE_RELATIVE_SHUFFLE` when compiling with the patched clspv. This emits one native
+relative shuffle for each FP32 `simd_shuffle_up` or `simd_shuffle_down`, including `float2` through
+`float4`. The default path and non-FP32 overloads still use the portable absolute-index lowering.
+
+Only consume results from active, in-range source lanes. Metal and the native SPIR-V operations leave
+other lanes undefined; unlike the portable shim, the opt-in path does not substitute the caller's
+value. Descending-offset GEMV reductions that only store lane zero's result meet this condition for
+full subgroups. The recipe does not change the kernel's required subgroup size.
+
 ## Outputs
 
 A successful invocation writes two files. It does not clear previous outputs or unrelated files from DIR:

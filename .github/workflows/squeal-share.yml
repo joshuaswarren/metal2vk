@@ -1,10 +1,11 @@
 name: Squeal CI share
 
-# Publish Squeal test results to refs/squeal/<commit> so pull-request jobs
-# import a baseline (squeal.config.json sets shared.ref: refs/squeal).
+# Publish Squeal test results to refs/squeal/<commit> for local Squeal
+# daemons (squeal.config.json sets shared.ref: refs/squeal). Pull requests do
+# not read them: they run the whole suite with pytest.
 # `squeal run pytest` records each test file's result through the daemon;
 # `squeal export` writes the passing set for `ci select`/`ci proof` and the
-# daemons that import refs/squeal on pull requests.
+# daemons that import refs/squeal.
 # A pull request that changes this job runs it too, without the publish step,
 # so a change to the recipe is proven before it reaches main.
 on:
@@ -53,8 +54,7 @@ jobs:
       - name: record the tools/tests suite
         id: record
         # `squeal run pytest` runs the whole "pytest" check group of
-        # squeal.config.json through the daemon, the path the PR job narrows
-        # with `--base`, and stores each test file's result where worktree
+        # squeal.config.json through the daemon and stores each test file's result where worktree
         # daemons read it after importing refs/squeal. `ci record` writes
         # parts for Vitest and node:test only: under pytest squeal-parts/
         # stayed empty, the export wrote no file and `ci publish` failed

@@ -90,7 +90,10 @@ def decorate(data, ordinals, count=None):
             if requested and entry_count > 1:
                 raise NotCoherent("multiple entry points: cannot resolve argument ordinals without an entry name")
         elif opcode == OP_CONSTANT and len(ops) == 3:
-            constant[ops[1]] = ops[2]
+            # clspv's argument ordinals are 32-bit signed, so the literal word
+            # decodes two's-complement: a -1 ordinal arrives as 0xFFFFFFFF.
+            word = ops[2]
+            constant[ops[1]] = word - (1 << 32) if word >= (1 << 31) else word
         elif opcode == OP_CONSTANT_NULL:
             constant[ops[1]] = 0
         elif opcode == OP_DECORATE:
@@ -110,6 +113,8 @@ def decorate(data, ordinals, count=None):
     if not reflection:
         raise NotCoherent("the module has no clspv reflection, so its arguments are not known")
     numbers = {constant.get(p) for p in placed}
+    if any(n is not None and n < 0 for n in numbers):
+        raise NotCoherent(f"the module places argument {', '.join(str(n) for n in sorted(n for n in numbers if n is not None and n < 0))}, and an argument is never negative")
     if count is not None and not numbers <= set(range(count)):
         beyond = sorted(str(n) for n in numbers if n is None or n >= count)
         raise NotCoherent(f"the module places argument {', '.join(beyond)}, the kernel has {count}")
@@ -142,9 +147,15 @@ def main():
         sys.exit(__doc__)
     path = sys.argv[1]
     try:
+        asked = [int(a) for a in sys.argv[2:]]
+    except ValueError:
+        sys.exit("spv_coherent: an ORDINAL must be a whole number")
+    if any(o < 0 for o in asked):
+        sys.exit("spv_coherent: an ORDINAL is never negative")
+    try:
         with open(path, "rb") as f:
             data = f.read()
-        out, _, absent = decorate(data, [int(a) for a in sys.argv[2:]])
+        out, _, absent = decorate(data, asked)
     except NotCoherent as e:
         sys.exit(f"spv_coherent: {e}")
     if absent:
