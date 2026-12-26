@@ -86,6 +86,16 @@ other lanes undefined; unlike the portable shim, the opt-in path does not substi
 value. Descending-offset GEMV reductions that only store lane zero's result meet this condition for
 full subgroups. The recipe does not change the kernel's required subgroup size.
 
+### Dynamically indexed private scratch (opt-in)
+
+`M2V_DEFS=-DM2V_PRIVATE_SCRATCH_SSA` promotes nonescaping two- and four-element
+private arrays (`float`, `half`, `i32`) with dynamic element accesses. The
+lowering puts the elements in an SSA vector, uses lane extract/update
+instructions, and lets LLVM `mem2reg` build any loop-carried vector PHIs.
+Global and threadgroup storage, arithmetic order, and buffer layouts do not
+change. Fixed-index arrays stay with LLVM's usual SROA pass. The choice
+separates compiler-cache entries.
+
 ## Outputs
 
 A successful invocation writes two files. It does not clear previous outputs or unrelated files from DIR:
