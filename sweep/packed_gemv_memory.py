@@ -20,12 +20,11 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from pointer_phi_to_index import pointer_index_widths
-from psb_ptr_to_int import abi_alignments, align_up, layout
+from psb_ptr_to_int import abi_alignments, align_up, layout, signed_at_width
 
 # Keep typed vector GEPs: InstCombine can undo them in byte-address idioms.
 CLEANUP_PASSES = "function(dce,early-cse,loop-simplify,lcssa,loop-mssa(licm),dce)"
 
-I32_MASK = (1 << 32) - 1
 SSA = r"%[-\w.$]+"
 VALUE = rf"(?:{SSA}|-?\d+)"
 FLAGS = r"(?:(?:inbounds|nuw|nusw|nsw) )*"
@@ -55,9 +54,9 @@ class Address:
         name, factor, offset = index
         terms = dict(self.terms)
         if name:
-            terms[name] = (terms.get(name, 0) + scale * factor) & I32_MASK
+            terms[name] = signed_at_width(terms.get(name, 0) + scale * factor, 32)
         return Address(self.root, tuple(sorted((n, k) for n, k in terms.items() if k)),
-                       (self.offset + scale * offset) & I32_MASK)
+                       signed_at_width(self.offset + scale * offset, 32))
 
 
 @dataclass(frozen=True)
@@ -78,7 +77,7 @@ class Access:
 
 
 def index_value(token, indices):
-    return indices.get(token, (token, 1, 0)) if token.startswith("%") else (None, 0, int(token))
+    return indices.get(token, (token, 1, 0)) if token.startswith("%") else (None, 0, signed_at_width(int(token), 32))
 
 
 def find_accesses(lines):
@@ -100,10 +99,10 @@ def find_accesses(lines):
             op, arg, n = m[1], m[2], int(m[3])
             name, factor, offset = index_value(arg, indices)
             if op == "add":
-                indices[dst] = name, factor, (offset + n) & I32_MASK
+                indices[dst] = name, factor, signed_at_width(offset + n, 32)
             elif op == "mul" or 0 <= n < 32:
                 k = n if op == "mul" else 1 << n
-                indices[dst] = name, (factor * k) & I32_MASK, (offset * k) & I32_MASK
+                indices[dst] = name, signed_at_width(factor * k, 32), signed_at_width(offset * k, 32)
 
         access = None
         if (m := LOAD.fullmatch(text)) and m[3] in addresses:
@@ -165,6 +164,13 @@ def replace_groups(lines, groups):
             total = f"{prefix}.idx{i}"
             addr.append(f"  {total} = add i32 {index}, {term}\n")
             index = total
+        if a.terms:
+            # Dividing the affine coefficients commutes with summing only
+            # modulo 2**30: the original byte index wrapped at i32 before
+            # scaling down. Sign-extend the resulting 30-bit word index.
+            addr.append(f"  {prefix}.byte = shl i32 {index}, 2\n")
+            index = f"{prefix}.word"
+            addr.append(f"  {index} = ashr exact i32 {prefix}.byte, 2\n")
         addr.append(f"  {prefix}.p = getelementptr {vec}, {PTR} {a.root}, i32 {index}\n")
 
         if first.load:

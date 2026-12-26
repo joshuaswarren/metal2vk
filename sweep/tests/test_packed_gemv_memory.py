@@ -64,7 +64,9 @@ class PackedIR(unittest.TestCase):
         text = llvm_probe()
         out, loads, stores = packed.coalesce(text)
         self.assertEqual((loads, stores), (1, 0))
-        self.assertIn("getelementptr <2 x i16>, ptr addrspace(1) %w, i32 %row", out)
+        self.assertIn("%m2v.pack.0.byte = shl i32 %row, 2", out)
+        self.assertIn("%m2v.pack.0.word = ashr exact i32 %m2v.pack.0.byte, 2", out)
+        self.assertIn("getelementptr <2 x i16>, ptr addrspace(1) %w, i32 %m2v.pack.0.word", out)
         self.assertEqual(out.count("load <2 x i16>"), 1)
         self.assertNotIn("load i16", out)
         self.assertIn("%hi = extractelement <2 x i16> %m2v.pack.0.v, i32 1", out)
@@ -86,11 +88,36 @@ entry:
 '''
         out, loads, stores = packed.coalesce(text)
         self.assertEqual((loads, stores), (0, 1))
-        self.assertIn("getelementptr <4 x i8>, ptr addrspace(1) %out, i32 %row", out)
+        self.assertIn("getelementptr <4 x i8>, ptr addrspace(1) %out, i32 %m2v.pack.0.word", out)
         self.assertEqual(re.findall(r"insertelement <4 x i8> [^,]+, i8 (%\w+), i32 (\d+)", out),
                          [("%d", "3"), ("%a", "0"), ("%c", "2"), ("%b", "1")])
         self.assertNotIn("store i8", out)
         self.assertIn("store <4 x i8> %m2v.pack.0.v3, ptr addrspace(1) %m2v.pack.0.p, align 4", out)
+
+    def test_signed_displacement_survives_byte_to_word_conversion(self):
+        for displacement in ("-1", "4294967295"):
+            with self.subTest(displacement=displacement):
+                text = llvm_probe().replace(
+                    "  %byte = shl i32 %row, 2",
+                    f"  %previous = add i32 %row, {displacement}\n"
+                    "  %byte = shl i32 %previous, 2",
+                )
+                out, loads, stores = packed.coalesce(text)
+                self.assertEqual((loads, stores), (1, 0))
+                self.assertIn("%m2v.pack.0.idx0 = add i32 %row, -1", out)
+                self.assertIn("%m2v.pack.0.byte = shl i32 %m2v.pack.0.idx0, 2", out)
+
+    def test_reverse_stride_keeps_a_signed_word_multiplier(self):
+        text = llvm_probe().replace(
+            "  %byte = shl i32 %row, 2",
+            "  %reverse = mul i32 %row, -4\n"
+            "  %byte = add i32 %reverse, 28",
+        )
+        out, loads, stores = packed.coalesce(text)
+        self.assertEqual((loads, stores), (1, 0))
+        self.assertIn("%m2v.pack.0.step0 = mul i32 %row, -1", out)
+        self.assertIn("%m2v.pack.0.idx0 = add i32 %m2v.pack.0.step0, 7", out)
+        self.assertIn("%m2v.pack.0.word = ashr exact i32 %m2v.pack.0.byte, 2", out)
 
     def test_no_partial_mixed_or_unaligned_view(self):
         source = llvm_probe()
