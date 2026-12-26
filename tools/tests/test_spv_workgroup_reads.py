@@ -16,7 +16,6 @@ FIXTURE = f'''OpCapability Shader
 OpMemoryModel Logical GLSL450
 OpEntryPoint GLCompute %main "main" %tile %other %output
 OpExecutionMode %main LocalSize 1 1 1
-OpDecorate %arr ArrayStride 4
 OpMemberDecorate %block 0 Offset 0
 OpDecorate %block Block
 OpDecorate %output DescriptorSet 0
