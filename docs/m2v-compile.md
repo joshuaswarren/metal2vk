@@ -30,6 +30,18 @@ the patched `clspv`, `spirv-tools`). Binaries come from the same environment as 
 Set `CLSPV` to an absolute executable path. The current fingerprint code opens that path to hash the binary.
 A bare PATH name passes tool validation but fails fingerprinting when no matching file exists in the working directory.
 
+## Workgroup read forwarding (opt-in)
+
+`M2V_DEFS=-DM2V_FORWARD_WORKGROUP_READS` reuses scalar tile loads across complete,
+straight-line workgroup fence phases when the allocation cannot escape and has
+no store in either phase. A write invalidates the whole allocation, even when
+its index differs. Volatile or otherwise specially ordered loads are not
+forwarded. The pass leaves all barriers and stores in place.
+
+The [lavapipe receipt](../bench/workgroup-reads-lavapipe-abba.json) measures a
+synthetic repeated-read tile. It is software Vulkan timing, not physical GPU or
+model throughput. This optimization is off by default.
+
 ## Math options
 
 `--native-builtins none|fma` chooses how `fma()` is translated.
@@ -97,6 +109,18 @@ Only consume results from active, in-range source lanes. Metal and the native SP
 other lanes undefined; unlike the portable shim, the opt-in path does not substitute the caller's
 value. Descending-offset GEMV reductions that only store lane zero's result meet this condition for
 full subgroups. The recipe does not change the kernel's required subgroup size.
+
+## Independent Workgroup phases (opt-in)
+
+Set `M2V_DEFS=-DM2V_FUSE_WORKGROUP_PHASES` to run a SPIR-V pass that schedules ready
+Workgroup tile stores before an existing fence when those stores access independent,
+non-escaping allocations. The pass leaves the producer and closing fences in place
+and only rewrites straight-line runs where it can remove at least two full Workgroup
+barriers. The default recipe is unchanged.
+
+The [ABBA receipt](../bench/workgroup-phases-lavapipe-abba.json) records counts, bit
+parity against a CPU reference, and Vulkan timestamps for synthetic multi-tile shaders
+on Mesa lavapipe. It does not measure Apple Silicon or RADV hardware.
 
 ### Shared-word subgroup votes (opt-in)
 
