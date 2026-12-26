@@ -197,10 +197,35 @@ class Compiler(unittest.TestCase):
         print(f'Captured MLX Q4 GEMV: {count * 2} -> {count} packed decode instructions; '
               f'{sum(old.values())} -> {sum(new.values())} total SPIR-V instructions', flush=True)
 
-    def test_int4_instruction_counts_and_vulkan_bit_parity_abba(self):
+    def assemble_int4_pair(self, work):
         assembler = harness.tool('SPIRV_AS', 'spirv-as')
         validator = harness.tool('SPIRV_VAL', 'spirv-val')
+        src = work / 'packed.spvasm'
+        src.write_text(packed_shader())
+        baseline, fused = work / 'baseline.spv', work / 'fused.spv'
+        subprocess.run([assembler, '--target-env', 'vulkan1.3', str(src), '-o', str(baseline)], check=True, timeout=30)
+        binary, n = bfe.fold(baseline.read_bytes())
+        fused.write_bytes(binary)
+        self.assertEqual(n, len(FIELDS))
+        for spv in (baseline, fused):
+            subprocess.run([validator, '--target-env', 'vulkan1.3', str(spv)], check=True, timeout=30)
+        return baseline, fused
+
+    def test_spirv_counts_on_int4_fixture(self):
         disassemble = harness.tool('SPIRV_DIS', 'spirv-dis')
+        with tempfile.TemporaryDirectory() as td:
+            before, after = [opcodes(subprocess.check_output([disassemble, str(spv)], text=True, timeout=30))
+                             for spv in self.assemble_int4_pair(Path(td))]
+        n = len(FIELDS)
+        original_ops = ('OpShiftRightLogical', 'OpBitwiseAnd', 'OpShiftLeftLogical', 'OpShiftRightArithmetic')
+        self.assertEqual(sum(before[op] for op in original_ops), 2 * n)
+        self.assertEqual(sum(after[op] for op in original_ops), 0)
+        self.assertEqual((after['OpBitFieldUExtract'], after['OpBitFieldSExtract']), (7, 7))
+        self.assertEqual(sum(before.values()) - sum(after.values()), n)
+        print(f'Packed INT4 fixture: {2 * n} -> {n} packed decode instructions; '
+              f'{sum(before.values())} -> {sum(after.values())} total SPIR-V instructions', flush=True)
+
+    def test_int4_vulkan_bit_parity_abba(self):
         harness.tool('CC', 'cc')
         if not runner.LVP:
             if os.environ.get('M2V_REQUIRE_E2E'):
@@ -208,26 +233,7 @@ class Compiler(unittest.TestCase):
             self.skipTest('lavapipe ICD not installed')
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
-            src = work / 'packed.spvasm'
-            src.write_text(packed_shader())
-            baseline, fused = work / 'baseline.spv', work / 'fused.spv'
-            subprocess.run([assembler, '--target-env', 'vulkan1.3', str(src), '-o', str(baseline)], check=True, timeout=30)
-            binary, n = bfe.fold(baseline.read_bytes())
-            fused.write_bytes(binary)
-            self.assertEqual(n, len(FIELDS))
-            counts = []
-            for spv in (baseline, fused):
-                subprocess.run([validator, '--target-env', 'vulkan1.3', str(spv)], check=True, timeout=30)
-                counts.append(opcodes(subprocess.check_output([disassemble, str(spv)], text=True, timeout=30)))
-            before, after = counts
-            original_ops = ('OpShiftRightLogical', 'OpBitwiseAnd', 'OpShiftLeftLogical', 'OpShiftRightArithmetic')
-            self.assertEqual(sum(before[op] for op in original_ops), 2 * n)
-            self.assertEqual(sum(after[op] for op in original_ops), 0)
-            self.assertEqual((after['OpBitFieldUExtract'], after['OpBitFieldSExtract']), (7, 7))
-            self.assertEqual(sum(before.values()) - sum(after.values()), n)
-            print(f'Packed INT4 fixture: {2 * n} -> {n} packed decode instructions; '
-                  f'{sum(before.values())} -> {sum(after.values())} total SPIR-V instructions', flush=True)
-
+            baseline, fused = self.assemble_int4_pair(work)
             rng = random.Random(491)
             data = [digit * 0x11111111 for digit in range(16)] + [0x76543210, 0xfedcba98]
             data += [rng.getrandbits(32) for _ in range(ITEMS - len(data))]

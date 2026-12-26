@@ -35,7 +35,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Python deps
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy spirv-tools glslang-tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy spirv-tools glslang-tools libvulkan-dev mesa-vulkan-drivers
+      - name: Measure packed INT4 SPIR-V counts and Vulkan parity without clspv
+        env:
+          M2V_REQUIRE_E2E: 1
+        run: python3 -m unittest discover -s tools/tests -p test_packed_bitfields.py -k Rewrite -k spirv_counts_on_int4 -k vulkan_bit_parity -v
       - name: Coverage gate CPU-only tests
         run: python3 -m unittest discover -s sweep/tests -p test_coverage.py -v
       - name: Every tracked test file is run by a workflow
@@ -221,12 +225,12 @@ jobs:
         run: |
           sudo apt-get install -y -qq libvulkan-dev mesa-vulkan-drivers
           python3 -m unittest discover -s tools/tests -p test_relative_shuffle.py -v
-      - name: Packed INT4 LLVM verifier, SPIR-V counts and Vulkan parity
+      - name: Captured MLX Q4 GEMV LLVM verifier and SPIR-V counts
         env:
           M2V_REQUIRE_E2E: 1
           SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
           SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
-        run: python3 -m unittest discover -s tools/tests -p test_packed_bitfields.py -v
+        run: python3 -m unittest discover -s tools/tests -p test_packed_bitfields.py -k captured_mlx -v
       - name: Host-joined sources in the sweep's inventory
         env:
           M2V_REQUIRE_E2E: 1  # a missing clang fails here instead of skipping
