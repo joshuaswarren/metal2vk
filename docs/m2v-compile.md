@@ -86,6 +86,20 @@ other lanes undefined; unlike the portable shim, the opt-in path does not substi
 value. Descending-offset GEMV reductions that only store lane zero's result meet this condition for
 full subgroups. The recipe does not change the kernel's required subgroup size.
 
+### Widened FP16 accumulation (opt-in)
+
+`M2V_DEFS=-DM2V_WIDENED_FP16_FMA` combines a single-use FP32 multiply and its
+accumulating add into one `llvm.fmuladd` (GLSL `Fma` on Vulkan) when both
+multiplicands are widened FP16 and the accumulator starts at zero or a
+widened FP16 value. This serves finite FP16 GEMV and RMS inputs, including
+vector accumulators. The product is exactly representable in FP32; the
+accumulation order is unchanged. An arbitrary FP32 accumulator, strict
+floating-point function, or BF16 product is not eligible.
+
+This flag does not enable the `--native-builtins fma` recipe, and does not
+change the lowering of calls in the compensated `precise::rsqrt` path.
+The option separates compiler-cache entries.
+
 ## Outputs
 
 A successful invocation writes two files. It does not clear previous outputs or unrelated files from DIR:
