@@ -2165,6 +2165,12 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             row["coherent"]["system"] = {"args": system_coherent, "module": note}
         else:
             row["coherent"] = {"args": system_coherent, "module": note}
+    from spv_vector import rewrite as vector_peepholes
+
+    data, counts = vector_peepholes(spv.read_bytes())
+    if counts.instructions_removed:
+        spv.write_bytes(data)
+        row["vector_peepholes"] = vars(counts)
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"
