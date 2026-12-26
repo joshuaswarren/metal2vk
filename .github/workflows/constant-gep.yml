@@ -56,7 +56,9 @@ jobs:
             export CLSPV_SPIRV_DIS="$GITHUB_WORKSPACE/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis"
           fi
           python3 -m unittest discover -s sweep/tests -p test_constant_gep_hoist.py -v 2>&1 | tee "$M2V_CONSTANT_GEP_OUT/test.log"
-          grep -E '^(LLVM|Validated)' "$M2V_CONSTANT_GEP_OUT/test.log" >> "$GITHUB_STEP_SUMMARY"
+          # Verbose unittest writes the test name and " ... " before each count.
+          grep -Eo '(LLVM|Validated (OpenCL|Vulkan) SPIR-V) \{.*\}$' \
+            "$M2V_CONSTANT_GEP_OUT/test.log" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
