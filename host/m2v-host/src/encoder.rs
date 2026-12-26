@@ -434,15 +434,20 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             .upgrade()
             .ok_or_else(|| Error::Invalid("queue is gone".into()))?;
         let ptr = Arc::as_ptr(&base) as usize;
-        let mut variants = queue.variants.lock();
-        if let Some(p) = variants
+        if let Some(p) = queue
+            .variants
+            .lock()
             .get(&ptr)
             .and_then(|e| e.by_lengths.get(self.tg_lengths.as_slice()))
+            .cloned()
         {
-            return Ok(p.clone());
+            return Ok(p);
         }
         // The lengths are spec ids, not declared function constants, so they
-        // travel to Pipeline::create separately.
+        // travel to Pipeline::create separately. Keep `queue.variants` unlocked
+        // across compilation/device-cache lookup so distinct encoders don't
+        // serialize on the queue mutex and so the device-wide pipeline cache
+        // shares variants across queues.
         let mut lengths: Vec<(u32, u32)> = Vec::with_capacity(base.threadgroup.len());
         for (arg, spec_id) in &base.threadgroup {
             let len = self
@@ -459,7 +464,9 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         }
         let variant =
             Pipeline::create(&self.cb.device, &base.library, &base.name, &base.constants, &lengths)?;
-        variants
+        let replaced = queue
+            .variants
+            .lock()
             .entry(ptr)
             .or_insert_with(|| VariantEntry {
                 _base: base.clone(),
@@ -467,6 +474,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
             })
             .by_lengths
             .insert(self.tg_lengths.clone(), variant.clone());
+        drop(replaced);
         Ok(variant)
     }
 

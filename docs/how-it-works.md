@@ -31,6 +31,12 @@ Entry points come from a wrapper. A kernel's grid, threadgroup size, optional bu
 
 Some shapes in the IR that clang produces cannot be lowered by clspv. Small scripts in `sweep/` rewrite them. They do nothing unless a module has the shape. The scripts are `bfloat_to_i16.py` (clspv rejects LLVM's `bfloat` type), `flatten_single_member_structs.py`, `memcpy_mixed_as.py`, `promote_ptr_arrays.py` and `pointer_phi_to_index.py`. The last one turns loops that advance a pointer through a phi into an integer index plus indexed addressing. The driver `sweep/m2v_sweep.py` and `compile.sh` run them.
 
+`M2V_DEFS=-DM2V_PACKED_GEMV` opts into `packed_gemv_memory.py` in the sweep and `tools/m2v-compile`.
+It forms aligned `<2 x i16>` / `<4 x i8>` storage-buffer accesses for fully covered words, so the shader can pull two Q4 nibble packs
+or four Q8 values with one load. LLVM MemorySSA LICM can then move invariant weights out of a token loop when safe.
+The pass requires an aligned argument and a consistent vector view of the entire argument; it leaves partial groups, mixed scalar
+accesses, device-coherent kernels, and physical storage buffers unchanged. Buffer byte layout and the default recipe do not change.
+
 Two more are for single shapes:
 
 - `mul_overflow_check.py`: `ulong(a) * b > 0xFFFFFFFF`. LLVM's InstCombine, which clspv runs, folds the check to `llvm.umul.with.overflow.i32`, and clspv has no lowering for it. The product of two 32-bit numbers passes 2^32 - 1 exactly when its upper half is not 0, so the pass compares `mul_hi(a, b)` with 0. clspv lowers that to `OpUMulExtended`.

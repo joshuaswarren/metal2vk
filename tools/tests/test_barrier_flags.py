@@ -19,6 +19,8 @@ from collections import Counter
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(ROOT / "sweep"))
+import coalesce_barriers  # noqa: E402
 import test_coopmat_epilogue as harness  # noqa: E402
 import test_m2v_run as runner  # noqa: E402
 
@@ -77,7 +79,7 @@ def with_old_fences(source):
     return source.replace("barrier(mem_flags::mem_none)", "barrier(mem_flags::mem_threadgroup)")
 
 
-def compile_shader(work, source, filename):
+def compile_shader(work, source, filename, *, keep_barriers=False):
     tools = {env: harness.tool(env, name) for env, name in (
         ("CLANG", "clang"), ("OPT", "opt"), ("CLSPV", "clspv"),
         ("SPIRV_VAL", "spirv-val"), ("SPIRV_DIS", "spirv-dis"),
@@ -87,7 +89,8 @@ def compile_shader(work, source, filename):
     src.write_text(source)
     cmd = [sys.executable, str(ROOT / "tools/m2v-compile"), "--msl", str(src), "--out", str(work / "out"),
            "--cache", str(work / "cache"), "--json", "--timeout", "180"]
-    r = subprocess.run(cmd, env={**os.environ, **tools}, capture_output=True, text=True, timeout=240, check=False)
+    env = {**os.environ, **tools, "M2V_KEEP_BARRIERS": "1" if keep_barriers else ""}
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=240, check=False)
     if r.returncode != 0:
         raise AssertionError(r.stdout + r.stderr)
     result = json.loads(r.stdout.strip().splitlines()[-1])
@@ -119,6 +122,84 @@ def calls(*statements):
     return [[(name[:int(n)], [int(a) for a in re.findall(r"i32 (?:noundef )?(\d+)", args)])
              for n, name, args in re.findall(r"call [^\n]*@_Z(\d+)(\w+)\(([^\n]*)\)", bodies[str(i)])]
             for i in range(len(statements))]
+
+
+SUBGROUP_WAIT = "  tail call spir_func void @_Z17sub_group_barrierj(i32 noundef 0) #0\n"
+GROUP_WAIT = "  tail call spir_func void @_Z7barrierj(i32 noundef 1) #0\n"
+READ = "  %a = load i32, ptr addrspace(3) %tile, align 4\n"
+READ_2 = "  %b = load i32, ptr addrspace(3) %tile2, align 4\n"
+
+
+def barrier_ir(body):
+    return """target triple = "spir-unknown-unknown"
+
+define spir_kernel void @panel(ptr addrspace(3) %tile, ptr addrspace(3) %tile2, ptr addrspace(1) %out) {
+entry:
+""" + body + """  ret void
+}
+
+declare spir_func void @_Z17sub_group_barrierj(i32) #0
+declare spir_func void @_Z7barrierj(i32) #0
+
+attributes #0 = { convergent nounwind }
+"""
+
+
+class CoalescingIR(unittest.TestCase):
+    def test_read_only_chain_preserves_both_endpoints_and_removes_middle_wait(self):
+        before = barrier_ir(SUBGROUP_WAIT + READ + SUBGROUP_WAIT + READ_2 + SUBGROUP_WAIT
+                            + "  %sum = add i32 %a, %b\n  store i32 %sum, ptr addrspace(1) %out, align 4\n")
+        after, removed = coalesce_barriers.rewrite(before)
+        self.assertEqual(removed, 1)
+        self.assertEqual(before.count(SUBGROUP_WAIT), 3)
+        self.assertEqual(after.count(SUBGROUP_WAIT), 2)
+        self.assertIn(SUBGROUP_WAIT + READ + READ_2 + SUBGROUP_WAIT, after)
+        self.assertEqual(coalesce_barriers.rewrite(after), (after, 0))
+        opt = harness.tool("OPT", "opt")
+        for arm, text in (("before", before), ("after", after)):
+            with self.subTest(arm=arm):
+                r = subprocess.run([opt, "-passes=verify", "-disable-output", "-"], input=text,
+                                   capture_output=True, text=True, timeout=20, check=False)
+                self.assertEqual(r.returncode, 0, r.stderr)
+        print("LLVM Steel tile-read waits: 3 -> 2 (opt verified both arms)", flush=True)
+
+    def test_identical_workgroup_waits_coalesce_across_lane_private_work(self):
+        alloca = "  %tmp = alloca i32, align 4\n"
+        private = "  store i32 7, ptr %tmp, align 4\n  %val = load i32, ptr %tmp, align 4\n"
+        before = barrier_ir(alloca + GROUP_WAIT + private + GROUP_WAIT + GROUP_WAIT)
+        self.assertEqual(coalesce_barriers.rewrite(before), (barrier_ir(alloca + GROUP_WAIT + private), 2))
+
+    def test_register_ops_without_trailing_spaces_keep_the_wait_run(self):
+        registers = "  %sum = add i32 1, 2\n  %value = mul i32 %sum, 4\n"
+        store = "  store i32 %value, ptr addrspace(1) %out, align 4\n"
+        before = barrier_ir(GROUP_WAIT + registers + GROUP_WAIT + store)
+        self.assertEqual(
+            coalesce_barriers.rewrite(before),
+            (barrier_ir(GROUP_WAIT + registers + store), 1),
+        )
+
+    def test_effects_scopes_masks_and_cfg_keep_rendezvous(self):
+        for cut in ("  store i32 0, ptr addrspace(3) %tile, align 4\n",
+                    "  store i32 0, ptr addrspace(1) %out, align 4\n",
+                    "  %a = load volatile i32, ptr addrspace(3) %tile, align 4\n",
+                    "  %a = load atomic i32, ptr addrspace(3) %tile monotonic, align 4\n",
+                    "  fence acq_rel\n", "  call spir_func void @other()\n",
+                    GROUP_WAIT, SUBGROUP_WAIT.replace("noundef 0", "noundef 1"),
+                    "  br label %next\nnext:\n"):
+            with self.subTest(cut=cut):
+                before = barrier_ir(SUBGROUP_WAIT + cut + SUBGROUP_WAIT)
+                self.assertEqual(coalesce_barriers.rewrite(before), (before, 0))
+        masked = SUBGROUP_WAIT.replace("noundef 0", "noundef 1")
+        before = barrier_ir(masked + READ + masked + READ_2 + masked)
+        self.assertEqual(coalesce_barriers.rewrite(before), (before, 0))
+
+    def test_private_arithmetic_does_not_hide_alias_space_conversions(self):
+        # A generic store through a cast is not lane-private.
+        before = barrier_ir(SUBGROUP_WAIT + READ + SUBGROUP_WAIT
+                            + "  %p = addrspacecast ptr addrspace(3) %tile to ptr addrspace(4)\n"
+                              "  store i32 5, ptr addrspace(4) %p, align 4\n"
+                            + SUBGROUP_WAIT + READ_2 + SUBGROUP_WAIT)
+        self.assertEqual(coalesce_barriers.rewrite(before), (before, 0))
 
 
 class ShimIR(unittest.TestCase):
@@ -158,10 +239,14 @@ class FrontDoor(unittest.TestCase):
         source = NEMOTRON.read_text()
         with tempfile.TemporaryDirectory() as td:
             work = pathlib.Path(td)
-            _, before = compile_shader(work / "old", with_old_fences(source), NEMOTRON.name)
-            _, after = compile_shader(work / "new", source, NEMOTRON.name)
+            _, before = compile_shader(work / "old", with_old_fences(source), NEMOTRON.name, keep_barriers=True)
+            _, after = compile_shader(work / "new", source, NEMOTRON.name, keep_barriers=True)
+            _, coalesced = compile_shader(work / "coalesced", source, NEMOTRON.name)
         old = Counter(control_barriers(before))
         new = Counter(control_barriers(after))
+        optimized = Counter(control_barriers(coalesced))
+        self.assertFalse(optimized - new, "coalescing introduced a new barrier or fence")
+        print(f"Full Nemotron Steel OpControlBarrier count: {sum(new.values())} -> {sum(optimized.values())}", flush=True)
         self.assertGreaterEqual(new[(3, 3, 0)], 3, "the subgroup barriers around the A/B tiles must be present")
         self.assertGreaterEqual(new[(2, 2, 0)], 2, "the workgroup entry and exit rendezvous must be present")
         self.assertGreater(new[(2, 2, 0x108)], 0, "actual shared-memory exchange still needs fences")
@@ -186,9 +271,19 @@ class FrontDoor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             work = pathlib.Path(td)
             variants = [
-                (variant, *compile_shader(work / variant, source, "tile.metal"))
-                for variant, source in (("before", with_old_fences(STAGED_TILE)), ("after", STAGED_TILE))
+                (variant, *compile_shader(work / variant, source, "tile.metal", keep_barriers=keep))
+                for variant, source, keep in (("old-fences", with_old_fences(STAGED_TILE), True),
+                                               ("before", STAGED_TILE, True), ("after", STAGED_TILE, False))
             ]
+            before = Counter(control_barriers(variants[1][2]))
+            after = Counter(control_barriers(variants[2][2]))
+            subgroup = (3, 3, 0)
+            self.assertGreater(before[subgroup], 0)
+            self.assertEqual(after[subgroup] * 3, before[subgroup] * 2)
+            self.assertEqual(after - Counter({subgroup: after[subgroup]}),
+                             before - Counter({subgroup: before[subgroup]}))
+            print(f"SPIR-V Steel tile-read OpControlBarrier (Subgroup, mem_none): "
+                  f"{before[subgroup]} -> {after[subgroup]}", flush=True)
             exe = runner.build(td)
             self.assertIsNotNone(exe, "could not build the Vulkan parity runner")
             src, init = work / "x", work / "init"
@@ -197,7 +292,7 @@ class FrontDoor(unittest.TestCase):
             env = {**os.environ, "VK_ICD_FILENAMES": str(runner.LVP), "M2V_DEV": "0"}
             for variant, result, text in variants:
                 with self.subTest(variant=variant):
-                    self.assertIn((3, 3, 0 if variant == "after" else 0x108), control_barriers(text))
+                    self.assertIn((3, 3, 0x108 if variant == "old-fences" else 0), control_barriers(text))
                     out = work / f"{variant}.bin"
                     r = subprocess.run(
                         [str(exe), result["spv"], result["name"], "1", "1", "1", "--local", "64", "1", "1",

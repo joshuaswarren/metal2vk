@@ -41,7 +41,7 @@ Buffer::contents(&self) -> *mut u8 ; len() ; gpu_address(&self) -> u64
 Library::from_bytes(&Arc<Device>, &[u8]) -> Result<Arc<Library>>         // .m2vlib container, format below
 Library::function_names(&self) -> Vec<String>
 Device::create_pipeline(&self, &Arc<Library>, name: &str, constants: &[(u32 /*function constant index*/, ConstantValue)])
-                                                -> Result<Arc<Pipeline>>   // spec constants + workgroup size; VkPipelineCache on disk optional
+                                                -> Result<Arc<Pipeline>>   // spec constants + workgroup size; device pipeline cache + optional M2V_PIPELINE_CACHE=<path> on disk
 Pipeline::max_threads_per_threadgroup() ; thread_execution_width() (= subgroup size) ; static_threadgroup_memory()
 Queue = Device::create_queue() -> Result<Arc<Queue>>
 Queue::new_command_buffer(&self) -> Result<CommandBuffer>              // pooled VkCommandPool per queue, reset on reuse

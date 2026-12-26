@@ -143,6 +143,24 @@ def verify(ll, name):
         if '%"' + 'struct.metal::simdgroup_matrix" = type {' in txt:
             print("FAIL dynamic_struct_array: the wrapper type was not flattened")
             return False
+    if name == "iv_strength":
+        code = "\n".join(ln.split(";")[0] for ln in txt.splitlines())
+        if "mul i32 %i" in code or "%off.a" in code or "%off.b" in code or "%out" in code:
+            print("FAIL iv_strength: a per-iteration multiply or the exit phi survived")
+            return False
+        if code.count("%.ivsr.") < 4 or code.count("phi i32 [ 0, %entry ]") < 2:
+            print("FAIL iv_strength: the stepping phis were not introduced")
+            return False
+        if code.count("= add i32 %.ivsr.") != 2 or ", 64" not in code:
+            print("FAIL iv_strength: the latch steps are missing or stride 64 did not fold")
+            return False
+        if "%tile = mul i32 %k, 4" not in code or "store i32 %tile" not in code:
+            print("FAIL iv_strength: the non-IV multiply was disturbed")
+            return False
+        if "%acc = phi float" not in code or code.count("fadd") != 2 or \
+                "store float %acc.next2" not in code:
+            print("FAIL iv_strength: the accumulator chain was disturbed")
+            return False
     if name == "spb_tail_drift":
         # The IR is already in clspv's input form. The SPIR-V check
         # runs inside the clspv branch below.
@@ -370,6 +388,7 @@ CASES = {
     "ptr_select_loops.ll": [],   # structure of the branches apply-producer-ptr-select.py adds
     "pointer_phi_to_index.ll": ["pointer_phi_to_index.py"],
     "pointer_phi_skip.ll": ["pointer_phi_to_index.py"],
+    "iv_strength.ll": ["iv_strength.py"],
 }
 
 fails = 0

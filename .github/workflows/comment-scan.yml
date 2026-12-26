@@ -1,0 +1,41 @@
+name: Compiler source scan
+
+on:
+  pull_request:
+    paths:
+      - 'sweep/m2v_sweep.py'
+      - 'sweep/tests/test_comment_scan.py'
+      - '.github/workflows/comment-scan.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: comment-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source-scan-abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify lexer and entry-offset parity
+        run: python3 -m unittest discover -s sweep/tests -p test_comment_scan.py -v
+      - name: Measure exact base vs candidate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          git show "$BASE_SHA:sweep/m2v_sweep.py" > sweep/.baseline_m2v_sweep.py
+          printf 'Base: `%s` · Candidate: `%s`\n\n' "$BASE_SHA" "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          python3 sweep/tests/test_comment_scan.py --benchmark sweep/.baseline_m2v_sweep.py \
+            --output "$RUNNER_TEMP/comment-scan.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comment-scan-abba
+          path: ${{ runner.temp }}/comment-scan.json
+          if-no-files-found: error

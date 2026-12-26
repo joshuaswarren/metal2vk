@@ -1,0 +1,49 @@
+name: Workgroup atomic batching
+
+on:
+  pull_request:
+    paths: &workgroup-atomic-paths
+      - '.github/workflows/workgroup-atomics.yml'
+      - 'sweep/spv_workgroup_atomics.py'
+      - 'sweep/spv_coherent.py'
+      - 'sweep/m2v_sweep.py'
+      - 'compile.sh'
+      - 'bench/workgroup_atomics_abba.py'
+      - 'tools/tests/test_spv_workgroup_atomics.py'
+      - 'm2v-run.c'
+  push:
+    branches: [main]
+    paths: *workgroup-atomic-paths
+
+permissions:
+  contents: read
+
+jobs:
+  workgroup-atomic-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SPIR-V tools and lavapipe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq spirv-tools libvulkan-dev mesa-vulkan-drivers
+      - name: Check matched and rejected atomic phases
+        run: python3 -m unittest discover -s tools/tests -p test_spv_workgroup_atomics.py -v
+      - name: Match workgroup sums and measure ABBA dispatch timing
+        env:
+          LP_NUM_THREADS: 1
+        run: |
+          set -euo pipefail
+          cc -O2 m2v-run.c -lvulkan -o "$RUNNER_TEMP/m2v-atomic-run"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          python3 bench/workgroup_atomics_abba.py --runner "$RUNNER_TEMP/m2v-atomic-run" \
+            --out "$RUNNER_TEMP/workgroup-atomic" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workgroup-atomic-abba
+          path: |
+            ${{ runner.temp }}/workgroup-atomic/receipt.json
+            ${{ runner.temp }}/workgroup-atomic/*.spvasm
+          if-no-files-found: error
