@@ -2172,6 +2172,10 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["detail"] = "\n".join(lines[:6])[:600]
         return row, {}, [], m4
     row["spv"] = "ok"
+    if "-DM2V_PACKED_SUBGROUP_RELAY" in M2V_DEFS:
+        from spv_packed_relay import rewrite_file
+
+        row["packed_subgroup_relays"] = rewrite_file(spv)
     if spv_subgroup_vote.FLAG in M2V_DEFS:
         data, folded, coalesced = spv_subgroup_vote.optimize(spv.read_bytes())
         if folded or coalesced:
@@ -2216,10 +2220,6 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_insert import rewrite_file
 
         row["packed_field_joins"] = rewrite_file(spv)
-    if "-DM2V_PACKED_SUBGROUP_RELAY" in M2V_DEFS:
-        from spv_packed_relay import rewrite_file
-
-        row["packed_subgroup_relays"] = rewrite_file(spv)
     if "-DM2V_BATCH_WORKGROUP_ATOMICS" in M2V_DEFS:
         from spv_workgroup_atomics import rewrite_file
 
