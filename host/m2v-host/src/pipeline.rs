@@ -1,9 +1,228 @@
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use ash::vk;
 
 use crate::library::{ConstantType, ConstantValue, FunctionJson, Library};
 use crate::{DeviceInner, Error, Result};
+
+/// Canonical lookup key for a compiled compute pipeline on a device.
+///
+/// Function constants carry `(index, type_tag, raw_u32_bits)` stably sorted by
+/// index: permuted constant lists hit the same entry, while `+0.0` vs `-0.0`,
+/// `Bool(true)` vs `U32(1)`, `I32(-1)` vs `U32(u32::MAX)`, and duplicate
+/// indices remain distinct. Dynamic threadgroup lengths are stably sorted by
+/// spec id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PipelineKey {
+    library_id: u64,
+    name: String,
+    constants: Vec<(u32, u8, u32)>,
+    threadgroup: Vec<(u32, u32)>,
+}
+
+impl PipelineKey {
+    pub(crate) fn new(
+        library_id: u64,
+        name: &str,
+        constants: &[(u32, ConstantValue)],
+        threadgroup: &[(u32, u32)],
+    ) -> Self {
+        let mut canon_constants: Vec<(u32, u8, u32)> = constants
+            .iter()
+            .map(|(idx, val)| {
+                let (tag, bits) = match *val {
+                    ConstantValue::Bool(b) => (0u8, b as u32),
+                    ConstantValue::U32(v) => (1u8, v),
+                    ConstantValue::I32(v) => (2u8, v as u32),
+                    ConstantValue::F32(v) => (3u8, v.to_bits()),
+                };
+                (*idx, tag, bits)
+            })
+            .collect();
+        canon_constants.sort_by_key(|(idx, _, _)| *idx);
+
+        let mut canon_tg: Vec<(u32, u32)> = threadgroup.to_vec();
+        canon_tg.sort_by_key(|(spec_id, _)| *spec_id);
+
+        PipelineKey {
+            library_id,
+            name: name.to_owned(),
+            constants: canon_constants,
+            threadgroup: canon_tg,
+        }
+    }
+}
+
+/// Shared immutable `VkShaderModule` cached per `(library_id, spv_offset, spv_len)`
+/// on `DeviceInner` via `Weak<OwnedShaderModule>`. Destroyed automatically when
+/// the last pipeline referencing it drops — zero cycles and zero unbounded growth.
+pub(crate) struct OwnedShaderModule {
+    device: Arc<DeviceInner>,
+    key: (u64, u64, u64),
+    pub(crate) module: vk::ShaderModule,
+}
+
+impl Drop for OwnedShaderModule {
+    fn drop(&mut self) {
+        {
+            let mut modules = self.device.shader_modules.lock();
+            if modules.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+                modules.remove(&self.key);
+            }
+        }
+        unsafe { self.device.device.destroy_shader_module(self.module, None) };
+    }
+}
+
+/// Device-owned cache of immutable `VkDescriptorSetLayout` and `VkPipelineLayout`
+/// handles keyed by sorted set-0 binding numbers and 4-byte-rounded push range.
+/// All handles are destroyed in `DeviceInner::drop` (after every `Pipeline` has
+/// dropped, since every `PipelineInner` holds `Arc<DeviceInner>`).
+pub(crate) struct LayoutCache {
+    desc_layouts: HashMap<Vec<u32>, vk::DescriptorSetLayout>,
+    pipeline_layouts: HashMap<(Vec<u32>, u32), vk::PipelineLayout>,
+}
+
+impl LayoutCache {
+    pub(crate) fn new() -> Self {
+        LayoutCache {
+            desc_layouts: HashMap::new(),
+            pipeline_layouts: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn get_or_create(
+        &mut self,
+        device: &DeviceInner,
+        sorted_bindings: &[u32],
+        rounded_push_size: u32,
+    ) -> Result<(Option<vk::DescriptorSetLayout>, vk::PipelineLayout)> {
+        let use_push = crate::encoder::use_push_descriptors(device);
+        let needs_set0 = !sorted_bindings.is_empty() || use_push;
+        let desc_layout = if needs_set0 {
+            if let Some(&existing) = self.desc_layouts.get(sorted_bindings) {
+                Some(existing)
+            } else {
+                let vk_bindings: Vec<vk::DescriptorSetLayoutBinding> = sorted_bindings
+                    .iter()
+                    .map(|&binding| vk::DescriptorSetLayoutBinding {
+                        binding,
+                        descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                        descriptor_count: 1,
+                        stage_flags: vk::ShaderStageFlags::COMPUTE,
+                        ..Default::default()
+                    })
+                    .collect();
+                let created = unsafe {
+                    device.device.create_descriptor_set_layout(
+                        &vk::DescriptorSetLayoutCreateInfo {
+                            flags: if use_push {
+                                vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR
+                            } else {
+                                vk::DescriptorSetLayoutCreateFlags::empty()
+                            },
+                            binding_count: vk_bindings.len() as u32,
+                            p_bindings: vk_bindings.as_ptr(),
+                            ..Default::default()
+                        },
+                        None,
+                    )?
+                };
+                self.desc_layouts.insert(sorted_bindings.to_vec(), created);
+                Some(created)
+            }
+        } else {
+            None
+        };
+
+        let key = (sorted_bindings.to_vec(), rounded_push_size);
+        let pipeline_layout = if let Some(&existing) = self.pipeline_layouts.get(&key) {
+            existing
+        } else {
+            let push_ranges = if rounded_push_size > 0 {
+                [vk::PushConstantRange {
+                    stage_flags: vk::ShaderStageFlags::COMPUTE,
+                    offset: 0,
+                    size: rounded_push_size,
+                }]
+            } else {
+                [vk::PushConstantRange::default()]
+            };
+            let set_layouts: Vec<vk::DescriptorSetLayout> = desc_layout.into_iter().collect();
+            let created = unsafe {
+                device.device.create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo {
+                        set_layout_count: set_layouts.len() as u32,
+                        p_set_layouts: set_layouts.as_ptr(),
+                        push_constant_range_count: if rounded_push_size > 0 { 1 } else { 0 },
+                        p_push_constant_ranges: push_ranges.as_ptr(),
+                        ..Default::default()
+                    },
+                    None,
+                )?
+            };
+            #[cfg(feature = "test-hooks")]
+            device.pipeline_layout_creates.fetch_add(1, Ordering::Relaxed);
+            self.pipeline_layouts.insert(key, created);
+            created
+        };
+        Ok((desc_layout, pipeline_layout))
+    }
+
+    pub(crate) unsafe fn destroy_all(&mut self, device: &ash::Device) {
+        // Pipeline layouts reference descriptor set layouts; destroy them first.
+        for (_, layout) in self.pipeline_layouts.drain() {
+            device.destroy_pipeline_layout(layout, None);
+        }
+        for (_, dsl) in self.desc_layouts.drain() {
+            device.destroy_descriptor_set_layout(dsl, None);
+        }
+    }
+}
+
+/// Bounded FIFO retention ring for recently created `Arc<Pipeline>` handles.
+/// Lives on the outer `Device` (never `DeviceInner`), so dropping `Device`
+/// releases every retained handle with zero `Arc` reference cycles.
+pub(crate) struct PipelineRetention<T> {
+    cap: usize,
+    order: VecDeque<Arc<T>>,
+    present: HashSet<usize>,
+}
+
+impl<T> PipelineRetention<T> {
+    pub(crate) const DEFAULT_CAP: usize = 512;
+
+    pub(crate) fn new(cap: usize) -> Self {
+        PipelineRetention {
+            cap: cap.max(1),
+            order: VecDeque::new(),
+            present: HashSet::new(),
+        }
+    }
+
+    /// Retain `item` if not already present. Returns any evicted `Arc<T>` so
+    /// the caller can drop it outside the mutex guard.
+    pub(crate) fn retain(&mut self, item: &Arc<T>) -> Option<Arc<T>> {
+        let ptr = Arc::as_ptr(item) as usize;
+        if self.present.contains(&ptr) {
+            return None;
+        }
+        let evicted = if self.order.len() >= self.cap {
+            let old = self.order.pop_front();
+            if let Some(ref old_arc) = old {
+                self.present.remove(&(Arc::as_ptr(old_arc) as usize));
+            }
+            old
+        } else {
+            None
+        };
+        self.present.insert(ptr);
+        self.order.push_back(Arc::clone(item));
+        evicted
+    }
+}
 
 /// A compiled compute pipeline: one SPIR-V entry point with specialization applied.
 pub struct Pipeline {
@@ -25,11 +244,15 @@ pub struct PipelineInner {
     pub(crate) name: String,
     /// Function constants the pipeline was specialised with (variant key part).
     pub(crate) constants: Vec<(u32, ConstantValue)>,
+    /// Canonical cache key for self-cleanup in `Drop`.
+    key: PipelineKey,
     pub(crate) pipeline: vk::Pipeline,
+    /// Shared immutable layout owned by `DeviceInner::layouts`.
     pub(crate) layout: vk::PipelineLayout,
-    pub(crate) module: vk::ShaderModule,
-    /// Set 0 layout (storage buffers); `None` when the kernel has no buffers and
-    /// push descriptors are unavailable.
+    /// Shared immutable shader module; dropped when the last pipeline using it drops.
+    _module: Arc<OwnedShaderModule>,
+    /// Set 0 layout (storage buffers), owned by `DeviceInner::layouts`; `None`
+    /// when the kernel has no buffers and push descriptors are unavailable.
     pub(crate) desc_layout: Option<vk::DescriptorSetLayout>,
     pub(crate) push_size: u32,
     pub(crate) push_words: Vec<(u32, u32, u32)>, // (arg, offset, size)
@@ -42,11 +265,10 @@ impl Drop for PipelineInner {
     fn drop(&mut self) {
         unsafe {
             self.device.device.destroy_pipeline(self.pipeline, None);
-            self.device.device.destroy_pipeline_layout(self.layout, None);
-            self.device.device.destroy_shader_module(self.module, None);
-            if let Some(l) = self.desc_layout {
-                self.device.device.destroy_descriptor_set_layout(l, None);
-            }
+        }
+        let mut cache = self.device.pipelines.lock();
+        if cache.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+            cache.remove(&self.key);
         }
     }
 }
@@ -77,9 +299,70 @@ impl Pipeline {
         threadgroup: &[(u32, u32)],
     ) -> Result<Arc<Pipeline>> {
         let f = library.function(name)?;
+        let key = PipelineKey::new(library.id, name, constants, threadgroup);
+        if let Some(hit) = device.pipelines.lock().get(&key).and_then(Weak::upgrade) {
+            #[cfg(feature = "test-hooks")]
+            device.pipeline_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(hit);
+        }
         let spv = library.spv_blob(f)?;
-        unsafe { create_pipeline(device, library, f, spv, constants, threadgroup) }
+        let created = unsafe { create_pipeline(device, library, f, spv, constants, threadgroup, key.clone()) }?;
+        let (winner, loser) = {
+            let mut cache = device.pipelines.lock();
+            if let Some(existing) = cache.get(&key).and_then(Weak::upgrade) {
+                #[cfg(feature = "test-hooks")]
+                device.pipeline_cache_hits.fetch_add(1, Ordering::Relaxed);
+                (existing, Some(created))
+            } else {
+                cache.insert(key, Arc::downgrade(&created));
+                (created, None)
+            }
+        };
+        // Drop any racing duplicate outside the lock so PipelineInner::drop
+        // never re-enters `device.pipelines`.
+        drop(loser);
+        Ok(winner)
     }
+}
+
+fn get_or_create_shader_module(
+    device: &Arc<DeviceInner>,
+    library: &Arc<Library>,
+    f: &FunctionJson,
+    spv: &[u8],
+) -> Result<Arc<OwnedShaderModule>> {
+    let key = (library.id, f.spv.offset, f.spv.len);
+    if let Some(hit) = device.shader_modules.lock().get(&key).and_then(Weak::upgrade) {
+        return Ok(hit);
+    }
+    let module = unsafe {
+        device.device.create_shader_module(
+            &vk::ShaderModuleCreateInfo {
+                code_size: spv.len(),
+                p_code: spv.as_ptr().cast(),
+                ..Default::default()
+            },
+            None,
+        )?
+    };
+    #[cfg(feature = "test-hooks")]
+    device.shader_module_creates.fetch_add(1, Ordering::Relaxed);
+    let created = Arc::new(OwnedShaderModule {
+        device: Arc::clone(device),
+        key,
+        module,
+    });
+    let (winner, loser) = {
+        let mut modules = device.shader_modules.lock();
+        if let Some(existing) = modules.get(&key).and_then(Weak::upgrade) {
+            (existing, Some(created))
+        } else {
+            modules.insert(key, Arc::downgrade(&created));
+            (created, None)
+        }
+    };
+    drop(loser);
+    Ok(winner)
 }
 
 /// Pure packing of Metal function constants + workgroup size into Vulkan
@@ -153,6 +436,7 @@ unsafe fn create_pipeline(
     spv: &[u8],
     constants: &[(u32, ConstantValue)],
     threadgroup: &[(u32, u32)],
+    key: PipelineKey,
 ) -> Result<Arc<Pipeline>> {
     let (spec_entries, spec_data) = pack_spec_data(
         f.workgroup_size,
@@ -161,58 +445,8 @@ unsafe fn create_pipeline(
         constants,
         threadgroup,
     )?;
-    let spec_info = vk::SpecializationInfo {
-        map_entry_count: spec_entries.len() as u32,
-        p_map_entries: spec_entries.as_ptr(),
-        data_size: spec_data.len(),
-        p_data: spec_data.as_ptr().cast(),
-        ..Default::default()
-    };
-
-    let module = device.device.create_shader_module(
-        &vk::ShaderModuleCreateInfo {
-            code_size: spv.len(),
-            p_code: spv.as_ptr().cast(),
-            ..Default::default()
-        },
-        None,
-    )?;
-
     let entry = std::ffi::CString::new(f.entry.as_str())
         .map_err(|_| Error::Invalid(format!("entry name {:?} has a NUL byte", f.entry)))?;
-
-    // Set 0: storage buffers, push descriptor when the device offers it.
-    let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = f
-        .buffers
-        .iter()
-        .map(|b| vk::DescriptorSetLayoutBinding {
-            binding: b.binding,
-            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: 1,
-            stage_flags: vk::ShaderStageFlags::COMPUTE,
-            ..Default::default()
-        })
-        .collect();
-    bindings.sort_by_key(|b| b.binding);
-    let use_push = crate::encoder::use_push_descriptors(device);
-    let needs_set0 = !bindings.is_empty() || use_push;
-    let desc_layout = if needs_set0 {
-        Some(device.device.create_descriptor_set_layout(
-            &vk::DescriptorSetLayoutCreateInfo {
-                flags: if use_push {
-                    vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR
-                } else {
-                    vk::DescriptorSetLayoutCreateFlags::empty()
-                },
-                binding_count: bindings.len() as u32,
-                p_bindings: bindings.as_ptr(),
-                ..Default::default()
-            },
-            None,
-        )?)
-    } else {
-        None
-    };
 
     let max_push = device.max_push_constants_size;
     let push_size = f.push.size;
@@ -221,30 +455,30 @@ unsafe fn create_pipeline(
             "push constant block {push_size} bytes exceeds the device maximum {max_push}"
         )));
     }
-    let push_ranges = if push_size > 0 {
-        [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::COMPUTE,
-            offset: 0,
-            size: (push_size + 3) & !3, // range sizes are 4-byte multiples
-        }]
+    let rounded_push_size = if push_size > 0 {
+        (push_size + 3) & !3 // range sizes are 4-byte multiples
     } else {
-        [vk::PushConstantRange::default()]
+        0
     };
-    let set_layouts: Vec<vk::DescriptorSetLayout> = desc_layout.into_iter().collect();
-    let layout = device.device.create_pipeline_layout(
-        &vk::PipelineLayoutCreateInfo {
-            set_layout_count: set_layouts.len() as u32,
-            p_set_layouts: set_layouts.as_ptr(),
-            push_constant_range_count: if push_size > 0 { 1 } else { 0 },
-            p_push_constant_ranges: push_ranges.as_ptr(),
-            ..Default::default()
-        },
-        None,
-    )?;
+
+    let spec_info = vk::SpecializationInfo {
+        map_entry_count: spec_entries.len() as u32,
+        p_map_entries: spec_entries.as_ptr(),
+        data_size: spec_data.len(),
+        p_data: spec_data.as_ptr().cast(),
+        ..Default::default()
+    };
+
+    let shared_module = get_or_create_shader_module(device, library, f, spv)?;
+
+    let mut sorted_bindings: Vec<u32> = f.buffers.iter().map(|b| b.binding).collect();
+    sorted_bindings.sort_unstable();
+    let (desc_layout, layout) =
+        device.layouts.lock().get_or_create(device, &sorted_bindings, rounded_push_size)?;
 
     let stage = vk::PipelineShaderStageCreateInfo {
         stage: vk::ShaderStageFlags::COMPUTE,
-        module,
+        module: shared_module.module,
         p_name: entry.as_ptr(),
         p_specialization_info: &spec_info,
         ..Default::default()
@@ -252,7 +486,7 @@ unsafe fn create_pipeline(
     let pipeline = device
         .device
         .create_compute_pipelines(
-            vk::PipelineCache::null(),
+            device.vk_pipeline_cache,
             &[vk::ComputePipelineCreateInfo {
                 stage,
                 layout,
@@ -261,6 +495,9 @@ unsafe fn create_pipeline(
             None,
         )
         .map_err(|(_, e)| e)?[0];
+    device.pipeline_cache_dirty.store(true, Ordering::Relaxed);
+    #[cfg(feature = "test-hooks")]
+    device.pipeline_compiles.fetch_add(1, Ordering::Relaxed);
 
     Ok(Arc::new(Pipeline {
         inner: PipelineInner {
@@ -268,9 +505,10 @@ unsafe fn create_pipeline(
             library: library.clone(),
             name: f.name.clone(),
             constants: constants.to_vec(),
+            key,
             pipeline,
             layout,
-            module,
+            _module: shared_module,
             desc_layout,
             push_size,
             push_words: f.push.words.iter().map(|w| (w.arg, w.offset, w.size)).collect(),
@@ -356,5 +594,71 @@ mod tests {
         assert_eq!(u32::from_le_bytes(data[20..24].try_into().unwrap()), 64);
         // A threadgroup id that is not a declared constant index is still accepted.
         assert!(pack_spec_data([1, 1, 1], None, &[], &[], &[(99, 8)]).is_ok());
+    }
+
+    #[test]
+    fn pipeline_key_canonicalizes_order_and_distinguishes_bits_and_types() {
+        let a = PipelineKey::new(
+            1,
+            "k",
+            &[(3, ConstantValue::I32(-5)), (0, ConstantValue::F32(1.5))],
+            &[(12, 64), (11, 256)],
+        );
+        let b = PipelineKey::new(
+            1,
+            "k",
+            &[(0, ConstantValue::F32(1.5)), (3, ConstantValue::I32(-5))],
+            &[(11, 256), (12, 64)],
+        );
+        assert_eq!(a, b, "permuted constant and threadgroup orders must match");
+
+        // Signed zero, type tags, library ids, function names, and duplicate indices stay distinct.
+        assert_ne!(
+            PipelineKey::new(1, "k", &[(0, ConstantValue::F32(0.0))], &[]),
+            PipelineKey::new(1, "k", &[(0, ConstantValue::F32(-0.0))], &[])
+        );
+        assert_ne!(
+            PipelineKey::new(1, "k", &[(0, ConstantValue::Bool(true))], &[]),
+            PipelineKey::new(1, "k", &[(0, ConstantValue::U32(1))], &[])
+        );
+        assert_ne!(
+            PipelineKey::new(1, "k", &[(0, ConstantValue::I32(-1))], &[]),
+            PipelineKey::new(1, "k", &[(0, ConstantValue::U32(u32::MAX))], &[])
+        );
+        assert_ne!(
+            PipelineKey::new(1, "k", &[], &[]),
+            PipelineKey::new(2, "k", &[], &[])
+        );
+        assert_ne!(
+            PipelineKey::new(1, "k1", &[], &[]),
+            PipelineKey::new(1, "k2", &[], &[])
+        );
+        assert_ne!(
+            PipelineKey::new(1, "k", &[(0, ConstantValue::U32(1)), (0, ConstantValue::U32(2))], &[]),
+            PipelineKey::new(1, "k", &[(0, ConstantValue::U32(1))], &[])
+        );
+    }
+
+    #[test]
+    fn retention_deduplicates_and_evicts_oldest_at_cap() {
+        let mut ring = PipelineRetention::new(2);
+        let a = Arc::new(1u32);
+        let b = Arc::new(2u32);
+        let c = Arc::new(3u32);
+
+        assert!(ring.retain(&a).is_none());
+        assert!(ring.retain(&a).is_none(), "duplicate retain must not consume a second slot");
+        assert!(ring.retain(&b).is_none());
+        assert_eq!(ring.order.len(), 2);
+        assert_eq!(ring.present.len(), 2);
+
+        let evicted = ring.retain(&c).expect("third distinct item evicts oldest");
+        assert!(Arc::ptr_eq(&evicted, &a));
+        assert_eq!(ring.order.len(), 2);
+        assert_eq!(ring.present.len(), 2);
+
+        // Re-retaining `a` after eviction works cleanly (its pointer was removed from `present`).
+        let evicted2 = ring.retain(&a).expect("re-retaining evicts b");
+        assert!(Arc::ptr_eq(&evicted2, &b));
     }
 }

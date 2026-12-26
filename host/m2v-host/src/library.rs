@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -128,8 +129,13 @@ pub enum ConstantValue {
     F32(f32),
 }
 
+static NEXT_LIBRARY_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A parsed `.m2vlib`: JSON description plus the SPIR-V blobs it points at.
 pub struct Library {
+    /// Process-unique identity for device-level pipeline and shader-module caches
+    /// (never recycled across drop/alloc, avoiding raw-pointer ABA collisions).
+    pub(crate) id: u64,
     pub(crate) desc: M2vLibJson,
     /// Whole container; SPIR-V ranges index into it.
     pub(crate) bytes: Arc<[u8]>,
@@ -143,7 +149,8 @@ impl Library {
 
     pub(crate) fn from_bytes_inner(bytes: &[u8]) -> Result<Arc<Library>> {
         let desc = parse_container(bytes)?;
-        Ok(Arc::new(Library { desc, bytes: bytes.into() }))
+        let id = NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(Library { id, desc, bytes: bytes.into() }))
     }
 
     /// Metal function names available for [`Device::create_pipeline`].
