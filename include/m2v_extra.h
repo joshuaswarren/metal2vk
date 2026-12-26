@@ -69,8 +69,9 @@ METAL_FUNC float divide(float a, float b) { return native_divide(a, b); }
 }
 template <> struct numeric_limits<bool> { static constexpr bool max() { return true; } static constexpr bool min() { return false; } };
 
-// ---- subgroup shuffles up/down: lowered to the plain subgroup shuffle (clspv has no OpGroupNonUniformShuffleDown/Up lowering) ----
-// Out-of-range lanes keep their own value (Metal leaves them undefined).
+// ---- subgroup shuffles up/down ----
+// The portable fallback uses an absolute shuffle and makes out-of-range lanes
+// keep their own value, although Metal leaves those results undefined.
 template <typename T> METAL_FUNC enable_if_t<__is_arithmetic(T), T> simd_shuffle_down(T x, ushort d) {
   const uint l = get_sub_group_local_id();
   return m2v_shuffle(x, l + d < (uint)get_sub_group_size() ? l + d : l);
@@ -89,6 +90,23 @@ template <typename V> METAL_FUNC enable_if_t<!__is_arithmetic(V), V> simd_shuffl
   for (int i = 0; i < m2v_count<V>::value; i++) r[i] = simd_shuffle_up(x[i], d);
   return r;
 }
+
+#ifdef M2V_NATIVE_RELATIVE_SHUFFLE
+// Use only on devices that expose VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT.
+// Metal and SPIR-V both leave reads of out-of-range or inactive lanes undefined.
+// Native vectors go into one SPIR-V operation rather than one scalar shuffle
+// per component. The producer consumes these declarations (no library call).
+#define M2V_RELATIVE_SHUFFLE(T, TAG)                                                                                     \
+  extern "C" T m2v_relative_shuffle_up_##TAG(T, uint) __attribute__((convergent, const));                                 \
+  extern "C" T m2v_relative_shuffle_down_##TAG(T, uint) __attribute__((convergent, const));                               \
+  METAL_FUNC T simd_shuffle_up(T x, ushort d) { return m2v_relative_shuffle_up_##TAG(x, (uint)d); }                        \
+  METAL_FUNC T simd_shuffle_down(T x, ushort d) { return m2v_relative_shuffle_down_##TAG(x, (uint)d); }
+M2V_RELATIVE_SHUFFLE(float, f32)
+M2V_RELATIVE_SHUFFLE(float2, f32x2)
+M2V_RELATIVE_SHUFFLE(float3, f32x3)
+M2V_RELATIVE_SHUFFLE(float4, f32x4)
+#undef M2V_RELATIVE_SHUFFLE
+#endif
 
 // ---- simd reductions and scans for every arithmetic type, bfloat, and vectors ----
 // M2V_MLX_TREE (mlx-core sweep): the TU carries MLX's own bf16_math.h, which defines these bfloat
