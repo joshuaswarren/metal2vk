@@ -2233,6 +2233,11 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_workgroup_phases import rewrite_file
 
         row["workgroup_phases_fused"] = rewrite_file(spv)
+    if "-DM2V_WG_TO_SUBGROUP" in M2V_DEFS:
+        from spv_wg_to_subgroup import rewrite_file
+
+        loads, barriers = rewrite_file(spv)
+        row["wg_to_subgroup"] = {"loads": loads, "barriers": barriers}
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"

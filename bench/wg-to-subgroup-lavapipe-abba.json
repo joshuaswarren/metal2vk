@@ -1,0 +1,376 @@
+{
+  "scope": "synthetic Vulkan intra-subgroup Workgroup exchange benchmarks on reported device (software lavapipe, not physical GPU or end-to-end model throughput)",
+  "cpu_affinity": [
+    11
+  ],
+  "lp_num_threads": "1",
+  "spirv_val": "SPIRV-Tools v2023.1 unknown hash, 2023-02-15T14:03:51",
+  "cases": {
+    "wg_subgroup_rotations": {
+      "name": "wg_subgroup_rotations",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 128,
+      "local_size": 64,
+      "iters": 48,
+      "cycles": 9,
+      "promoted_loads": 8,
+      "removed_barriers": 16,
+      "before": {
+        "function_ops": 101,
+        "wg_vars": 1,
+        "loads": 13,
+        "stores": 12,
+        "barriers": 16,
+        "shuffles": 0,
+        "shuffle_xors": 0,
+        "sha256": "8b5ae55f45e8b5a29d1786a0f8c01e09daf95a2b54e53842f41a8186c27482f8"
+      },
+      "after": {
+        "function_ops": 51,
+        "wg_vars": 0,
+        "loads": 5,
+        "stores": 4,
+        "barriers": 0,
+        "shuffles": 8,
+        "shuffle_xors": 0,
+        "sha256": "925e8b59fe1feb00d10fe8aab960535af5314ae543a9ae89dfa7cbda50971061"
+      },
+      "oracle_sha256": "5fafe6b64c47cbd177978d349eea99ff09c32152f2232c7458eab7bedcaa8c15",
+      "order": "ABBA",
+      "baseline_median_us": 52482.95,
+      "candidate_median_us": 10072.35,
+      "paired_median_speedup": 5.072836869334093,
+      "paired_speedups": [
+        4.467887067081878,
+        6.012490067669681,
+        5.072836869334093,
+        6.383623501078722,
+        4.7590261877330375,
+        5.068501590243697,
+        4.98946257639257,
+        5.629159919944485,
+        10.57396338584367
+      ],
+      "faster_pairs": 9,
+      "rounds": [
+        {
+          "a1_us": 46979.6,
+          "b1_us": 11032.9,
+          "b2_us": 12216.3,
+          "a2_us": 56895.2,
+          "ratio": 4.467887067081878
+        },
+        {
+          "a1_us": 60571.9,
+          "b1_us": 7960.4,
+          "b2_us": 11294.9,
+          "a2_us": 55200.4,
+          "ratio": 6.012490067669681
+        },
+        {
+          "a1_us": 55408.2,
+          "b1_us": 10747.7,
+          "b2_us": 10321.3,
+          "a2_us": 51471.4,
+          "ratio": 5.072836869334093
+        },
+        {
+          "a1_us": 111907.1,
+          "b1_us": 16262.5,
+          "b2_us": 9647.8,
+          "a2_us": 53494.5,
+          "ratio": 6.383623501078722
+        },
+        {
+          "a1_us": 50663.0,
+          "b1_us": 9608.7,
+          "b2_us": 10962.0,
+          "a2_us": 47233.5,
+          "ratio": 4.7590261877330375
+        },
+        {
+          "a1_us": 49394.4,
+          "b1_us": 9324.3,
+          "b2_us": 9666.5,
+          "a2_us": 46860.5,
+          "ratio": 5.068501590243697
+        },
+        {
+          "a1_us": 48899.1,
+          "b1_us": 9883.8,
+          "b2_us": 10111.6,
+          "a2_us": 50867.2,
+          "ratio": 4.98946257639257
+        },
+        {
+          "a1_us": 61604.2,
+          "b1_us": 9853.1,
+          "b2_us": 10033.1,
+          "a2_us": 50338.4,
+          "ratio": 5.629159919944485
+        },
+        {
+          "a1_us": 117071.9,
+          "b1_us": 11531.5,
+          "b2_us": 7106.1,
+          "a2_us": 80001.4,
+          "ratio": 10.57396338584367
+        }
+      ]
+    },
+    "wg_butterfly_reduce_loop": {
+      "name": "wg_butterfly_reduce_loop",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 128,
+      "local_size": 64,
+      "iters": 48,
+      "cycles": 9,
+      "promoted_loads": 1,
+      "removed_barriers": 2,
+      "before": {
+        "function_ops": 64,
+        "wg_vars": 1,
+        "loads": 6,
+        "stores": 5,
+        "barriers": 2,
+        "shuffles": 0,
+        "shuffle_xors": 0,
+        "sha256": "94c5bc352d70e799afea3e2914014d5755d0f6b108e3916efe57c7ef601c387b"
+      },
+      "after": {
+        "function_ops": 55,
+        "wg_vars": 0,
+        "loads": 5,
+        "stores": 4,
+        "barriers": 0,
+        "shuffles": 0,
+        "shuffle_xors": 1,
+        "sha256": "70e5a0c21f4bc70e34cf41bc33be1b2f25dfd64924bd5129fecdd92b1daac5af"
+      },
+      "oracle_sha256": "b86d866e22cf59d71b18cd4f42a8727fcd051bccc92f25f792a90ab30f9bbe11",
+      "order": "ABBA",
+      "baseline_median_us": 146091.25,
+      "candidate_median_us": 15092.35,
+      "paired_median_speedup": 7.4828236665647925,
+      "paired_speedups": [
+        3.3900923421600035,
+        14.50881837517225,
+        13.880277198365771,
+        5.4582437563360715,
+        7.4828236665647925,
+        7.0071879859819,
+        4.026531333049447,
+        18.503574614203224,
+        7.973227952220871
+      ],
+      "faster_pairs": 9,
+      "rounds": [
+        {
+          "a1_us": 98758.2,
+          "b1_us": 9584.0,
+          "b2_us": 50940.9,
+          "a2_us": 106426.8,
+          "ratio": 3.3900923421600035
+        },
+        {
+          "a1_us": 110910.3,
+          "b1_us": 11951.9,
+          "b2_us": 14753.7,
+          "a2_us": 276556.4,
+          "ratio": 14.50881837517225
+        },
+        {
+          "a1_us": 193919.0,
+          "b1_us": 13573.5,
+          "b2_us": 15431.0,
+          "a2_us": 208671.5,
+          "ratio": 13.880277198365771
+        },
+        {
+          "a1_us": 101752.1,
+          "b1_us": 25946.5,
+          "b2_us": 10846.8,
+          "a2_us": 99074.7,
+          "ratio": 5.4582437563360715
+        },
+        {
+          "a1_us": 161338.5,
+          "b1_us": 24668.4,
+          "b2_us": 24739.7,
+          "a2_us": 208373.6,
+          "ratio": 7.4828236665647925
+        },
+        {
+          "a1_us": 130844.0,
+          "b1_us": 19120.0,
+          "b2_us": 49619.7,
+          "a2_us": 350828.0,
+          "ratio": 7.0071879859819
+        },
+        {
+          "a1_us": 219509.3,
+          "b1_us": 12467.4,
+          "b2_us": 97670.3,
+          "a2_us": 223963.6,
+          "ratio": 4.026531333049447
+        },
+        {
+          "a1_us": 433719.5,
+          "b1_us": 14292.9,
+          "b2_us": 15528.5,
+          "a2_us": 118083.0,
+          "ratio": 18.503574614203224
+        },
+        {
+          "a1_us": 105998.7,
+          "b1_us": 13341.2,
+          "b2_us": 14620.8,
+          "a2_us": 116948.7,
+          "ratio": 7.973227952220871
+        }
+      ]
+    },
+    "wg_2d_float_exchange": {
+      "name": "wg_2d_float_exchange",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 128,
+      "local_size": 64,
+      "iters": 48,
+      "cycles": 9,
+      "promoted_loads": 3,
+      "removed_barriers": 5,
+      "before": {
+        "function_ops": 49,
+        "wg_vars": 1,
+        "loads": 8,
+        "stores": 7,
+        "barriers": 5,
+        "shuffles": 0,
+        "shuffle_xors": 0,
+        "sha256": "46b9d2de94d17bead29823d8a8a05316bb7b2f4c0d7ff0d1ee319bf922219673"
+      },
+      "after": {
+        "function_ops": 33,
+        "wg_vars": 0,
+        "loads": 5,
+        "stores": 4,
+        "barriers": 0,
+        "shuffles": 1,
+        "shuffle_xors": 2,
+        "sha256": "dc678e1b157ef7e040e568e08792f2e2e83a898677bbd9b26edafe0901471654"
+      },
+      "oracle_sha256": "ae62ef951243eea9a35fdc715982c81028ecdd6f74757f8665f49402f4cef618",
+      "order": "ABBA",
+      "baseline_median_us": 24654.3,
+      "candidate_median_us": 10288.2,
+      "paired_median_speedup": 3.0308169930248496,
+      "paired_speedups": [
+        2.372975265149397,
+        4.345145202048239,
+        1.2002458093634776,
+        3.877814784727863,
+        2.9178818339279635,
+        3.094956267808287,
+        2.6774197680301777,
+        3.551318897886479,
+        3.0308169930248496
+      ],
+      "faster_pairs": 9,
+      "rounds": [
+        {
+          "a1_us": 23420.0,
+          "b1_us": 11685.1,
+          "b2_us": 9774.5,
+          "a2_us": 27503.1,
+          "ratio": 2.372975265149397
+        },
+        {
+          "a1_us": 25671.3,
+          "b1_us": 11715.0,
+          "b2_us": 10801.9,
+          "a2_us": 72167.9,
+          "ratio": 4.345145202048239
+        },
+        {
+          "a1_us": 25809.2,
+          "b1_us": 29675.8,
+          "b2_us": 18735.7,
+          "a2_us": 32296.5,
+          "ratio": 1.2002458093634776
+        },
+        {
+          "a1_us": 24556.1,
+          "b1_us": 6053.6,
+          "b2_us": 6256.4,
+          "a2_us": 23179.8,
+          "ratio": 3.877814784727863
+        },
+        {
+          "a1_us": 16877.0,
+          "b1_us": 6926.7,
+          "b2_us": 6583.1,
+          "a2_us": 22543.0,
+          "ratio": 2.9178818339279635
+        },
+        {
+          "a1_us": 24752.5,
+          "b1_us": 7589.0,
+          "b2_us": 6519.6,
+          "a2_us": 18913.0,
+          "ratio": 3.094956267808287
+        },
+        {
+          "a1_us": 22515.5,
+          "b1_us": 7876.3,
+          "b2_us": 7737.8,
+          "a2_us": 19290.0,
+          "ratio": 2.6774197680301777
+        },
+        {
+          "a1_us": 92167.8,
+          "b1_us": 20593.1,
+          "b2_us": 11069.7,
+          "a2_us": 20276.9,
+          "ratio": 3.551318897886479
+        },
+        {
+          "a1_us": 54863.9,
+          "b1_us": 24745.3,
+          "b2_us": 12458.2,
+          "a2_us": 57893.1,
+          "ratio": 3.0308169930248496
+        }
+      ]
+    }
+  }
+}

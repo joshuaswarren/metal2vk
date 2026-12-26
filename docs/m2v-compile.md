@@ -122,6 +122,26 @@ The [ABBA receipt](../bench/workgroup-phases-lavapipe-abba.json) records counts,
 parity against a CPU reference, and Vulkan timestamps for synthetic multi-tile shaders
 on Mesa lavapipe. It does not measure Apple Silicon or RADV hardware.
 
+## Intra-subgroup Workgroup exchange promotion (opt-in)
+
+Set `M2V_DEFS=-DM2V_WG_TO_SUBGROUP` to promote non-escaping Workgroup array
+exchanges whose writes and reads stay strictly within each subgroup's disjoint
+slice (`SubgroupId * SubgroupSize + SubgroupLocalInvocationId` or 2D
+`tile[SubgroupId][SubgroupLocalInvocationId]`) directly into register-level
+`OpGroupNonUniformShuffleXor` or `OpGroupNonUniformShuffle` instructions.
+When every access of the Workgroup variable is promoted and no other memory
+write, atomic, function call, or surviving Workgroup variable can reach the
+Workgroup-only `OpControlBarrier`, the pass also drops the dead stores, access
+chains, dead Workgroup variable, and now-redundant barriers. The pass requires
+existing `GroupNonUniform` and `GroupNonUniformShuffle` capabilities, never
+adds capabilities, and leaves the default recipe unchanged.
+
+The [ABBA receipt](../bench/wg-to-subgroup-lavapipe-abba.json) records counts,
+bit-exact parity against an independent CPU oracle across straight-line
+intra-subgroup rotations and a portable butterfly reduction loop, and Vulkan
+timestamps on Mesa lavapipe. It does not measure physical GPU or end-to-end
+model throughput.
+
 ### Shared-word subgroup votes (opt-in)
 
 Set `M2V_DEFS=-DM2V_SUBGROUP_VOTE_FOLD` to combine multiple same-block tests

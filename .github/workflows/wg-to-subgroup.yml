@@ -1,0 +1,50 @@
+name: Intra-subgroup Workgroup exchange promotion
+
+on:
+  pull_request:
+    paths: &wg-sg-paths
+      - '.github/workflows/wg-to-subgroup.yml'
+      - 'sweep/spv_wg_to_subgroup.py'
+      - 'sweep/spv_coherent.py'
+      - 'sweep/m2v_sweep.py'
+      - 'compile.sh'
+      - 'bench/spv_wg_to_subgroup_abba.py'
+      - 'tools/tests/test_spv_wg_to_subgroup.py'
+      - 'm2v-run.c'
+  push:
+    branches: [main]
+    paths: *wg-sg-paths
+
+permissions:
+  contents: read
+
+jobs:
+  wg-to-subgroup-parity-abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SPIR-V tools and lavapipe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq spirv-tools libvulkan-dev mesa-vulkan-drivers
+      - name: Check SPIR-V promotion, barrier safety, and refusals
+        run: python3 -m unittest discover -s tools/tests -p test_spv_wg_to_subgroup.py -v
+      - name: Verify bit-exact Vulkan parity and matched ABBA
+        env:
+          LP_NUM_THREADS: 1
+        run: |
+          set -euo pipefail
+          cc -O2 m2v-run.c -lvulkan -o "$RUNNER_TEMP/m2v-wg-sg-run"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          python3 bench/spv_wg_to_subgroup_abba.py --runner "$RUNNER_TEMP/m2v-wg-sg-run" \
+            --out "$RUNNER_TEMP/wg-to-subgroup" --groups 128 --iters 32 --cycles 9 \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wg-to-subgroup-abba
+          path: |
+            ${{ runner.temp }}/wg-to-subgroup/receipt.json
+            ${{ runner.temp }}/wg-to-subgroup/*/*.spvasm
+          if-no-files-found: error
