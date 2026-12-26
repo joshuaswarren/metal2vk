@@ -129,6 +129,10 @@ def fingerprint(include_dirs, native_builtins, skip=()):
     h = hashlib.sha256()
     for d in include_dirs:
         h.update(tree_hash(d, skip).encode())
+    constant_gep_plugin = os.environ.get("M2V_CONSTANT_GEP_PLUGIN")
+    gep_plugin_sha = ({"constant_gep_plugin_sha256":
+                        hashlib.sha256(pathlib.Path(constant_gep_plugin).read_bytes()).hexdigest()}
+                      if constant_gep_plugin else {})
     # ponytail: every neighbour file of the MSL is hashed on each call; fine for kernel-sized trees, move the file
     # to its own directory if the include tree ever grows past tens of megabytes
     return {"clang": first_line([m2v_sweep.CLANG, "--version"]),
@@ -141,7 +145,8 @@ def fingerprint(include_dirs, native_builtins, skip=()):
             "pipeline_sha256": hashlib.sha256(b"".join(hashlib.sha256(p.read_bytes()).digest()
                                                         for p in sorted((REPO / "sweep").glob("*.py")))).hexdigest(),
             "native_builtins": native_builtins,
-            "sources_sha256": h.hexdigest()}
+            "sources_sha256": h.hexdigest(),
+            **gep_plugin_sha}
 
 
 def cache_key(msl, name, fp, include_dirs, flags):
