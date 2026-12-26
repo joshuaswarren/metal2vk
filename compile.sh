@@ -49,6 +49,13 @@ for c in $CASES; do
       [ -s "$OUT/$c.opt.ll" ] && mv "$OUT/$c.opt.ll" "$OUT/$c.ll"
       ;;
   esac
+  case " ${M2V_DEFS:-} " in
+    *" -DM2V_PRIVATE_SCRATCH_SSA "*)
+      promoted=$(python3 "$H/sweep/private_scratch_ssa.py" "$OUT/$c.ll") || continue
+      if [ "$promoted" != 0 ]; then
+        "$OPT" -passes='function(mem2reg,instsimplify,dce),verify' -S "$OUT/$c.ll" -o "$OUT/$c.ll" || continue
+      fi ;;
+  esac
   # scoped-alias metadata (and the noalias.scope.decl calls that carry its domains) is in a form the LLVM inside clspv rejects; it is
   # only an optimisation hint
   sed -i -E 's/, !(alias\.scope|noalias) ![0-9]+//g; /llvm\.experimental\.noalias\.scope\.decl/d' "$OUT/$c.ll"
