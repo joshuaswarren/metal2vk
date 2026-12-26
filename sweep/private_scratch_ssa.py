@@ -66,8 +66,11 @@ def _promote_fn(body):
 
     new, count = {}, 0
     for root, (decl, lanes, elem) in roots.items():
+        # An out-of-range constant cannot become a static SPIR-V composite
+        # index. Leave its GEP unclassified, which refuses the whole root.
         children = {name: (idx_line, idx) for name, (idx_line, base, n, ty, idx) in geps.items()
-                    if (base, n, ty) == (root, lanes, elem)}
+                    if (base, n, ty) == (root, lanes, elem)
+                    and (idx.startswith('%') or 0 <= int(idx) < int(lanes))}
         if not any(idx.startswith('%') for _, idx in children.values()):
             continue  # SROA already serves constant-index arrays.
         # Every use must be an exact access, a matched GEP or a recognized

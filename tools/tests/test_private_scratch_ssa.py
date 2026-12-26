@@ -125,6 +125,17 @@ class LLVMVerifier(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(promote(text), (text, 0))
 
+    def test_refuses_out_of_range_constant_alongside_dynamic_access(self):
+        for i in (-1, 4):
+            with self.subTest(index=i):
+                text = LLVM.replace(
+                    '  %old = load float, ptr %ptr, align 4',
+                    f'  %bad = getelementptr inbounds [4 x float], ptr %array, i32 0, i32 {i}\n'
+                    '  store float %inc, ptr %bad, align 4\n'
+                    '  %old = load float, ptr %ptr, align 4',
+                )
+                self.assertEqual(promote(text), (text, 0))
+
     def test_aggregate_zero_and_lifetime_removal(self):
         memset = '  call void @llvm.memset.p0.i32(ptr align 4 %array, i8 0, i32 16, i1 false)'
         for ty in ('[4 x float]', '<4 x float>'):
