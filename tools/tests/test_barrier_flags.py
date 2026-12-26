@@ -1,45 +1,106 @@
 #!/usr/bin/env python3
-"""Barriers and simd_broadcast_first keep Metal's meaning in the instructions the shim picks. A barrier that forgets a memory and a
-broadcast from an inactive lane both pass spirv-val, so only the instruction itself shows the mistake. test_coherent_device.py has the
-fences; the relaxed one is here.
+"""Check the shim's barrier/scope IR and measure fence removal in Steel GEMM.
 
-  ShimIR     the OpenCL builtin calls clang emits for the shim. Needs CLANG.
-  FrontDoor  the same calls through m2v-compile, read back from the SPIR-V. Needs CLANG, OPT and CLSPV.
-
-None of this is a GPU run. A missing tool skips its layer, or fails it when M2V_REQUIRE_E2E is set.
+The full Nemotron shader is compiled both ways and disassembled. A smaller
+staged tile also runs both variants on software Vulkan against a CPU reference.
+A missing tool skips its layer, or fails it when M2V_REQUIRE_E2E is set.
 """
+import json
 import os
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections import Counter
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 import test_coopmat_epilogue as harness  # noqa: E402
+import test_m2v_run as runner  # noqa: E402
 
 LOCAL, GLOBAL = 1, 2  # CLK_LOCAL_MEM_FENCE, CLK_GLOBAL_MEM_FENCE
 FLAGS = {
     "mem_flags::mem_threadgroup": LOCAL,
     "mem_flags::mem_device": GLOBAL,
     "mem_flags::mem_device | mem_flags::mem_threadgroup": GLOBAL | LOCAL,
-    # never 0: Vulkan rejects an ordered barrier that names no storage class
-    "mem_flags::mem_none": LOCAL,
+    "mem_flags::mem_none": 0,
+    "mem_flags::mem_threadgroup_imageblock": LOCAL,
 }
 
 KERNEL = """#include <metal_stdlib>
 using namespace metal;
 [[kernel]] void barriers(device uint* out [[buffer(0)]], threadgroup uint* tg [[threadgroup(0)]],
                          uint t [[thread_index_in_threadgroup]]) {
+  threadgroup_barrier(mem_flags::mem_none);
   tg[t] = out[t];
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  simdgroup_barrier(mem_flags::mem_none);
   simdgroup_barrier(mem_flags::mem_device);
   if (t & 1) out[t] = simd_broadcast_first(tg[t ^ 1]);
 }
 """
+
+
+NEMOTRON = ROOT / "sweep/mlx-batch/vlmb/nemotron_bm32_steel_linear_nt.metal"
+
+STAGED_TILE = """#include <metal_stdlib>
+using namespace metal;
+[[kernel]] void staged_tile(device const uint* in [[buffer(0)]], device uint* out [[buffer(1)]],
+                            uint lane [[thread_index_in_threadgroup]]) {
+  threadgroup uint a[64];
+  threadgroup uint b[64];
+  uint acc = 0;
+  for (uint k = 0; k < 4; ++k) {
+    threadgroup_barrier(mem_flags::mem_threadgroup); // previous panel's readers have finished
+    a[lane] = in[k * 128 + lane];
+    b[lane] = in[k * 128 + 64 + lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup); // publish both tiles to the whole group
+    simdgroup_barrier(mem_flags::mem_none);
+    const uint av = a[lane ^ 32u];
+    simdgroup_barrier(mem_flags::mem_none);
+    const uint bv = b[lane ^ 1u];
+    simdgroup_barrier(mem_flags::mem_none);
+    acc += av * bv;
+  }
+  threadgroup_barrier(mem_flags::mem_none);
+  out[lane] = acc;
+}
+"""
+
+
+def with_old_fences(source):
+    """Model the old shim for explicit mem_none calls without touching the checked-in Metal."""
+    return source.replace("barrier(mem_flags::mem_none)", "barrier(mem_flags::mem_threadgroup)")
+
+
+def compile_shader(work, source, filename):
+    tools = {env: harness.tool(env, name) for env, name in (
+        ("CLANG", "clang"), ("OPT", "opt"), ("CLSPV", "clspv"),
+        ("SPIRV_VAL", "spirv-val"), ("SPIRV_DIS", "spirv-dis"),
+    )}
+    src = work / "src" / filename
+    src.parent.mkdir(parents=True)
+    src.write_text(source)
+    cmd = [sys.executable, str(ROOT / "tools/m2v-compile"), "--msl", str(src), "--out", str(work / "out"),
+           "--cache", str(work / "cache"), "--json", "--timeout", "180"]
+    r = subprocess.run(cmd, env={**os.environ, **tools}, capture_output=True, text=True, timeout=240, check=False)
+    if r.returncode != 0:
+        raise AssertionError(r.stdout + r.stderr)
+    result = json.loads(r.stdout.strip().splitlines()[-1])
+    subprocess.run([tools["SPIRV_VAL"], "--target-env", "vulkan1.3", result["spv"]], check=True, timeout=30)
+    dis = subprocess.check_output([tools["SPIRV_DIS"], "--no-color", result["spv"]], text=True, timeout=30)
+    return result, dis
+
+
+def control_barriers(text):
+    """(execution scope, memory scope, memory semantics) of each emitted rendezvous."""
+    const = {name: int(value) for name, value in re.findall(r"(%\S+) = OpConstant %\S+ (\d+)\n", text)}
+    const.update(dict.fromkeys(re.findall(r"(%\S+) = OpConstantNull %\S+\n", text), 0))
+    return [tuple(const[a] for a in line.split()) for line in re.findall(r"^ *OpControlBarrier (.*)$", text, re.MULTILINE)]
 
 
 def calls(*statements):
@@ -87,27 +148,64 @@ class ShimIR(unittest.TestCase):
 
 class FrontDoor(unittest.TestCase):
     def test_the_module_has_the_instructions(self):
-        clang, opt, clspv = (harness.tool(*t) for t in (("CLANG", "clang"), ("OPT", "opt"), ("CLSPV", "clspv")))
-        val, dis = harness.tool("SPIRV_VAL", "spirv-val"), harness.tool("SPIRV_DIS", "spirv-dis")
         with tempfile.TemporaryDirectory() as td:
-            src = pathlib.Path(td) / "src" / "barriers.metal"  # m2v-compile hashes the two directories above the kernel
-            src.parent.mkdir()
-            src.write_text(KERNEL)
-            env = dict(os.environ, CLANG=clang, OPT=opt, CLSPV=clspv,
-                       PATH=os.pathsep.join([str(pathlib.Path(val).parent), os.environ["PATH"]]))
-            r = subprocess.run([sys.executable, str(ROOT / "tools/m2v-compile"), "--msl", str(src), "--out", td,
-                                "--cache", str(pathlib.Path(td) / "cache")], env=env, capture_output=True, text=True, timeout=600)
-            spv = pathlib.Path(td) / "barriers.spv"
-            self.assertTrue(spv.exists(), r.stdout + r.stderr)
-            r = subprocess.run([val, "--target-env", "vulkan1.3", str(spv)], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            text = subprocess.run([dis, "--no-color", str(spv)], capture_output=True, text=True, check=True).stdout
-        const = {name: int(value) for name, value in re.findall(r"(%\S+) = OpConstant %\S+ (\d+)\n", text)}
-
-        barriers = [[const[a] for a in line.split()] for line in re.findall(r"^ *OpControlBarrier (.*)$", text, re.M)]
+            _, text = compile_shader(pathlib.Path(td), KERNEL, "barriers.metal")
         # scopes: 2 workgroup, 3 subgroup; semantics: 0x8 acquire-release, 0x40 uniform (device), 0x100 workgroup memory
-        self.assertEqual(barriers, [[2, 2, 0x148], [3, 3, 0x48]])
+        self.assertEqual(control_barriers(text), [(2, 2, 0), (2, 2, 0x148), (3, 3, 0), (3, 3, 0x48)])
         self.assertEqual(text.count(" = OpGroupNonUniformBroadcastFirst "), 1)
+
+    def test_steel_gemm_shader_drops_the_fences_but_not_the_rendezvous(self):
+        source = NEMOTRON.read_text()
+        with tempfile.TemporaryDirectory() as td:
+            work = pathlib.Path(td)
+            _, before = compile_shader(work / "old", with_old_fences(source), NEMOTRON.name)
+            _, after = compile_shader(work / "new", source, NEMOTRON.name)
+        old = Counter(control_barriers(before))
+        new = Counter(control_barriers(after))
+        self.assertGreaterEqual(new[(3, 3, 0)], 3, "the subgroup barriers around the A/B tiles must be present")
+        self.assertGreaterEqual(new[(2, 2, 0)], 2, "the workgroup entry and exit rendezvous must be present")
+        self.assertGreater(new[(2, 2, 0x108)], 0, "actual shared-memory exchange still needs fences")
+        restored = Counter()
+        for (execution, memory, semantics), count in new.items():
+            restored[execution, memory, semantics or 0x108] += count
+        self.assertEqual(old, restored)
+        print(f"Nemotron Steel OpControlBarrier counts (execution scope, memory scope, semantics): "
+              f"before={dict(old)}, after={dict(new)}", flush=True)
+
+    def test_staged_tile_has_bit_exact_vulkan_parity(self):
+        harness.tool("CC", "cc")
+        if not runner.LVP:
+            if os.environ.get("M2V_REQUIRE_E2E"):
+                self.fail("install mesa-vulkan-drivers for the lavapipe parity check")
+            self.skipTest("lavapipe ICD manifest not installed")
+        values = [(i * 11939 + 17) & 0xFFFF for i in range(4 * 128)]
+        expected = [
+            sum(values[k * 128 + (l ^ 32)] * values[k * 128 + 64 + (l ^ 1)] for k in range(4)) & 0xFFFFFFFF
+            for l in range(64)
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            work = pathlib.Path(td)
+            variants = [
+                (variant, *compile_shader(work / variant, source, "tile.metal"))
+                for variant, source in (("before", with_old_fences(STAGED_TILE)), ("after", STAGED_TILE))
+            ]
+            exe = runner.build(td)
+            self.assertIsNotNone(exe, "could not build the Vulkan parity runner")
+            src, init = work / "x", work / "init"
+            src.write_bytes(struct.pack(f"<{len(values)}I", *values))
+            init.write_bytes(b"\xA5" * (64 * 4))
+            env = {**os.environ, "VK_ICD_FILENAMES": str(runner.LVP), "M2V_DEV": "0"}
+            for variant, result, text in variants:
+                with self.subTest(variant=variant):
+                    self.assertIn((3, 3, 0 if variant == "after" else 0x108), control_barriers(text))
+                    out = work / f"{variant}.bin"
+                    r = subprocess.run(
+                        [str(exe), result["spv"], result["name"], "1", "1", "1", "--local", "64", "1", "1",
+                         "--no-timestamps", "--buf", str(src), "--buf", str(init), "--dump", f"1:{out}"],
+                        env=env, text=True, capture_output=True, timeout=30, check=False,
+                    )
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(out.read_bytes(), struct.pack("<64I", *expected))
 
 
 if __name__ == "__main__":
