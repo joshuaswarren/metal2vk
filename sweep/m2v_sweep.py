@@ -65,6 +65,7 @@ import constant_copy
 import host_join
 import packed_gemv_memory
 import spv_coherent
+import spv_subgroup_vote
 
 INC = pathlib.Path(os.environ.get("M2V_INCLUDE", HERE.parent / "include"))  # another shim, to measure a baseline
 CLANG = os.environ.get("CLANG", "clang-19")
@@ -2171,6 +2172,11 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["detail"] = "\n".join(lines[:6])[:600]
         return row, {}, [], m4
     row["spv"] = "ok"
+    if spv_subgroup_vote.FLAG in M2V_DEFS:
+        data, folded, coalesced = spv_subgroup_vote.optimize(spv.read_bytes())
+        if folded or coalesced:
+            spv.write_bytes(data)
+            row["subgroup_votes"] = {"count_folds": folded, "coalesced": coalesced}
     kernel_args = [p for p in params if p.kernel_decl]
     device_coherent = [n for n, p in enumerate(kernel_args) if p.tags.get("coherent") == ["device"]]
     system_coherent = [p.name for p in kernel_args if p.tags.get("coherent") == ["system"]]
@@ -2203,6 +2209,10 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_workgroup_phases import rewrite_file
 
         row["workgroup_phases_fused"] = rewrite_file(spv)
+    if "-DM2V_BATCH_WORKGROUP_ATOMICS" in M2V_DEFS:
+        from spv_workgroup_atomics import rewrite_file
+
+        row["workgroup_atomic_adds_removed"] = rewrite_file(spv)
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"
