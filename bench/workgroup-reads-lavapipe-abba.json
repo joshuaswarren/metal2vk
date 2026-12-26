@@ -1,0 +1,137 @@
+{
+  "scope": "synthetic repeated-read tile on software Vulkan; not physical GPU qualification",
+  "cases": [
+    {
+      "scope": "synthetic read-only Workgroup tile; timestamps on the reported Vulkan implementation",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 32,
+      "local_size": 32,
+      "cpu_affinity": [
+        45
+      ],
+      "lp_num_threads": "1",
+      "forwarded_loads": 144,
+      "dead_chains": 0,
+      "glslang": "Glslang Version: 11:12.0.0",
+      "before": {
+        "function_ops": 713,
+        "loads": 163,
+        "stores": 2,
+        "barriers": 11,
+        "access_chains": 21,
+        "sha256": "5b04e864cfa9747db021d49ea582c91a6a8192243c46d79b1b351873b82a095f",
+        "median_us_per_dispatch": 1411.5895833333334
+      },
+      "after": {
+        "function_ops": 569,
+        "loads": 19,
+        "stores": 2,
+        "barriers": 11,
+        "access_chains": 21,
+        "sha256": "76bd0370969bf10664d026b96b676b1d210d19adffd14dbb57b743211f0d3aef",
+        "median_us_per_dispatch": 428.8645833333333
+      },
+      "oracle_sha256": "11655ca959e25789e1b6a5df53f492db1997a209786e44a040a807b3792bfa8a",
+      "order": "ABBA",
+      "paired_median_speedup": 3.2695836978433688,
+      "paired_speedups": [
+        3.424613732334204,
+        3.2695836978433688,
+        3.1960649090976414,
+        3.2023336075508797,
+        3.324012670515506,
+        3.897526538668394,
+        3.9548399009861464,
+        2.9511860108827723,
+        3.148480525895458
+      ],
+      "pairs_faster": 9
+    },
+    {
+      "scope": "synthetic read-only Workgroup tile; timestamps on the reported Vulkan implementation",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 128,
+      "local_size": 32,
+      "cpu_affinity": [
+        45
+      ],
+      "lp_num_threads": "1",
+      "forwarded_loads": 144,
+      "dead_chains": 0,
+      "glslang": "Glslang Version: 11:12.0.0",
+      "before": {
+        "function_ops": 713,
+        "loads": 163,
+        "stores": 2,
+        "barriers": 11,
+        "access_chains": 21,
+        "sha256": "5b04e864cfa9747db021d49ea582c91a6a8192243c46d79b1b351873b82a095f",
+        "median_us_per_dispatch": 5465.645833333334
+      },
+      "after": {
+        "function_ops": 569,
+        "loads": 19,
+        "stores": 2,
+        "barriers": 11,
+        "access_chains": 21,
+        "sha256": "76bd0370969bf10664d026b96b676b1d210d19adffd14dbb57b743211f0d3aef",
+        "median_us_per_dispatch": 1682.75
+      },
+      "oracle_sha256": "f69b7047c1878e5454827db16da4ab4b1e8ae904b230774185b2f24c4803e33a",
+      "order": "ABBA",
+      "paired_median_speedup": 3.2419319397215767,
+      "paired_speedups": [
+        3.640013411012232,
+        3.2419319397215767,
+        3.205057630839764,
+        3.174262518315889,
+        3.2738978275702677,
+        3.195275857155211,
+        3.992020437649203,
+        3.3869241195169497,
+        3.1225399805545306
+      ],
+      "pairs_faster": 9
+    }
+  ],
+  "raw_abba_rounds": [
+    {"groups":32,"round":1,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":32937.8,"gpu_us":32858.0},{"timestamps":true,"iters":24,"warmup":2,"wall_us":9720.1,"gpu_us":9654.3},{"timestamps":true,"iters":24,"warmup":2,"wall_us":10918.3,"gpu_us":10830.2},{"timestamps":true,"iters":24,"warmup":2,"wall_us":37372.5,"gpu_us":37293.5}]},
+    {"groups":32,"round":2,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":32418.8,"gpu_us":32317.2},{"timestamps":true,"iters":24,"warmup":2,"wall_us":10036.6,"gpu_us":9934.9},{"timestamps":true,"iters":24,"warmup":2,"wall_us":11185.1,"gpu_us":11097.9},{"timestamps":true,"iters":24,"warmup":2,"wall_us":36548.9,"gpu_us":36451.3}]},
+    {"groups":32,"round":3,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":34189.1,"gpu_us":34090.5},{"timestamps":true,"iters":24,"warmup":2,"wall_us":10730.7,"gpu_us":10637.8},{"timestamps":true,"iters":24,"warmup":2,"wall_us":11047.9,"gpu_us":10967.8},{"timestamps":true,"iters":24,"warmup":2,"wall_us":35079.8,"gpu_us":34962.4}]},
+    {"groups":32,"round":4,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":32641.0,"gpu_us":32537.1},{"timestamps":true,"iters":24,"warmup":2,"wall_us":10512.5,"gpu_us":10436.7},{"timestamps":true,"iters":24,"warmup":2,"wall_us":10182.1,"gpu_us":10106.6},{"timestamps":true,"iters":24,"warmup":2,"wall_us":33327.9,"gpu_us":33249.4}]},
+    {"groups":32,"round":5,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":31622.8,"gpu_us":31530.1},{"timestamps":true,"iters":24,"warmup":2,"wall_us":10114.6,"gpu_us":10031.2},{"timestamps":true,"iters":24,"warmup":2,"wall_us":9621.5,"gpu_us":9541.8},{"timestamps":true,"iters":24,"warmup":2,"wall_us":33598.4,"gpu_us":33530.8}]},
+    {"groups":32,"round":6,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":32753.6,"gpu_us":32680.4},{"timestamps":true,"iters":24,"warmup":2,"wall_us":9780.8,"gpu_us":9716.5},{"timestamps":true,"iters":24,"warmup":2,"wall_us":9506.9,"gpu_us":9434.8},{"timestamps":true,"iters":24,"warmup":2,"wall_us":42051.3,"gpu_us":41962.3}]},
+    {"groups":32,"round":7,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":42190.1,"gpu_us":42075.7},{"timestamps":true,"iters":24,"warmup":2,"wall_us":9562.2,"gpu_us":9497.0},{"timestamps":true,"iters":24,"warmup":2,"wall_us":10622.9,"gpu_us":10540.6},{"timestamps":true,"iters":24,"warmup":2,"wall_us":37281.7,"gpu_us":37169.8}]},
+    {"groups":32,"round":8,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":33099.1,"gpu_us":32998.8},{"timestamps":true,"iters":24,"warmup":2,"wall_us":11419.5,"gpu_us":11348.1},{"timestamps":true,"iters":24,"warmup":2,"wall_us":11475.9,"gpu_us":11366.7},{"timestamps":true,"iters":24,"warmup":2,"wall_us":34146.3,"gpu_us":34036.8}]},
+    {"groups":32,"round":9,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":34578.7,"gpu_us":34483.2},{"timestamps":true,"iters":24,"warmup":2,"wall_us":11591.1,"gpu_us":11513.3},{"timestamps":true,"iters":24,"warmup":2,"wall_us":10239.0,"gpu_us":10148.8},{"timestamps":true,"iters":24,"warmup":2,"wall_us":33802.5,"gpu_us":33719.5}]},
+    {"groups":128,"round":1,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":141177.9,"gpu_us":141098.3},{"timestamps":true,"iters":24,"warmup":2,"wall_us":37409.5,"gpu_us":37328.3},{"timestamps":true,"iters":24,"warmup":2,"wall_us":36413.3,"gpu_us":36342.5},{"timestamps":true,"iters":24,"warmup":2,"wall_us":127137.6,"gpu_us":127064.4}]},
+    {"groups":128,"round":2,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":128831.0,"gpu_us":128746.8},{"timestamps":true,"iters":24,"warmup":2,"wall_us":40446.6,"gpu_us":40363.1},{"timestamps":true,"iters":24,"warmup":2,"wall_us":42099.6,"gpu_us":42008.0},{"timestamps":true,"iters":24,"warmup":2,"wall_us":138388.6,"gpu_us":138294.7}]},
+    {"groups":128,"round":3,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":139835.7,"gpu_us":139744.1},{"timestamps":true,"iters":24,"warmup":2,"wall_us":43138.0,"gpu_us":43029.7},{"timestamps":true,"iters":24,"warmup":2,"wall_us":43794.3,"gpu_us":43694.7},{"timestamps":true,"iters":24,"warmup":2,"wall_us":138308.5,"gpu_us":138212.6}]},
+    {"groups":128,"round":4,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":137270.8,"gpu_us":137190.2},{"timestamps":true,"iters":24,"warmup":2,"wall_us":41589.6,"gpu_us":41491.4},{"timestamps":true,"iters":24,"warmup":2,"wall_us":41656.9,"gpu_us":41564.9},{"timestamps":true,"iters":24,"warmup":2,"wall_us":126533.4,"gpu_us":126452.3}]},
+    {"groups":128,"round":5,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":126402.0,"gpu_us":126333.2},{"timestamps":true,"iters":24,"warmup":2,"wall_us":40936.3,"gpu_us":40825.9},{"timestamps":true,"iters":24,"warmup":2,"wall_us":36495.1,"gpu_us":36410.2},{"timestamps":true,"iters":24,"warmup":2,"wall_us":126645.3,"gpu_us":126529.9}]},
+    {"groups":128,"round":6,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":132507.7,"gpu_us":132396.2},{"timestamps":true,"iters":24,"warmup":2,"wall_us":43059.2,"gpu_us":42967.9},{"timestamps":true,"iters":24,"warmup":2,"wall_us":39232.0,"gpu_us":39138.0},{"timestamps":true,"iters":24,"warmup":2,"wall_us":130049.3,"gpu_us":129954.8}]},
+    {"groups":128,"round":7,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":173034.1,"gpu_us":172941.1},{"timestamps":true,"iters":24,"warmup":2,"wall_us":36705.2,"gpu_us":36625.4},{"timestamps":true,"iters":24,"warmup":2,"wall_us":40486.4,"gpu_us":40408.9},{"timestamps":true,"iters":24,"warmup":2,"wall_us":134648.8,"gpu_us":134581.4}]},
+    {"groups":128,"round":8,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":123087.3,"gpu_us":122998.5},{"timestamps":true,"iters":24,"warmup":2,"wall_us":35763.2,"gpu_us":35673.9},{"timestamps":true,"iters":24,"warmup":2,"wall_us":38137.4,"gpu_us":38032.8},{"timestamps":true,"iters":24,"warmup":2,"wall_us":126726.2,"gpu_us":126640.5}]},
+    {"groups":128,"round":9,"arms":[{"timestamps":true,"iters":24,"warmup":2,"wall_us":133676.8,"gpu_us":133597.9},{"timestamps":true,"iters":24,"warmup":2,"wall_us":40371.8,"gpu_us":40278.3},{"timestamps":true,"iters":24,"warmup":2,"wall_us":43326.8,"gpu_us":43237.3},{"timestamps":true,"iters":24,"warmup":2,"wall_us":127256.1,"gpu_us":127182.9}]}
+  ]
+}

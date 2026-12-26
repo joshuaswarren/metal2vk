@@ -2216,6 +2216,11 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_insert import rewrite_file
 
         row["packed_field_joins"] = rewrite_file(spv)
+    if "-DM2V_FORWARD_WORKGROUP_READS" in M2V_DEFS:
+        from spv_workgroup_reads import rewrite_file
+
+        loads, chains = rewrite_file(spv)
+        row["workgroup_read_forwarding"] = {"loads": loads, "chains": chains}
     if "-DM2V_BATCH_WORKGROUP_ATOMICS" in M2V_DEFS:
         from spv_workgroup_atomics import rewrite_file
 

@@ -97,6 +97,13 @@ for c in $CASES; do
       fi ;;
   esac
   case " ${M2V_DEFS:-} " in
+    *" -DM2V_FORWARD_WORKGROUP_READS "*)
+      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_workgroup_reads.py" "$OUT/$c.spv"; then
+        rm -f "$OUT/$c.spv"
+        continue
+      fi ;;
+  esac
+  case " ${M2V_DEFS:-} " in
     *" -DM2V_BATCH_WORKGROUP_ATOMICS "*)
       if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_workgroup_atomics.py" "$OUT/$c.spv"; then
         rm -f "$OUT/$c.spv"
