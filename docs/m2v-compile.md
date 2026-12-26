@@ -98,6 +98,17 @@ other lanes undefined; unlike the portable shim, the opt-in path does not substi
 value. Descending-offset GEMV reductions that only store lane zero's result meet this condition for
 full subgroups. The recipe does not change the kernel's required subgroup size.
 
+### Shared-word subgroup votes (opt-in)
+
+Set `M2V_DEFS=-DM2V_SUBGROUP_VOTE_FOLD` to combine multiple same-block tests
+of subgroup bit presence on a shared `uint32` word into one `BitwiseOr Reduce`.
+It recognizes direct `Any` and equivalent Boolean ballot-count or integer-sum
+queries. The pass only uses capabilities already declared by the module; it
+leaves isolated counts unchanged and does not cross a barrier, call, or block.
+The recipe is off by default. See the [matched Vulkan software receipt](../bench/subgroup-vote-lavapipe-abba.json)
+for the integer oracle, instruction counts and lavapipe ABBA; physical GPU timing
+is not covered by that receipt.
+
 ## Outputs
 
 A successful invocation writes two files. It does not clear previous outputs or unrelated files from DIR:
@@ -307,6 +318,18 @@ The fingerprint does not follow header symlinks.
 A compiler can read an external header through a symlink without hashing its contents.
 Changing that target can therefore leave a stale cache hit.
 Keep headers as regular files within the hashed roots, or use a fresh cache after external header changes.
+
+## Workgroup atomic batching (opt-in)
+
+`M2V_DEFS=-DM2V_BATCH_WORKGROUP_ATOMICS` merges unused, relaxed `uint` atomic
+adds on an unaliased workgroup scalar in a straight-line phase bracketed by
+workgroup AcquireRelease barriers. It preserves the modular sum and leaves
+both barriers untouched. A read, used atomic result, alias, or non-relaxed
+access prevents batching that accumulator.
+
+See the [lavapipe ABBA receipt](../bench/workgroup-atomics-lavapipe-abba.json)
+and `bench/workgroup_atomics_abba.py` for matched counts, parity, and timing
+of a synthetic accumulator, not physical GPU or model throughput.
 
 ## Tests
 

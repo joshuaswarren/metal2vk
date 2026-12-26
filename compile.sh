@@ -52,6 +52,9 @@ for c in $CASES; do
   # scoped-alias metadata (and the noalias.scope.decl calls that carry its domains) is in a form the LLVM inside clspv rejects; it is
   # only an optimisation hint
   sed -i -E 's/, !(alias\.scope|noalias) ![0-9]+//g; /llvm\.experimental\.noalias\.scope\.decl/d' "$OUT/$c.ll"
+  if [ -z "${M2V_KEEP_BARRIERS:-}" ]; then
+    python3 "$H/sweep/coalesce_barriers.py" "$OUT/$c.ll" || exit 1
+  fi
   # the shim's bfloat is a real __bf16 on clang 20+; clspv rejects that LLVM type, so retype it to i16 first (no-op otherwise)
   grep -qE '(^|[^A-Za-z0-9_.])bfloat\b' "$OUT/$c.ll" && python3 "$H/sweep/bfloat_to_i16.py" "$OUT/$c.ll"
   # an overflow check on a widened product, and a threadgroup array of bfloat vectors addressed by element (no-ops otherwise)
@@ -80,6 +83,11 @@ for c in $CASES; do
   # a pointer pass that gave up leaves a half rewritten module that clspv still compiles into wrong code: keep no SPIR-V.
   # M2V-GIVEUP marks every give-up/skip path of the pointer-bitcast pass; a module that hit one is not provably correct.
   if grep -qE "did not converge|M2V-GIVEUP:" "$OUT/$c.clspv.log"; then echo "clspv pointer pass gave up for $c: the module would be miscompiled, no SPIR-V kept"; rm -f "$OUT/$c.spv"; fi
+  if [ -s "$OUT/$c.spv" ]; then
+    case " ${M2V_DEFS:-} " in
+      *" -DM2V_SUBGROUP_VOTE_FOLD "*) python3 "$H/sweep/spv_subgroup_vote.py" "$OUT/$c.spv" ;;
+    esac
+  fi
   case " ${M2V_DEFS:-} " in
     *" -DM2V_PACKED_FIELD_INSERT "*)
       if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_insert.py" "$OUT/$c.spv"; then
@@ -90,6 +98,11 @@ for c in $CASES; do
   case " ${M2V_DEFS:-} " in
     *" -DM2V_PACKED_SUBGROUP_RELAY "*)
       if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_packed_relay.py" "$OUT/$c.spv"; then
+        rm -f "$OUT/$c.spv"
+        continue
+      fi ;;
+    *" -DM2V_BATCH_WORKGROUP_ATOMICS "*)
+      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_workgroup_atomics.py" "$OUT/$c.spv"; then
         rm -f "$OUT/$c.spv"
         continue
       fi ;;

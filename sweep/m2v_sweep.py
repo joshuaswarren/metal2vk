@@ -63,7 +63,9 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))   # host_join and spv_coherent sit beside this file, whichever way this module was loaded
 import constant_copy
 import host_join
+import packed_gemv_memory
 import spv_coherent
+import spv_subgroup_vote
 
 INC = pathlib.Path(os.environ.get("M2V_INCLUDE", HERE.parent / "include"))  # another shim, to measure a baseline
 CLANG = os.environ.get("CLANG", "clang-19")
@@ -1996,6 +1998,12 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     txt = re.sub(r", !(alias\.scope|noalias) ![0-9]+", "", txt)
     txt = re.sub(r"^\s*(?:tail |musttail |notail )?call void @llvm\.experimental\.noalias\.scope\.decl\(.*\)\s*$", "", txt, flags=re.M)
     txt = bool_constant_storage(txt)
+    if not os.environ.get("M2V_KEEP_BARRIERS"):
+        from coalesce_barriers import rewrite
+
+        txt, removed = rewrite(txt)
+        if removed:
+            row["barriers_removed"] = removed
     ll.write_text(txt)
     # the shim's bfloat is a real __bf16 on clang 20+; clspv rejects that LLVM type, so retype it to i16 first (no-op otherwise)
     if re.search(r"(?<![\w.])bfloat\b", txt):
@@ -2102,6 +2110,23 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             row["primary"] = row["features"][0]
             return row, {}, [], m4
         txt = ll.read_text()
+    # Prove the packed view before strength reduction can replace scaled
+    # indices with new induction variables. LICM handles aliasing and loop entry.
+    if ("-DM2V_PACKED_GEMV" in (*M2V_DEFS, *defs) and not psb_case(tag)
+            and not any(p.tags.get("coherent") for p in params if p.kernel_decl)):
+        packed, loads, stores = packed_gemv_memory.coalesce(txt)
+        if loads or stores:
+            ll.write_text(packed)
+            cleaned = ll.with_suffix(".packed.ll")
+            rc, out, _ = sh([OPT, "-passes=" + packed_gemv_memory.CLEANUP_PASSES, "-S", str(ll), "-o", str(cleaned)])
+            if rc or not cleaned.exists():
+                row["ir"] = "FAIL"
+                row["error"] = (out.strip().splitlines() or ["packed GEMV LICM failed"])[0][:140]
+                row["features"] = ["packed-gemv:" + norm_msg(row["error"])]
+                row["primary"] = row["features"][0]
+                return row, {}, [], m4
+            cleaned.replace(ll)
+            row["packed_gemv"] = {"vector_loads": loads, "vector_stores": stores}
     # induction-variable strength reduction + redundant-phi folding: iv*factor muls become
     # one add per iteration and trivial phis collapse — fewer ALU ops in GEMM inner loops
     # for clspv to emit (no-op when the module has no canonical recurrences)
@@ -2147,6 +2172,11 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["detail"] = "\n".join(lines[:6])[:600]
         return row, {}, [], m4
     row["spv"] = "ok"
+    if spv_subgroup_vote.FLAG in M2V_DEFS:
+        data, folded, coalesced = spv_subgroup_vote.optimize(spv.read_bytes())
+        if folded or coalesced:
+            spv.write_bytes(data)
+            row["subgroup_votes"] = {"count_folds": folded, "coalesced": coalesced}
     kernel_args = [p for p in params if p.kernel_decl]
     device_coherent = [n for n, p in enumerate(kernel_args) if p.tags.get("coherent") == ["device"]]
     system_coherent = [p.name for p in kernel_args if p.tags.get("coherent") == ["system"]]
@@ -2179,6 +2209,10 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_packed_relay import rewrite_file
 
         row["packed_subgroup_relays"] = rewrite_file(spv)
+    if "-DM2V_BATCH_WORKGROUP_ATOMICS" in M2V_DEFS:
+        from spv_workgroup_atomics import rewrite_file
+
+        row["workgroup_atomic_adds_removed"] = rewrite_file(spv)
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"
