@@ -143,6 +143,23 @@ def verify(ll, name):
         if '%"' + 'struct.metal::simdgroup_matrix" = type {' in txt:
             print("FAIL dynamic_struct_array: the wrapper type was not flattened")
             return False
+    if name == "dead_alloca":
+        code = "\n".join(ln.split(";")[0] for ln in txt.splitlines())
+        if "alloca [4 x float]" in code or "addrspacecast" in code or "%tmp" in code or "%g" in code:
+            print("FAIL dead_alloca: the dead slot, its cone or the generic round trip survived")
+            return False
+        if "call void @llvm.lifetime" in code or "call void @llvm.memset" in code:
+            print("FAIL dead_alloca: a marker or mem-write call on the dead slot survived")
+            return False
+        if "%live" not in code or "%v = load" not in code:
+            print("FAIL dead_alloca: the slot a load reads was removed")
+            return False
+        if code.count("alloca") != 1 or "fadd" in code:
+            print("FAIL dead_alloca: expected exactly %live left and no dead operand chain")
+            return False
+        if "ptr addrspace(1) %buf" not in code:
+            print("FAIL dead_alloca: the folded store did not land on the original pointer")
+            return False
     if name == "iv_strength":
         code = "\n".join(ln.split(";")[0] for ln in txt.splitlines())
         if "mul i32 %i" in code or "%off.a" in code or "%off.b" in code or "%out" in code:
@@ -388,6 +405,7 @@ CASES = {
     "ptr_select_loops.ll": [],   # structure of the branches apply-producer-ptr-select.py adds
     "pointer_phi_to_index.ll": ["pointer_phi_to_index.py"],
     "pointer_phi_skip.ll": ["pointer_phi_to_index.py"],
+    "dead_alloca.ll": ["dead_alloca.py"],
     "iv_strength.ll": ["iv_strength.py"],
 }
 

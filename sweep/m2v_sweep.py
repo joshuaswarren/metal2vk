@@ -2137,6 +2137,18 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["features"] = ["ivs:" + norm_msg(row["error"])]
         row["primary"] = row["features"][0]
         return row, {}, [], m4
+    # dead stack slots and generic-AS cast round trips clang -O0 left behind: dead OpVariable
+    # footprint and pointer casts clspv still emits (the pointer passes also walk fewer nodes).
+    # Runs last of the text passes so it collects whatever the rewrites above leave (no-op otherwise)
+    rc, out, _ = sh([sys.executable, str(HERE / "dead_alloca.py"), str(ll)])
+    if rc != 0:
+        row["ir"] = "FAIL"
+        row["error"] = (out.strip().splitlines() or ["dead_alloca failed"])[-1][:140]
+        row["features"] = ["dal:" + norm_msg(row["error"])]
+        row["primary"] = row["features"][0]
+        return row, {}, [], m4
+        row["primary"] = row["features"][0]
+        return row, {}, [], m4
     spv = d / "spv" / (tag + ".spv")
     spv.parent.mkdir(parents=True, exist_ok=True)
     psb = psb_case(tag)

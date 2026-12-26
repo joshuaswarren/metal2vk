@@ -61,6 +61,8 @@ jobs:
         run: python3 -m unittest discover -s sweep/tests -p test_constant_copy.py -v
       - name: struct-pointer hoist pass tests
         run: python3 -m unittest discover -s sweep/tests -p test_hoist_struct_ptr_args.py -v
+      - name: Dead alloca pass tests
+        run: python3 -m unittest discover -s sweep/tests -p test_dead_alloca.py -v
       - name: Threadgroup vector-to-scalar pass tests
         run: python3 -m unittest discover -s sweep/tests -p test_threadgroup_vectors_to_scalars.py -v
       - name: PSB pointer-to-int layout tests
