@@ -86,6 +86,18 @@ other lanes undefined; unlike the portable shim, the opt-in path does not substi
 value. Descending-offset GEMV reductions that only store lane zero's result meet this condition for
 full subgroups. The recipe does not change the kernel's required subgroup size.
 
+## Independent Workgroup phases (opt-in)
+
+Set `M2V_DEFS=-DM2V_FUSE_WORKGROUP_PHASES` to run a SPIR-V pass that schedules ready
+Workgroup tile stores before an existing fence when those stores access independent,
+non-escaping allocations. The pass leaves the producer and closing fences in place
+and only rewrites straight-line runs where it can remove at least two full Workgroup
+barriers. The default recipe is unchanged.
+
+The [ABBA receipt](../bench/workgroup-phases-lavapipe-abba.json) records counts, bit
+parity against a CPU reference, and Vulkan timestamps for synthetic multi-tile shaders
+on Mesa lavapipe. It does not measure Apple Silicon or RADV hardware.
+
 ### Shared-word subgroup votes (opt-in)
 
 Set `M2V_DEFS=-DM2V_SUBGROUP_VOTE_FOLD` to combine multiple same-block tests
