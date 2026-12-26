@@ -137,7 +137,7 @@ static void* readf(const char* p, size_t* n) {  // the whole file; pipes too, wh
   fclose(f); return b;
 }
 
-// SPIR-V capability -> the device feature it needs. which: 0 core, 1 Vulkan 1.1, 2 Vulkan 1.2, 3 cooperative matrix.
+// SPIR-V capability -> device feature: 0 core, 1/2/3 Vulkan 1.1/1.2/1.3, 4 cooperative matrix.
 // One capability can need several rows (VariablePointers needs both). A capability not listed here is exit 5.
 typedef struct { uint32_t cap; int which; size_t off; const char* name; } CapFeature;
 #define CF(c, w, T, f) { c, w, offsetof(T, f), #f }
@@ -156,7 +156,9 @@ static const CapFeature CAPS[] = {
   CF(5345, 2, VkPhysicalDeviceVulkan12Features, vulkanMemoryModel),
   CF(5346, 2, VkPhysicalDeviceVulkan12Features, vulkanMemoryModel), CF(5346, 2, VkPhysicalDeviceVulkan12Features, vulkanMemoryModelDeviceScope),
   CF(5347, 2, VkPhysicalDeviceVulkan12Features, bufferDeviceAddress),
-  CF(6022, 3, VkPhysicalDeviceCooperativeMatrixFeaturesKHR, cooperativeMatrix),
+  CF(6018, 3, VkPhysicalDeviceVulkan13Features, shaderIntegerDotProduct),  // DotProductInput4x8BitPacked
+  CF(6019, 3, VkPhysicalDeviceVulkan13Features, shaderIntegerDotProduct),  // DotProduct
+  CF(6022, 4, VkPhysicalDeviceCooperativeMatrixFeaturesKHR, cooperativeMatrix),
 };
 // GroupNonUniform (61) .. GroupNonUniformQuad (68) need a subgroup operation bit, not a feature.
 static const VkSubgroupFeatureFlags SUBGROUP_OPS[8] = { VK_SUBGROUP_FEATURE_BASIC_BIT, VK_SUBGROUP_FEATURE_VOTE_BIT,
@@ -309,14 +311,15 @@ int main(int argc, char** argv) {
   VkExtensionProperties* ep = malloc((ne ? ne : 1) * sizeof *ep); vkEnumerateDeviceExtensionProperties(ph, 0, &ne, ep);
   int have_cm = 0; for (uint32_t i = 0; i < ne; i++) have_cm |= !strcmp(ep[i].extensionName, "VK_KHR_cooperative_matrix");
   VkPhysicalDeviceCooperativeMatrixFeaturesKHR hcm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
-  VkPhysicalDeviceVulkan12Features h12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, have_cm ? &hcm : 0 };
+  VkPhysicalDeviceVulkan13Features h13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, have_cm ? &hcm : 0 };
+  VkPhysicalDeviceVulkan12Features h12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &h13 };
   VkPhysicalDeviceVulkan11Features h11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &h12 };
   VkPhysicalDeviceFeatures2 h2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &h11 };
   // enable everything the device offers (shaderFloat16, 16-bit storage, variable pointers ...): clspv does not
   // declare every capability its types need (8-bit StorageBuffer members without StorageBuffer8BitAccess), so the
   // declared capabilities are a floor to check, not the set to enable
   vkGetPhysicalDeviceFeatures2(ph, &h2);
-  char* have_f[3] = { (char*)&h2.features, (char*)&h11, (char*)&h12 }; size_t fl = 0;
+  char* have_f[] = { (char*)&h2.features, (char*)&h11, (char*)&h12, (char*)&h13, (char*)&hcm }; size_t fl = 0;
   for (int c = 0; c < mod.ncaps; c++) {
     uint32_t cap = mod.caps[c]; int known = cap == 1;  // Shader: core
     if (cap >= 61 && cap <= 68) {
@@ -327,7 +330,7 @@ int main(int argc, char** argv) {
     for (size_t k = 0; k < sizeof CAPS / sizeof *CAPS; k++) {
       if (CAPS[k].cap != cap) continue;
       known = 1;
-      VkBool32 have = CAPS[k].which == 3 ? hcm.cooperativeMatrix : *(VkBool32*)(have_f[CAPS[k].which] + CAPS[k].off);
+      VkBool32 have = *(VkBool32*)(have_f[CAPS[k].which] + CAPS[k].off);
       if (!have) failf("unsupported", 5, "module needs device feature %s (SPIR-V capability %u)", CAPS[k].name, cap);
       char q[64]; snprintf(q, sizeof q, "\"%s\"", CAPS[k].name);  // quoted: variablePointers is inside variablePointersStorageBuffer
       if (!strstr(R.features, q) && fl + strlen(q) + 2 < sizeof R.features) fl += sprintf(R.features + fl, "%s%s", fl ? "," : "", q);
@@ -343,7 +346,7 @@ int main(int argc, char** argv) {
   if (R.timestamps && !qp[qf].timestampValidBits) failf("unsupported", 5, "the compute queue has no timestamps; pass --no-timestamps");
   const char* exts[1] = { "VK_KHR_cooperative_matrix" };
   fprintf(stderr, "cooperativeMatrix feature: %d\n", (int)hcm.cooperativeMatrix);
-  if (!hcm.cooperativeMatrix) h12.pNext = 0;  // chain the struct only when its extension is enabled
+  if (!hcm.cooperativeMatrix) h13.pNext = 0;  // chain the struct only when its extension is enabled
   VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &h2, 0, 1, &qi, 0, 0, hcm.cooperativeMatrix ? 1u : 0u, hcm.cooperativeMatrix ? exts : 0 };
   VkDevice dev; CK(vkCreateDevice(ph, &dci, 0, &dev));
   VkQueue q; vkGetDeviceQueue(dev, qi.queueFamilyIndex, 0, &q);

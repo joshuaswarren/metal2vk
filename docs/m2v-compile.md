@@ -97,6 +97,19 @@ The recipe is off by default. See the [matched Vulkan software receipt](../bench
 for the integer oracle, instruction counts and lavapipe ABBA; physical GPU timing
 is not covered by that receipt.
 
+### Packed signed Q8 dot products (opt-in)
+
+Set `M2V_DEFS=-DM2V_PACKED_Q8_DOT` to replace four signed byte products and
+their sum with one packed `OpSDot`. Both inputs must be packed 32-bit words;
+the pass recognizes signed extracts and arithmetic-shift sign extension.
+FP32 scaling and accumulation outside the integer dot are unchanged.
+
+Enable `shaderIntegerDotProduct` on the Vulkan device. Prefer devices reporting
+`integerDotProduct4x8BitPackedSignedAccelerated`: the [matched dispatch
+results](../bench/packed-q8-dot-abba.json) show gains on NVIDIA GB10 and a
+regression at the larger tested shape on lavapipe. These are Q8×Q8 kernel
+measurements, not end-to-end inference rates.
+
 ## Outputs
 
 A successful invocation writes two files. It does not clear previous outputs or unrelated files from DIR:

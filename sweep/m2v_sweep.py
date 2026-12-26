@@ -2220,6 +2220,19 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_workgroup_atomics import rewrite_file
 
         row["workgroup_atomic_adds_removed"] = rewrite_file(spv)
+    if "-DM2V_PACKED_Q8_DOT" in M2V_DEFS:
+        from spv_packed_q8_dot import RewriteError, rewrite as packed_q8_dot
+
+        try:
+            row.update(packed_q8_dot(spv))
+        except (RewriteError, OSError) as e:
+            spv.unlink(missing_ok=True)
+            row["val"] = "FAIL"
+            row["error"] = norm_msg(str(e).splitlines()[0])
+            row["features"] = ["packed-q8-dot:" + row["error"]]
+            row["primary"] = row["features"][0]
+            row["detail"] = str(e)[:400]
+            return row, {}, [], m4
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"
