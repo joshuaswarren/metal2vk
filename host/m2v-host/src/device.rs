@@ -1,8 +1,14 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "test-hooks")]
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Weak};
 
 use ash::vk;
 
 use crate::addrmap::AddressMap;
+use crate::pipeline::{LayoutCache, OwnedShaderModule, PipelineKey, PipelineRetention};
 use crate::{Buffer, Error, Event, Library, Pipeline, Queue, Result};
 
 /// Everything shared between handles. `Device` is the public wrapper.
@@ -43,6 +49,27 @@ pub struct DeviceInner {
     pub(crate) map: Arc<AddressMap>,
     /// Exact-size free list of released dedicated buffers; see `BufferPool`.
     pub(crate) buffer_pool: parking_lot::Mutex<crate::buffer::BufferPool>,
+    /// Driver-level Vulkan pipeline cache passed to every vkCreateComputePipelines.
+    pub(crate) vk_pipeline_cache: vk::PipelineCache,
+    /// Optional disk path from `M2V_PIPELINE_CACHE` for cross-process persistence.
+    pub(crate) pipeline_cache_path: Option<PathBuf>,
+    /// True once at least one pipeline compiled into `vk_pipeline_cache`.
+    pub(crate) pipeline_cache_dirty: AtomicBool,
+    /// Shared immutable descriptor-set and pipeline layouts; destroyed on drop.
+    pub(crate) layouts: parking_lot::Mutex<LayoutCache>,
+    /// Live shared `VkShaderModule` handles keyed by `(library.id, offset, len)`.
+    pub(crate) shader_modules: parking_lot::Mutex<HashMap<(u64, u64, u64), Weak<OwnedShaderModule>>>,
+    /// Live compiled pipelines keyed by canonical `(library, name, constants, threadgroup)`.
+    /// Weak values prevent `DeviceInner` <-> `PipelineInner` reference cycles.
+    pub(crate) pipelines: parking_lot::Mutex<HashMap<PipelineKey, Weak<Pipeline>>>,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) pipeline_compiles: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) pipeline_cache_hits: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) shader_module_creates: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) pipeline_layout_creates: AtomicU64,
 }
 
 impl Drop for DeviceInner {
@@ -56,6 +83,68 @@ impl Drop for DeviceInner {
                 self.device.free_memory(p.memory, None);
             }
         }
+        unsafe {
+            self.layouts.get_mut().destroy_all(&self.device);
+        }
+        if let Some(ref path) = self.pipeline_cache_path {
+            if self.pipeline_cache_dirty.load(Ordering::Relaxed) {
+                if let Ok(data) = unsafe { self.device.get_pipeline_cache_data(self.vk_pipeline_cache) } {
+                    if !data.is_empty() {
+                        save_pipeline_cache_atomic(path, &data);
+                    }
+                }
+            }
+        }
+        unsafe { self.device.destroy_pipeline_cache(self.vk_pipeline_cache, None) };
+    }
+}
+
+fn pipeline_cache_path_from_env() -> Option<PathBuf> {
+    let raw = std::env::var_os("M2V_PIPELINE_CACHE")?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+unsafe fn create_vk_pipeline_cache(
+    device: &ash::Device,
+    path: Option<&PathBuf>,
+) -> Result<vk::PipelineCache> {
+    if let Some(p) = path {
+        if let Ok(initial) = std::fs::read(p) {
+            if !initial.is_empty() {
+                let info = vk::PipelineCacheCreateInfo::default().initial_data(&initial);
+                if let Ok(cache) = device.create_pipeline_cache(&info, None) {
+                    return Ok(cache);
+                }
+            }
+        }
+    }
+    Ok(device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?)
+}
+
+fn save_pipeline_cache_atomic(path: &PathBuf, data: &[u8]) {
+    use std::sync::atomic::AtomicU64;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = PathBuf::from(tmp);
+    if std::fs::write(&tmp, data).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -142,6 +231,10 @@ pub struct Device {
     /// Physical device name; queried lazily, once.
     name_str: std::sync::OnceLock<String>,
     policy: crate::Policy,
+    /// Bounded strong retention ring for recently created pipelines. Lives on
+    /// the outer `Device` so dropping `Device` releases every retained pipeline
+    /// before `DeviceInner::drop` runs (no `Arc` cycle).
+    recent_pipelines: parking_lot::Mutex<PipelineRetention<Pipeline>>,
 }
 
 impl Device {
@@ -370,6 +463,8 @@ impl Device {
             .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         let external_memory_fd = has_external_memory_fd
             .then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+        let pipeline_cache_path = pipeline_cache_path_from_env();
+        let vk_pipeline_cache = create_vk_pipeline_cache(&device, pipeline_cache_path.as_ref())?;
         let inner = Arc::new(DeviceInner {
             _entry: entry,
             debug_utils,
@@ -407,8 +502,29 @@ impl Device {
             buffer_pool: parking_lot::Mutex::new(crate::buffer::BufferPool::new(
                 (props2.properties.limits.max_memory_allocation_count / 4).max(1) as u64,
             )),
+            vk_pipeline_cache,
+            pipeline_cache_path,
+            pipeline_cache_dirty: AtomicBool::new(false),
+            layouts: parking_lot::Mutex::new(LayoutCache::new()),
+            shader_modules: parking_lot::Mutex::new(HashMap::new()),
+            pipelines: parking_lot::Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-hooks")]
+            pipeline_compiles: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            pipeline_cache_hits: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            shader_module_creates: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            pipeline_layout_creates: AtomicU64::new(0),
         });
-        Ok(Arc::new(Device { inner, name_str: std::sync::OnceLock::new(), policy: crate::Policy::from_env()? }))
+        Ok(Arc::new(Device {
+            inner,
+            name_str: std::sync::OnceLock::new(),
+            policy: crate::Policy::from_env()?,
+            recent_pipelines: parking_lot::Mutex::new(PipelineRetention::new(
+                PipelineRetention::<Pipeline>::DEFAULT_CAP,
+            )),
+        }))
     }
 
     /// Kernel routing policy of this device (gate table from `M2V_POLICY_FILE`, fallbacks, first-use checks).
@@ -502,12 +618,44 @@ impl Device {
         // pipeline. A fallback route is an error here; callers that want the fallback ask `route_kernel` first.
         match self.route_kernel(library, name)? {
             crate::Route::Translated | crate::Route::TranslatedChecked { .. } => {
-                Pipeline::create(self.inner(), library, name, constants, &[])
+                let pipeline = Pipeline::create(self.inner(), library, name, constants, &[])?;
+                // Drop any evicted handle outside the lock.
+                let evicted = self.recent_pipelines.lock().retain(&pipeline);
+                drop(evicted);
+                Ok(pipeline)
             }
             crate::Route::Fallback(fb) => Err(Error::Refused(format!(
                 "kernel '{name}' is routed to fallback {fb:?}; dispatch the fallback, no translated pipeline is created"
             ))),
         }
+    }
+
+    /// Number of actual `vkCreateComputePipelines` driver calls on this device.
+    /// Compiled only with `--features test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    pub fn pipeline_compiles(&self) -> u64 {
+        self.inner.pipeline_compiles.load(Ordering::Relaxed)
+    }
+
+    /// Number of device-level pipeline cache hits (avoiding driver compiles).
+    /// Compiled only with `--features test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    pub fn pipeline_cache_hits(&self) -> u64 {
+        self.inner.pipeline_cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Number of `vkCreateShaderModule` calls on this device.
+    /// Compiled only with `--features test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    pub fn shader_module_creates(&self) -> u64 {
+        self.inner.shader_module_creates.load(Ordering::Relaxed)
+    }
+
+    /// Number of `vkCreatePipelineLayout` calls on this device.
+    /// Compiled only with `--features test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    pub fn pipeline_layout_creates(&self) -> u64 {
+        self.inner.pipeline_layout_creates.load(Ordering::Relaxed)
     }
 
     pub fn create_queue(&self) -> Result<Arc<Queue>> {
