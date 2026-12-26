@@ -171,7 +171,8 @@ class Pass(unittest.TestCase):
                     capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("never negative" if argv[0].startswith("-") else "whole number", result.stderr)
+                negative = any(a.lstrip().startswith("-") and a[1:].lstrip("-").isdigit() for a in argv)
+                self.assertIn("never negative" if negative else "whole number", result.stderr)
             self.assertEqual(path.read_bytes(), data)
 
     def test_an_argument_that_is_not_a_storage_buffer_is_refused(self):
