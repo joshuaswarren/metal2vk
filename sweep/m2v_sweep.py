@@ -68,6 +68,7 @@ import packed_gemv_memory
 import spv_bitfields
 import spv_coherent
 import spv_subgroup_vote
+import widened_fp16_fma
 
 INC = pathlib.Path(os.environ.get("M2V_INCLUDE", HERE.parent / "include"))  # another shim, to measure a baseline
 CLANG = os.environ.get("CLANG", "clang-19")
@@ -2006,6 +2007,19 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             return row, {}, [], m4
         optimized.replace(ll)
         txt = ll.read_text()
+    if "-DM2V_WIDENED_FP16_FMA" in M2V_DEFS:
+        rewritten, count = widened_fp16_fma.fold(txt)
+        if count:
+            ll.write_text(rewritten)
+            rc, out, _ = sh([OPT, "-passes=function(dce),verify", "-S", str(ll), "-o", str(ll)])
+            if rc != 0:
+                row["ir"] = "FAIL"
+                row["error"] = (out.strip().splitlines() or ["wide FP16 FMA verification failed"])[-1][:140]
+                row["features"] = ["wide_fp16_fma:" + norm_msg(row["error"])]
+                row["primary"] = row["features"][0]
+                return row, {}, [], m4
+            txt = ll.read_text()
+        row["widened_fp16_fmas"] = count
     row["ir"] = "ok"
     if not use_spv:
         return row, {}, [], m4
