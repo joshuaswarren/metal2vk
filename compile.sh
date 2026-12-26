@@ -87,6 +87,13 @@ for c in $CASES; do
         continue
       fi ;;
   esac
+  case " ${M2V_DEFS:-} " in
+    *" -DM2V_PACKED_SUBGROUP_RELAY "*)
+      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_packed_relay.py" "$OUT/$c.spv"; then
+        rm -f "$OUT/$c.spv"
+        continue
+      fi ;;
+  esac
   [ -s "$OUT/$c.spv" ] && { spirv-val --target-env vulkan1.3 "$OUT/$c.spv" 2>&1 | head -5; echo "spirv-val rc=${PIPESTATUS[0]} size=$(stat -c %s "$OUT/$c.spv")"; }
   # clspv drops unused arguments, so bindings and push offsets differ per module: write the reflection next to the module
   [ -s "$OUT/$c.spv" ] && python3 "$H/m2v-reflect.py" "$OUT/$c.spv" > "$OUT/$c.json" 2> /dev/null

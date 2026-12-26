@@ -74,6 +74,18 @@ argument beats an inherited `M2V_NATIVE_BUILTINS`; with no argument the variable
 An empty argument is rejected; only an unset or empty variable means `none`. Adding the field changed every cache key
 once, including the default recipe's: entries from an older `m2v-compile` are misses, not wrong hits.
 
+### Packed subgroup relay (opt-in)
+
+Use `M2V_DEFS=-DM2V_PACKED_SUBGROUP_RELAY` when a shader shuffles both 16-bit
+halves of a packed `uint` from the same subgroup lane. The compiler can relay
+the original word once and unpack it locally, including when the halfwords
+carry FP16 or BF16 payloads. It does not move memory operations, combine
+intra-invocation vector shuffles, or add a Vulkan capability.
+
+See the [matched software Vulkan receipt](../bench/packed-relay-lavapipe-abba.json)
+and `bench/packed_relay_abba.py`. Physical GPU throughput is not inferred from
+the lavapipe timings. The pass is off by default.
+
 ### Native relative subgroup shuffles (opt-in)
 
 For devices with compute subgroups and `VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT`, set

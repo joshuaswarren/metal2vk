@@ -2175,6 +2175,10 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_insert import rewrite_file
 
         row["packed_field_joins"] = rewrite_file(spv)
+    if "-DM2V_PACKED_SUBGROUP_RELAY" in M2V_DEFS:
+        from spv_packed_relay import rewrite_file
+
+        row["packed_subgroup_relays"] = rewrite_file(spv)
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"
