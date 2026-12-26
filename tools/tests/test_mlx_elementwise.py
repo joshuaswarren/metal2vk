@@ -354,6 +354,64 @@ class Shim(HostRun):
                     self.assertNotIn(" FAbs ", spv_txt)
                     self.assertNotIn("OpSelect", spv_txt)
 
+    def test_bfloat_classify_and_relu_lower_to_i16_without_float_widen_or_narrow(self):
+        """bfloat isnan/isinf/isfinite and ReLU (x > 0 ? x : 0) match NumPy on
+        all 65,536 bit patterns while emitting pure 16-bit integer ops without
+        float widening, OpIsNan/OpIsInf, or the 10-instruction RNE narrow."""
+        dis = os.environ.get("SPIRV_DIS") or shutil.which("spirv-dis")
+        x = values("bfloat16", 25)
+        xf = widen(x)
+        # Classification kernels -> uint8 output
+        for name, expr, want in (
+            ("bf_isnan_opt", "isnan(a[i]) ? 1u : 0u", np.isnan(xf).astype(np.uint8)),
+            ("bf_isinf_opt", "isinf(a[i]) ? 1u : 0u", np.isinf(xf).astype(np.uint8)),
+            ("bf_isfinite_opt", "isfinite(a[i]) ? 1u : 0u", np.isfinite(xf).astype(np.uint8)),
+        ):
+            with self.subTest(name=name):
+                msl = self.dir / f"{name}.metal"
+                msl.write_text(
+                    f"#include <metal_stdlib>\nusing namespace metal;\n"
+                    f"kernel void {name}(device const bfloat* a [[buffer(0)]], "
+                    f"device uchar* b [[buffer(1)]], uint i [[thread_position_in_grid]]) {{ b[i] = {expr}; }}\n"
+                )
+                out = np.zeros(len(x), "u1")
+                k = Kernel(msl, name, self.dir)
+                k((len(x),), a=x, b=out)
+                self.same_bits(out, want, "bool_")
+                ir = k.paths["ll"].read_text()
+                self.assertNotIn("fcmp ", ir)
+                if dis and (os.path.isabs(dis) and pathlib.Path(dis).exists() or shutil.which(dis)):
+                    spv_txt = subprocess.run(
+                        [dis, "--no-color", str(k.paths["spv"])],
+                        capture_output=True, text=True, check=True,
+                    ).stdout
+                    self.assertNotIn("OpIsNan", spv_txt)
+                    self.assertNotIn("OpIsInf", spv_txt)
+        # ReLU kernel: bfloat(a[i] > bfloat(0) ? a[i] : bfloat(0))
+        with self.subTest(name="bf_relu_opt"):
+            msl = self.dir / "bf_relu_opt.metal"
+            msl.write_text(
+                "#include <metal_stdlib>\nusing namespace metal;\n"
+                "kernel void bf_relu_opt(device const bfloat* a [[buffer(0)]], "
+                "device bfloat* b [[buffer(1)]], uint i [[thread_position_in_grid]]) "
+                "{ bfloat v = a[i]; b[i] = (v > bfloat(0.0f)) ? v : bfloat(0.0f); }\n"
+            )
+            out = np.zeros(len(x), "u2")
+            k = Kernel(msl, "bf_relu_opt", self.dir)
+            k((len(x),), a=x, b=out)
+            want_relu = np.where(xf > 0.0, x, np.uint16(0)).astype(np.uint16)
+            self.same_bits(out, want_relu, "bfloat16")
+            ir = k.paths["ll"].read_text()
+            self.assertNotIn("fcmp ", ir)
+            self.assertNotIn("lshr ", ir)
+            if dis and (os.path.isabs(dis) and pathlib.Path(dis).exists() or shutil.which(dis)):
+                spv_txt = subprocess.run(
+                    [dis, "--no-color", str(k.paths["spv"])],
+                    capture_output=True, text=True, check=True,
+                ).stdout
+                self.assertNotIn("OpFOrdGreaterThan", spv_txt)
+                self.assertNotIn("OpFOrdLessThan", spv_txt)
+
     def test_logging_is_accepted_and_writes_nothing(self):
         # what MLX's logging.h selects for Metal 3.2 and later
         head = '#include <metal_logging>\nconstant metal::os_log logger("mlx", "test");\n'

@@ -127,14 +127,17 @@ def verify(ll, name):
                 print(f"FAIL bfloat_consts: bare integer float phi constant survived: {ln.strip()}")
                 return False
         code = "\n".join(ln.split(";")[0] for ln in txt.splitlines())
-        if re.search(r"i16 [-+]?(inf|\+\d)|\[ \+", code) or code.count("32640") != 3:
-            print("FAIL bfloat_consts: a bfloat +inf in a phi, a select or a store is not the bare bits 32640")
+        if re.search(r"i16 [-+]?(inf|\+\d)|\[ \+", code) or code.count("32640") != 4:
+            print("FAIL bfloat_consts: a bfloat +inf in a phi, select, store or icmp is not the bare bits 32640")
+            return False
+        if "icmp eq i16 %x, 65408" not in code or "icmp eq i16 %x, 32640" not in code:
+            print("FAIL bfloat_consts: fcmp oeq against +/-inf was not lowered to direct i16 icmp")
             return False
         if "nan" in code or len(re.findall(r"(?:\[|i16) 32704\b", code)) < 3:
             print("FAIL bfloat_consts: a bfloat NaN literal is not the bare bits 32704")
             return False
-        if "0xFFF0000000000000" not in txt or "0x7FF0000000000000" not in txt:
-            print("FAIL bfloat_consts: the inf operands were not rewritten to the exact f64 hex form")
+        if "0x7FF0000000000000" not in txt:
+            print("FAIL bfloat_consts: the +inf constant was not preserved in f64 hex form")
             return False
     if name == "dynamic_struct_array":
         if '%"' + 'struct.metal::simdgroup_matrix" = type {' in txt:
