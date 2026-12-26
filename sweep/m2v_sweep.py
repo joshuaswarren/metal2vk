@@ -2171,6 +2171,10 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             row["coherent"]["system"] = {"args": system_coherent, "module": note}
         else:
             row["coherent"] = {"args": system_coherent, "module": note}
+    if "-DM2V_PACKED_FIELD_INSERT" in M2V_DEFS:
+        from spv_insert import rewrite_file
+
+        row["packed_field_joins"] = rewrite_file(spv)
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"

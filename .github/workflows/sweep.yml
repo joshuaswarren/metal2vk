@@ -76,6 +76,8 @@ jobs:
           python3 -m unittest discover -s sweep/tests -p test_pointer_phi_bounds.py -v
       - name: Pointer-phi address-space tests (the LLVM oracle skips without opt)
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_address_space.py -v
+      - name: Packed field join proof-boundary tests
+        run: python3 -m unittest discover -s tools/tests -p test_spv_insert.py -v
       - name: Mixed-address-space memcpy expansion tests
         run: python3 -m unittest discover -s sweep/tests -p test_memcpy_mixed_as.py -v
       - name: bfloat conversion rewrite tests
@@ -229,6 +231,12 @@ jobs:
         run: |
           sudo apt-get install -y -qq libvulkan-dev mesa-vulkan-drivers
           python3 -m unittest discover -s tools/tests -p test_relative_shuffle.py -v
+      - name: Packed field join instruction counts and matched Phonon dispatches
+        env:
+          M2V_REQUIRE_E2E: 1
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+        run: python3 -m unittest discover -s tools/tests -p test_spv_insert.py -v
       - name: Host-joined sources in the sweep's inventory
         env:
           M2V_REQUIRE_E2E: 1  # a missing clang fails here instead of skipping
