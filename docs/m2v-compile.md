@@ -86,6 +86,17 @@ other lanes undefined; unlike the portable shim, the opt-in path does not substi
 value. Descending-offset GEMV reductions that only store lane zero's result meet this condition for
 full subgroups. The recipe does not change the kernel's required subgroup size.
 
+### Shared-word subgroup votes (opt-in)
+
+Set `M2V_DEFS=-DM2V_SUBGROUP_VOTE_FOLD` to combine multiple same-block tests
+of subgroup bit presence on a shared `uint32` word into one `BitwiseOr Reduce`.
+It recognizes direct `Any` and equivalent Boolean ballot-count or integer-sum
+queries. The pass only uses capabilities already declared by the module; it
+leaves isolated counts unchanged and does not cross a barrier, call, or block.
+The recipe is off by default. See the [matched Vulkan software receipt](../bench/subgroup-vote-lavapipe-abba.json)
+for the integer oracle, instruction counts and lavapipe ABBA; physical GPU timing
+is not covered by that receipt.
+
 ## Outputs
 
 A successful invocation writes two files. It does not clear previous outputs or unrelated files from DIR:
