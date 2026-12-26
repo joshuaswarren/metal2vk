@@ -2209,6 +2209,11 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_workgroup_atomics import rewrite_file
 
         row["workgroup_atomic_adds_removed"] = rewrite_file(spv)
+    if "-DM2V_FOLD_RADIX_ADDRESSES" in M2V_DEFS:
+        from spv_radix import rewrite_file
+
+        folds, removed = rewrite_file(spv)
+        row["radix_addresses"] = {"folds": folds, "dead_ops": removed}
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"

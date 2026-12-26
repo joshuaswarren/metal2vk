@@ -97,6 +97,19 @@ The recipe is off by default. See the [matched Vulkan software receipt](../bench
 for the integer oracle, instruction counts and lavapipe ABBA; physical GPU timing
 is not covered by that receipt.
 
+## Mixed-radix shader addressing (opt-in)
+
+Set `M2V_DEFS=-DM2V_FOLD_RADIX_ADDRESSES` to fold unsigned 32-bit address calculations
+that split and then reconstruct the same flat index. This includes the
+`((batch * heads + head) * tokens + token)` buffer index used by TurboQuant
+score kernels. If another address still needs the batch/head row, those calculations
+stay live. The pass does not change buffer layouts or accesses, and the default
+recipe is unchanged.
+
+The [ABBA receipt](../bench/spv-radix-lavapipe-abba.json) compares both SPIR-V variants
+with Vulkan timestamps and an independent CPU reference for the shader fixture.
+It measures Mesa lavapipe, not a physical GPU or end-to-end attention.
+
 ## Outputs
 
 A successful invocation writes two files. It does not clear previous outputs or unrelated files from DIR:
