@@ -83,6 +83,13 @@ for c in $CASES; do
   # a pointer pass that gave up leaves a half rewritten module that clspv still compiles into wrong code: keep no SPIR-V.
   # M2V-GIVEUP marks every give-up/skip path of the pointer-bitcast pass; a module that hit one is not provably correct.
   if grep -qE "did not converge|M2V-GIVEUP:" "$OUT/$c.clspv.log"; then echo "clspv pointer pass gave up for $c: the module would be miscompiled, no SPIR-V kept"; rm -f "$OUT/$c.spv"; fi
+  case " ${M2V_DEFS:-} " in
+    *" -DM2V_PACKED_SUBGROUP_RELAY "*)
+      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_packed_relay.py" "$OUT/$c.spv"; then
+        rm -f "$OUT/$c.spv"
+        continue
+      fi ;;
+  esac
   if [ -s "$OUT/$c.spv" ]; then
     case " ${M2V_DEFS:-} " in
       *" -DM2V_SUBGROUP_VOTE_FOLD "*) python3 "$H/sweep/spv_subgroup_vote.py" "$OUT/$c.spv" ;;
