@@ -90,7 +90,8 @@ def module(buffers, others=(), memory_model=1, storage=STORAGE_BUFFER, reflectio
         words += inst(OP["entry_point"], GL_COMPUTE, OTHER_ENTRY, *text("other"))
     words += decorations + const_words + var_words + refl
     words[3] = next_id[0] + 1
-    return struct.pack(f"<{len(words)}I", *words), variables
+    # SPIR-V words are u32; negative sentinels (-1 = 0xFFFFFFFF) encode as-is.
+    return struct.pack(f"<{len(words)}I", *(w & 0xFFFFFFFF for w in words)), variables
 
 
 def coherent_ids(data):
