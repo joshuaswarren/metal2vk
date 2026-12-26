@@ -35,6 +35,14 @@ def module(call):
     return HEAD + call + TAIL
 
 
+def typed_module(call, src="i32", dst="i32", other_uses=""):
+    # These GEPs establish the storage views before memcpy lowering.
+    return module(
+        f"  %gw = getelementptr {src}, ptr addrspace(1) %g, i64 0\n"
+        f"  %tw = getelementptr {dst}, ptr addrspace(3) %t, i64 0\n"
+        + other_uses + call.replace("%g,", "%gw,").replace("%t,", "%tw,"))
+
+
 class PtrCopies(unittest.TestCase):
     def test_each_side_claims_only_its_declared_alignment(self):
         out, changed = pass_.expand(module(
@@ -70,7 +78,7 @@ class PtrCopies(unittest.TestCase):
 
 class ByteCopies(unittest.TestCase):
     def test_a_copy_short_of_a_pointer_uses_aligned_words(self):
-        out, changed = pass_.expand(module(
+        out, changed = pass_.expand(typed_module(
             "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
             "ptr addrspace(1) align 4 %g, i64 12, i1 false)\n"), True)
         self.assertTrue(changed)
@@ -103,7 +111,7 @@ class ByteCopies(unittest.TestCase):
         self.assertNotIn("align 8", out)
 
     def test_without_ptr_copies_aligned_copies_use_i32_words(self):
-        out, changed = pass_.expand(module(
+        out, changed = pass_.expand(typed_module(
             "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 8 %t, "
             "ptr addrspace(1) align 8 %g, i64 16, i1 false)\n"), False)
         self.assertTrue(changed)
@@ -120,9 +128,9 @@ class ByteCopies(unittest.TestCase):
             "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
             "ptr addrspace(1) align 4 %g, i64 12, i1 true)\n"), True)
         self.assertTrue(changed)
-        self.assertEqual(out.count("load volatile i32"), 3)
-        self.assertEqual(out.count("load volatile "), 3)   # every load
-        self.assertEqual(out.count("store volatile "), 3)  # every store
+        self.assertEqual(out.count("load volatile i8"), 12)
+        self.assertEqual(out.count("load volatile "), 12)   # every load
+        self.assertEqual(out.count("store volatile "), 12)  # every store
         self.assertNotIn(", volatile", out)  # the qualifier is not a trailing attribute
 
     def test_a_volatile_pointer_copy_stays_volatile(self):
@@ -173,41 +181,39 @@ class Bounds(unittest.TestCase):
             "ptr addrspace(3) align 4 %t, ptr addrspace(1) align 4 %g, i64 4, i1 false)\n" + TAIL
         out, changed = pass_.expand(text, True)
         self.assertTrue(changed)
-        self.assertIn("%mcp8 = load i32", out)
+        self.assertIn("%mcp8 = load i8", out)
         self.assertNotRegex(out, r"%mcp[1-6][^0-9]")
 
 
 class WideAlignedCopies(unittest.TestCase):
-    def test_64_byte_aligned_copy_shrinks_by_over_4x(self):
-        out, changed = pass_.expand(module(
+    def test_64_byte_aligned_integer_copy_uses_sixteen_word_pairs(self):
+        out, changed = pass_.expand(typed_module(
             "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 16 %t, "
             "ptr addrspace(1) align 16 %g, i64 64, i1 false)\n"), False)
         self.assertTrue(changed)
         self.assertEqual(out.count("load i32, ptr addrspace(1)"), 16)
         self.assertEqual(out.count("store i32 "), 16)
-        self.assertEqual(out.count("getelementptr i8"), 30)
+        self.assertEqual(out.count("getelementptr i32"), 32)  # two original, thirty generated
+        self.assertIn("getelementptr i32, ptr addrspace(1) %gw, i64 15", out)
         self.assertNotIn("load i8", out)
         # Every load still precedes every store (overlap-safe order).
         self.assertLess(out.rfind("load i32"), out.find("store i32"))
 
-    def test_aligned_copy_with_mixed_2_and_1_byte_tail(self):
-        out, changed = pass_.expand(module(
+    def test_partial_word_copy_uses_the_legacy_byte_path(self):
+        out, changed = pass_.expand(typed_module(
             "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
             "ptr addrspace(1) align 4 %g, i64 15, i1 false)\n"), False)
         self.assertTrue(changed)
-        self.assertEqual(out.count("load i32,"), 3)
-        self.assertEqual(out.count("load i16,"), 1)
-        self.assertEqual(out.count("load i8,"), 1)
-        self.assertEqual(out.count("store i32 "), 3)
-        self.assertEqual(out.count("store i16 "), 1)
-        self.assertEqual(out.count("store i8 "), 1)
-        self.assertIn("i64 12\n", out)
+        self.assertEqual(out.count("load i8,"), 15)
+        self.assertEqual(out.count("store i8 "), 15)
+        self.assertNotIn("load i32,", out)
+        self.assertNotIn("load i16,", out)
         self.assertIn("i64 14\n", out)
 
-    def test_2_byte_alignment_uses_i16_and_never_over_aligns(self):
-        out, changed = pass_.expand(module(
+    def test_2_byte_alignment_uses_i16_for_matching_halfwords(self):
+        out, changed = pass_.expand(typed_module(
             "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 2 %t, "
-            "ptr addrspace(1) align 8 %g, i64 10, i1 false)\n"), False)
+            "ptr addrspace(1) align 8 %g, i64 10, i1 false)\n", src="i16", dst="i16"), False)
         self.assertTrue(changed)
         self.assertEqual(out.count("load i16,"), 5)
         self.assertEqual(out.count("store i16 "), 5)
@@ -224,28 +230,26 @@ class WideAlignedCopies(unittest.TestCase):
         self.assertNotIn("load i32", out)
         self.assertNotIn("load i16", out)
 
-    def test_opt_verifies_wide_mixed_tail_expansion(self):
+    def test_opt_verifies_typed_words_and_byte_tail_fallback(self):
         opt = os.environ.get("OPT") or shutil.which("opt")
         if not opt or not (os.path.isabs(opt) and os.path.exists(opt) or shutil.which(opt)):
             self.skipTest("opt not available")
-        ir = module(
-            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 8 %t, "
-            "ptr addrspace(1) align 8 %g, i64 19, i1 false)\n"
-            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 2 %t, "
-            "ptr addrspace(1) align 4 %g, i64 7, i1 false)\n"
-            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 1 %t, "
-            "ptr addrspace(1) align 4 %g, i64 5, i1 false)\n"
-        )
-        out, changed = pass_.expand(ir, False)
-        self.assertTrue(changed)
-        r = subprocess.run([opt, "-passes=verify", "-disable-output"], input=out, text=True, capture_output=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        for size in (16, 19):
+            with self.subTest(size=size):
+                ir = typed_module(
+                    "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 8 %t, "
+                    f"ptr addrspace(1) align 8 %g, i64 {size}, i1 false)\n")
+                out, changed = pass_.expand(ir, False)
+                self.assertTrue(changed)
+                r = subprocess.run([opt, "-passes=verify", "-disable-output"], input=out,
+                                   text=True, capture_output=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_volatile_copy_keeps_its_qualifier_when_expanded(self):
         ir = module(
             "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
             "ptr addrspace(1) align 4 %g, i64 32, i1 true)\n")
-        for ptr_mode, ty, count in ((False, "i32", 8), (True, "ptr addrspace(1)", 4)):
+        for ptr_mode, ty, count in ((False, "i8", 32), (True, "ptr addrspace(1)", 4)):
             with self.subTest(ptr_mode=ptr_mode):
                 out, changed = pass_.expand(ir, ptr_mode)
                 self.assertTrue(changed)
@@ -253,28 +257,61 @@ class WideAlignedCopies(unittest.TestCase):
                 self.assertEqual(out.count(f"store volatile {ty} "), count)
                 self.assertNotIn("call void @llvm.memcpy", out)
 
-    def test_volatile_copy_over_the_budget_stays_on_the_intrinsic(self):
-        # clspv cannot fold a volatile access, so a large volatile copy spelled
-        # out access-by-access is catastrophic (sv2_Selectcomplex64: SPIRVProducer
-        # SmallVector blow-up on the sweep corpus). Past the budget the copy is
-        # left for clspv's own lowering of the intrinsic.
+    def test_large_volatile_copy_preserves_all_legacy_volatile_accesses(self):
+        # Above the reverted 512-byte cutoff, still lower the mixed-AS
+        # intrinsic and keep every access volatile, even with typed operands.
         raw = ("  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 16 %t, "
-               "ptr addrspace(1) align 16 %g, i64 4096, i1 true)\n")
-        out, changed = pass_.expand(module(raw), False)
-        self.assertFalse(changed)
-        self.assertIn(raw, out)
-        self.assertNotIn("load volatile", out)
-
-    def test_non_volatile_copies_over_the_budget_use_the_wide_chunks(self):
-        # The budget only applies to volatile copies: a plain 4096-byte copy
-        # still widens (16 x i64 chunks), preserving the PR's throughput goal.
-        out, changed = pass_.expand(module(
-            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 16 %t, "
-            "ptr addrspace(1) align 16 %g, i64 4096, i1 false)\n"), False)
+               "ptr addrspace(1) align 16 %g, i64 516, i1 true)\n")
+        out, changed = pass_.expand(typed_module(raw), False)
         self.assertTrue(changed)
-        self.assertNotIn("load volatile", out)
-        self.assertLess(out.count("load i64, ptr addrspace(1)"), 16)
+        self.assertEqual(out.count("load volatile i8,"), 516)
+        self.assertEqual(out.count("store volatile i8 "), 516)
+        self.assertLess(out.rfind("load volatile"), out.find("store volatile"))
         self.assertNotIn("call void @llvm.memcpy", out)
+        self.assertNotIn("load volatile i32", out)
+
+    def test_large_nonvolatile_copy_widens_only_with_a_proven_integer_view(self):
+        raw = ("  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 16 %t, "
+               "ptr addrspace(1) align 16 %g, i64 4096, i1 false)\n")
+        for ir, ty, count in ((typed_module(raw), "i32", 1024), (module(raw), "i8", 4096)):
+            with self.subTest(ty=ty):
+                out, changed = pass_.expand(ir, False)
+                self.assertTrue(changed)
+                self.assertEqual(out.count(f"load {ty},"), count)
+                self.assertEqual(out.count(f"store {ty} "), count)
+                self.assertNotIn("call void @llvm.memcpy", out)
+
+    def test_complex64_struct_copy_does_not_introduce_integer_type_punning(self):
+        # The sv2_Selectcomplex64 layout: device complex_t -> private
+        # complex_t, with two 32-bit float fields and 4-byte alignment.
+        ir = "%struct.complex_t = type { float, float }\n" + module(
+            "  %tmp = alloca %struct.complex_t, align 4\n"
+            "  %in = getelementptr inbounds %struct.complex_t, ptr addrspace(1) %g, i64 1\n"
+            "  call void @llvm.memcpy.p0.p1.i64(ptr align 4 %tmp, "
+            "ptr addrspace(1) align 4 %in, i64 8, i1 false)\n"
+            "  %imag = getelementptr inbounds %struct.complex_t, ptr %tmp, i32 0, i32 1\n"
+            "  %value = load float, ptr %imag, align 4\n")
+        out, changed = pass_.expand(ir, False)
+        self.assertTrue(changed)
+        self.assertIn("%struct.complex_t = type { float, float }", out)
+        self.assertEqual(out.count("load i8,"), 8)
+        self.assertEqual(out.count("store i8 "), 8)
+        self.assertNotIn("load i32,", out)
+        self.assertNotIn("store i32 ", out)
+        self.assertNotIn("call void @llvm.memcpy", out)
+
+    def test_mismatched_and_punned_views_do_not_widen(self):
+        raw = ("  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
+               "ptr addrspace(1) align 4 %g, i64 8, i1 false)\n")
+        for ir in (typed_module(raw, dst="i16"),
+                   typed_module(raw, other_uses="  %f = load float, ptr addrspace(1) %g, align 4\n"),
+                   typed_module(raw, other_uses="  call void @escape(ptr addrspace(1) %gw)\n")):
+            with self.subTest(ir=ir):
+                out, changed = pass_.expand(ir, False)
+                self.assertTrue(changed)
+                self.assertEqual(out.count("load i8,"), 8)
+                self.assertEqual(out.count("store i8 "), 8)
+                self.assertNotIn("load i32,", out)
 
 
 if __name__ == "__main__":

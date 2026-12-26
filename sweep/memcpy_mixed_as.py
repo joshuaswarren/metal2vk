@@ -19,17 +19,17 @@ a 64-bit physical-pointer module wants, and it is the only shape clspv's pointer
 pass can rewrite without reassembling a pointer from bytes. Requires a 64-bit module
 (pointer size read from the datalayout); a mixed-size copy still falls back to bytes.
 
-Runs as a text pass between the clang/opt front end and clspv; a module without a
-mixed-address-space memcpy is a no-op. A copy is expanded one byte (or one pointer) per
-instruction, so a copy bigger than MAX_BYTES is left for clspv rather than spelled out a
-byte at a time: the sweep's copies are struct and record moves, and a giant copy is the
-driver's "Unexpected instruction" report either way, not a billion-line file.
+Runs as a text pass between the clang/opt front end and clspv. Whole-word, nonvolatile
+copies may use i16/i32 only when the existing uses of both addresses prove the same
+integer element type. Opaque, aggregate, mixed-type and volatile copies retain the
+byte expansion. A copy bigger than MAX_BYTES is left for clspv as before.
 
 Usage: memcpy_mixed_as.py [--ptr-copies] FILE.ll
 """
 import pathlib
 import re
 import sys
+from collections import Counter, defaultdict
 
 CALL = re.compile(
     r"^(\s*)(?:tail )?call void @llvm\.memcpy\.[\w.]+\("
@@ -37,13 +37,19 @@ CALL = re.compile(
     r"(?P<md>, ![\w. !<>{}]+)?$"
 )
 PTR = re.compile(r"^ptr(?: addrspace\((\d+)\))?(?: align (\d+))?(?: (?P<val>%[\w.]+|null))?$")
-# the expansion is one instruction per copied byte; the sweep's struct copies are well under this
+# Keep the original expansion budget, including for volatile byte copies.
 MAX_BYTES = 1 << 16
-# Volatile copies spell out one access per chunk that clspv must keep
-# (unfoldable), so their expansion budget is deliberately tight — the
-# sweep's struct/record copies are all far below it.
-VOLATILE_MAX_BYTES = 512
 MCP_NAME = re.compile(r"%mcp(\d+)")
+LOCAL = r"%[-\w.$]+"
+WORD_PTR = rf"ptr(?: addrspace\(\d+\))? ({LOCAL})"
+WORD_ARG = re.compile(
+    rf"\bptr(?: addrspace\(\d+\))?"
+    rf"(?: (?:noalias|nocapture|noundef|nonnull|readonly|writeonly|readnone|"
+    rf"captures\(none\)|align \d+|dereferenceable(?:_or_null)?\(\d+\)))* ({LOCAL})(?=,|\))")
+WORD_ALLOCA = re.compile(rf"({LOCAL}) = alloca (i16|i32)(?=,|$)")
+WORD_GEP = re.compile(rf"({LOCAL}) = getelementptr (?:(?:inbounds|nuw|nusw) )*(i16|i32), {WORD_PTR}, i(?:32|64) ")
+WORD_LOAD = re.compile(rf"{LOCAL} = load (?:volatile )?(i16|i32), {WORD_PTR}(?=,|$)")
+WORD_STORE = re.compile(rf"store (?:volatile )?(i16|i32) [^,]+, {WORD_PTR}(?=,|$)")
 
 
 def die(msg):
@@ -83,30 +89,70 @@ def parse_ptr(arg):
     return (int(m.group(1) or 0), int(m.group(2) or 0), m.group("val"))
 
 
-def copy_chunks(size, src_align, dst_align):
-    """Partition `size` bytes into `(offset, width, llvm_ty, align)` tuples.
+def integer_views(lines):
+    """Find consistent i16/i32 pointer components, local to one function.
 
-    Widens aligned copies to native 32-bit `i32` words (or 16-bit `i16` words)
-    instead of byte-by-byte `i8` loops, cutting IR/SPIR-V memory ops by up to
-    4x and avoiding subword 8-bit storage emulation on Vulkan/Honeykrisp.
-    Never claims more alignment than the lesser of both operands' declared
-    alignments (an omitted align attribute promises 1)."""
-    sal = src_align if src_align else 1
-    dal = dst_align if dst_align else 1
-    chunks = []
-    off = 0
-    rem = size
-    while rem > 0:
-        if rem >= 4 and (sal & 3) == 0 and (dal & 3) == 0 and (off & 3) == 0:
-            w, ty = 4, "i32"
-        elif rem >= 2 and (sal & 1) == 0 and (dal & 1) == 0 and (off & 1) == 0:
-            w, ty = 2, "i16"
-        else:
-            w, ty = 1, "i8"
-        chunks.append((off, w, ty, w))
-        off += w
-        rem -= w
-    return chunks
+    Alignment says nothing about clspv's inferred element type. Count only
+    modeled pointer uses; a struct GEP, reinterpretation, escaped pointer, or
+    unknown definition/use disqualifies its entire connected component.
+    """
+    text = "".join(lines)
+    if '@llvm.memcpy.' not in text or '%"' in text:
+        return {}
+    seen = Counter(re.findall(LOCAL, text))
+    accounted = Counter(m[1] for m in WORD_ARG.finditer(lines[0]))
+    aliases, kinds, copies = defaultdict(set), defaultdict(set), defaultdict(set)
+    for i, line in enumerate(lines[1:], 1):
+        line = line.strip()
+        if m := WORD_GEP.match(line):
+            ptr, kind, base = m.groups()
+            aliases[ptr].add(base)
+            aliases[base].add(ptr)
+            kinds[ptr].add(kind)
+            accounted.update((ptr, base))
+        elif m := WORD_ALLOCA.match(line):
+            ptr, kind = m.groups()
+            kinds[ptr].add(kind)
+            accounted[ptr] += 1
+        elif m := (WORD_LOAD.match(line) or WORD_STORE.match(line)):
+            kind, ptr = m.groups()
+            kinds[ptr].add(kind)
+            accounted[ptr] += 1
+        elif m := CALL.match(line):
+            args = split_args(m["args"])
+            if len(args) == 4 and args[3] == "i1 false":
+                dst, src = map(parse_ptr, args[:2])
+                if dst and src and dst[0] != src[0] and all(p[2] and p[2] != "null" for p in (dst, src)):
+                    for ptr in (dst[2], src[2]):
+                        accounted[ptr] += 1
+                        copies[ptr].add(i)
+
+    result, visited = {}, set()
+    for ptr in copies:
+        if ptr in visited:
+            continue
+        component = [ptr]
+        visited.add(ptr)
+        for member in component:
+            for alias in aliases[member] - visited:
+                visited.add(alias)
+                component.append(alias)
+        types = set().union(*(kinds[p] for p in component))
+        sites = set().union(*(copies.get(p, ()) for p in component))
+        if len(types) == 1 and len(sites) == 1 and all(accounted[p] == seen[p] for p in component):
+            kind = types.pop()
+            result.update(dict.fromkeys(component, kind))
+    return result
+
+
+def copy_lane(size, src, dst, vol, views):
+    """Choose one compatible type for the whole copy; never mix word tails."""
+    kind = views.get(src[2])
+    if not vol and kind is not None and kind == views.get(dst[2]):
+        width = {"i16": 2, "i32": 4}[kind]
+        if size % width == 0 and min(src[1], dst[1]) >= width:
+            return width, kind
+    return 1, "i8"
 
 
 def expand(txt, ptr_mode):
@@ -119,7 +165,13 @@ def expand(txt, ptr_mode):
     # a module can already carry %mcpN names (an earlier pass or a hand-edited file):
     # reusing one would define it twice
     seq = max((int(n) for n in MCP_NAME.findall(txt)), default=0)
-    for line in lines:
+    views = {}
+    for i, line in enumerate(lines):
+        if line.startswith("define "):
+            end = next((j for j in range(i + 1, len(lines)) if lines[j].strip() == "}"), len(lines))
+            views = integer_views(lines[i:end])
+        elif line.strip() == "}":
+            views = {}
         m = CALL.match(line)
         if not m:
             out.append(line)
@@ -143,13 +195,6 @@ def expand(txt, ptr_mode):
         size = int(size_m.group(1))
         indent = m.group(1)
         if size > MAX_BYTES:
-            out.append(line)
-            continue
-        if vol and size > VOLATILE_MAX_BYTES:
-            # A volatile access cannot be folded, so clspv keeps every spelled
-            # load/store. The sweep regression hit a kernel whose large volatile
-            # copy blew up SPIRVProducer when spelled out; volatile copies past
-            # this budget stay on the intrinsic for clspv's own lowering.
             out.append(line)
             continue
         changed = True
@@ -178,28 +223,28 @@ def expand(txt, ptr_mode):
                 out.append(f"{indent}%mcp{seq} = load {vop}ptr addrspace(1), ptr addrspace({src[0]}) {sptr}, align {sal}\n")
                 out.append(f"{indent}store {vop}ptr addrspace(1) %mcp{seq}, ptr addrspace({dst[0]}) {dptr}, align {dal}\n")
             continue
-        # loads first: widest aligned word per chunk, in offset order
-        chunks = copy_chunks(size, src[1], dst[1])
+        # Keep GEPs in the same element type as their loads and stores.
+        width, ty = copy_lane(size, src, dst, vol, views)
         names = []
-        for off, _w, ty, al in chunks:
-            if off == 0:
+        for idx in range(size // width):
+            if idx == 0:
                 sptr = src[2]
             else:
                 seq += 1
-                out.append(f"{indent}%mcp{seq}g = getelementptr i8, ptr addrspace({src[0]}) {src[2]}, i64 {off}\n")
+                out.append(f"{indent}%mcp{seq}g = getelementptr {ty}, ptr addrspace({src[0]}) {src[2]}, i64 {idx}\n")
                 sptr = f"%mcp{seq}g"
             seq += 1
-            out.append(f"{indent}%mcp{seq} = load {vop}{ty}, ptr addrspace({src[0]}) {sptr}, align {al}\n")
+            out.append(f"{indent}%mcp{seq} = load {vop}{ty}, ptr addrspace({src[0]}) {sptr}, align {width}\n")
             names.append(f"%mcp{seq}")
         # then the stores, in offset order
-        for (off, _w, ty, al), val in zip(chunks, names):
-            if off == 0:
+        for idx, val in enumerate(names):
+            if idx == 0:
                 dptr = dst[2]
             else:
                 seq += 1
-                out.append(f"{indent}%mcp{seq}g = getelementptr i8, ptr addrspace({dst[0]}) {dst[2]}, i64 {off}\n")
+                out.append(f"{indent}%mcp{seq}g = getelementptr {ty}, ptr addrspace({dst[0]}) {dst[2]}, i64 {idx}\n")
                 dptr = f"%mcp{seq}g"
-            out.append(f"{indent}store {vop}{ty} {val}, ptr addrspace({dst[0]}) {dptr}, align {al}\n")
+            out.append(f"{indent}store {vop}{ty} {val}, ptr addrspace({dst[0]}) {dptr}, align {width}\n")
 
     return "".join(out), changed
 
