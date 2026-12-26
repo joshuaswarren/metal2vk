@@ -1,0 +1,101 @@
+{
+  "device": {
+    "name": "NVIDIA GB10",
+    "type": "integrated_gpu",
+    "vendor_id": 4318,
+    "device_id": 11794,
+    "api_version": "1.4.312",
+    "driver_version": 2435612928,
+    "driver_id": 4,
+    "driver_name": "NVIDIA",
+    "driver_info": "580.178.04"
+  },
+  "groups": 512,
+  "iters": 64,
+  "local_size": [
+    32,
+    8,
+    1
+  ],
+  "oracle_sha256": "ae3eee938b0a5d3d5b8759e62e0b143d8c2a2865f61b7b3f9504023c4783b9db",
+  "before": {
+    "sha256": "79334b7032cce6f1220508403c66136ae1b9f2c78a7a060c740bda25082325f2",
+    "module_ops": 131,
+    "function_ops": 65,
+    "iadd": 9,
+    "imul": 6,
+    "loads": 6,
+    "stores": 2,
+    "barriers": 1
+  },
+  "after": {
+    "sha256": "50606c16666285304e8f4774a1f19ff1a4f3436ae4d82cdbad5e6dee5dff6353",
+    "module_ops": 134,
+    "function_ops": 63,
+    "iadd": 8,
+    "imul": 5,
+    "loads": 6,
+    "stores": 2,
+    "barriers": 1
+  },
+  "order": "ABBA",
+  "gpu_us_per_dispatch": [
+    [
+      8.26875,
+      4.259375,
+      4.265625,
+      8.26875
+    ],
+    [
+      8.271875,
+      4.740625,
+      4.675,
+      8.259375
+    ],
+    [
+      8.271875,
+      4.684375,
+      4.8984375,
+      8.2625
+    ],
+    [
+      8.29375,
+      4.4015625,
+      4.35625,
+      8.259375
+    ],
+    [
+      8.271875,
+      4.26875,
+      4.240625,
+      8.26875
+    ],
+    [
+      8.265625,
+      4.23125,
+      4.7078125,
+      8.271875
+    ],
+    [
+      8.26875,
+      4.2609375,
+      4.3265625,
+      8.2671875
+    ],
+    [
+      8.3015625,
+      4.2703125,
+      4.646875,
+      8.259375
+    ],
+    [
+      8.26875,
+      4.3265625,
+      4.6515625,
+      8.2671875
+    ]
+  ],
+  "median_before_us": 8.26875,
+  "median_after_us": 4.34140625,
+  "paired_median_speedup": 1.8571929209742422
+}

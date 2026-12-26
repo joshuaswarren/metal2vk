@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x=32, local_size_y=8) in;
+layout(std430, set=0, binding=0) readonly buffer Source { uint values[]; } src;
+layout(std430, set=0, binding=1) writeonly buffer Dest { uint values[]; } dst;
+shared uint tile[1024];
+
+void main() {
+    uint x = gl_LocalInvocationID.x & 31u;
+    uint base = gl_WorkGroupID.x * 1024u;
+    for (uint k = 0; k < 4; ++k) {
+        uint y = (gl_LocalInvocationID.y + 8u * k) & 31u;
+        uint slot = 32u * y + x;
+        tile[slot] = src.values[base + slot];
+    }
+    barrier();
+    for (uint k = 0; k < 4; ++k) {
+        uint y = (gl_LocalInvocationID.y + 8u * k) & 31u;
+        dst.values[base + (32u * y + x)] = tile[32u * x + y];
+    }
+}

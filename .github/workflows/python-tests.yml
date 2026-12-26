@@ -20,6 +20,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install shader test tools
+        run: sudo apt-get install -y glslang-tools spirv-tools
       - name: project venv with test deps
         run: |
           python3 -m venv .venv
