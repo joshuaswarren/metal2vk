@@ -352,7 +352,7 @@ def transform_body(body, protected):
                 if pre_lbl == latch_lbl or pre_lbl == blk_name[hdr] or \
                         pre_lbl not in blk_of_name or latch_lbl not in blk_of_name:
                     continue
-                if blk_name[hdr] not in dom[blk_of_name[latch_lbl]]:
+                if blk_name[hdr] not in dom[latch_lbl]:
                     continue           # not a back edge: latch is not inside this header
                 if not invariant(step, hdr):
                     continue
@@ -363,17 +363,18 @@ def transform_body(body, protected):
             init, pre_lbl, latch_lbl, bop, step = iv
             bits = int(ty[1:])
             by_factor = {}
-            for j, r in rhs.items():
-                if j in drop or name_at.get(j, '').startswith(GEN):
+            for j, mul_name in name_at.items():
+                # subst_token leaves quoted names untouched, so keep their definitions.
+                if j in drop or mul_name.startswith(GEN) or '"' in mul_name:
                     continue
-                mm = MUL.match(r)
+                mm = MUL.match(rhs[j])
                 if not mm or mm.group(1) != ty:
                     continue
                 a, b = mm.group(2), mm.group(3)
                 factor = b if a == name and b != name else a if b == name else None
                 if factor is None or not invariant(factor, hdr):
                     continue
-                by_factor.setdefault(factor, []).append(name_at[j])
+                by_factor.setdefault(factor, []).append(mul_name)
             for factor, mul_names in by_factor.items():
                 sr, sr_next = fresh(), fresh()
 

@@ -37,6 +37,22 @@ def process(txt):
 
 
 class StrengthReduction(unittest.TestCase):
+    def test_canonical_self_latch_rewrites_the_exact_recurrence(self):
+        latch = (
+            "  %i.next = add i32 %i, 1\n"
+            "  %more = icmp ult i32 %i.next, %n\n"
+        )
+        exit_ = "  br i1 %more, label %loop, label %done\ndone:\n" + TAIL
+        src = HEAD + LOOP + (
+            "  %off = mul i32 %i, 16\n"
+            "  store i32 %off, ptr addrspace(1) %buf, align 4\n"
+        ) + latch + exit_
+        expected = HEAD + LOOP + (
+            "  %.ivsr.0 = phi i32 [ 0, %entry ], [ %.ivsr.1, %loop ]\n"
+            "  store i32 %.ivsr.0, ptr addrspace(1) %buf, align 4\n"
+        ) + latch + "  %.ivsr.1 = add i32 %.ivsr.0, 16\n" + exit_
+        self.assertEqual(process(src), (expected, True))
+
     def test_a_mul_on_the_iv_becomes_a_stepping_phi(self):
         out, changed = process(HEAD + LOOP +
             "  %off = mul i32 %i, %n\n"
@@ -129,6 +145,23 @@ class StrengthReduction(unittest.TestCase):
 
 
 class WhatStays(unittest.TestCase):
+    def test_quoted_mul_definition_and_use_survive_an_unquoted_rewrite(self):
+        quoted_def = '  %"row offset" = mul i32 %i, 16\n'
+        quoted_use = '  store i32 %"row offset", ptr addrspace(1) %buf, align 4\n'
+        src = HEAD + LOOP + quoted_def + quoted_use + (
+            "  %off = mul i32 %i, 16\n"
+            "  store i32 %off, ptr addrspace(1) %buf, align 4\n"
+            "  %i.next = add i32 %i, 1\n"
+            "  %more = icmp ult i32 %i.next, %n\n"
+            "  br i1 %more, label %loop, label %done\n"
+            "done:\n"
+        ) + TAIL
+        out, changed = process(src)
+        self.assertTrue(changed)
+        self.assertIn(quoted_def + quoted_use, out)
+        self.assertNotIn("%off", out)
+        self.assertIn("store i32 %.ivsr.0, ptr addrspace(1) %buf, align 4", out)
+
     def test_a_variant_factor_is_not_strength_reduced(self):
         src = HEAD + LOOP + (
             "  %j = add i32 %i, %n\n"
