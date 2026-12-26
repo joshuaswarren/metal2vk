@@ -72,7 +72,9 @@ class PackedJoins(unittest.TestCase):
         self.assertEqual(inserts[0][:-1], (U32, RESULT, BOUNDED, BOUNDED, AMT))
         self.assertEqual(inserts[1][:-1], (U32, 114, RESULT, HI, 113))
         self.assertEqual([const[p[-1]] for p in inserts], [24, 16])
-        self.assertEqual(words[3], 202)
+        # Only u32(24) gets a new ID; u32(16) must reuse the fixture's %113.
+        self.assertEqual([p[-1] for p in inserts], [200, 113])
+        self.assertEqual(words[3], 201)
         self.assertEqual(fold(out), (out, 0))
 
     def test_masked_low_field_can_be_joined_without_changing_extraction(self):
