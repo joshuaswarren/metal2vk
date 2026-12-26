@@ -242,12 +242,16 @@ class WideAlignedCopies(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_volatile_copy_keeps_its_qualifier_when_expanded(self):
-        out, changed = pass_.expand(module(
+        ir = module(
             "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
-            "ptr addrspace(1) align 4 %g, i64 32, i1 true)\n"), True)
-        self.assertTrue(changed)
-        self.assertIn("load volatile i32, ptr addrspace(1) %g", out)
-        self.assertIn("store volatile i32 %mcp", out)
+            "ptr addrspace(1) align 4 %g, i64 32, i1 true)\n")
+        for ptr_mode, ty, count in ((False, "i32", 8), (True, "ptr addrspace(1)", 4)):
+            with self.subTest(ptr_mode=ptr_mode):
+                out, changed = pass_.expand(ir, ptr_mode)
+                self.assertTrue(changed)
+                self.assertEqual(out.count(f"load volatile {ty},"), count)
+                self.assertEqual(out.count(f"store volatile {ty} "), count)
+                self.assertNotIn("call void @llvm.memcpy", out)
 
     def test_volatile_copy_over_the_budget_stays_on_the_intrinsic(self):
         # clspv cannot fold a volatile access, so a large volatile copy spelled
