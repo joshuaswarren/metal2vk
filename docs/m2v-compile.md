@@ -315,6 +315,19 @@ workgroup AcquireRelease barriers. It preserves the modular sum and leaves
 both barriers untouched. A read, used atomic result, alias, or non-relaxed
 access prevents batching that accumulator.
 
+## Subgroup atomic coalescing (opt-in)
+
+`M2V_DEFS=-DM2V_SUBGROUP_ATOMIC_COALESCE` collapses relaxed, unused-result
+32-bit integer atomics (`IAdd`, `SMin`, `UMin`, `SMax`, `UMax`, `And`, `Or`,
+`Xor`) targeting a proven subgroup-uniform `Workgroup` or `StorageBuffer`
+pointer into one `OpGroupNonUniform* Reduce` followed by an elected-lane
+atomic (`OpGroupNonUniformElect`). It requires the module to already declare
+`GroupNonUniform` and `GroupNonUniformArithmetic`, never adds capabilities,
+refuses lane-dependent pointers, used results, and ordered atomics, and
+preserves modular integer semantics under divergent control flow. See the
+[matched Vulkan software receipt](../bench/subgroup-atomic-coalesce-lavapipe-abba.json).
+
+
 See the [lavapipe ABBA receipt](../bench/workgroup-atomics-lavapipe-abba.json)
 and `bench/workgroup_atomics_abba.py` for matched counts, parity, and timing
 of a synthetic accumulator, not physical GPU or model throughput.
