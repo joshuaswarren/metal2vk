@@ -325,8 +325,10 @@ M2V_LANES(broadcast)
 #undef M2V_LANES
 
 enum mem_flags { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_threadgroup_imageblock = 4 };
-// Every memory the flags name. mem_none becomes the local fence: Vulkan rejects an ordered barrier that names no storage class.
+// mem_none synchronizes execution only. clspv lowers a zero mask to OpControlBarrier with zero memory semantics, not to
+// an acquire/release without a storage class. Don't put a Workgroup fence on every register-tile step of Steel GEMM.
 METAL_FUNC cl_mem_fence_flags m2v_fence_bits(mem_flags f) {
+  if (f == mem_none) return 0u;
   const uint bits = ((f & mem_device) ? CLK_GLOBAL_MEM_FENCE : 0) | ((f & mem_threadgroup) ? CLK_LOCAL_MEM_FENCE : 0);
   return bits ? bits : CLK_LOCAL_MEM_FENCE;
 }
@@ -338,7 +340,9 @@ template <typename T> METAL_FUNC T abs(T x) { return x < T(0) ? T(-x) : x; }
 // The comparison keeps the sign of -0.0, so every float type clears the sign bit instead.
 template <> METAL_FUNC float abs<float>(float x) { return ::fabs(x); }
 template <> METAL_FUNC half abs<half>(half x) { return ::fabs(x); }
-template <> METAL_FUNC bfloat abs<bfloat>(bfloat x) { return (bfloat)::fabs((float)x); }
+template <> METAL_FUNC bfloat abs<bfloat>(bfloat x) {
+  return numeric_limits<bfloat>::from_bits((ushort)(as_type<ushort>(x) & 0x7FFFu));
+}
 template <int N> METAL_FUNC vec<float, N> abs(vec<float, N> x) { return ::fabs(x); }
 template <int N> METAL_FUNC vec<half, N> abs(vec<half, N> x) { return ::fabs(x); }
 template <typename T> METAL_FUNC T fma(T a, T b, T c) { return ::fma(a, b, c); }
@@ -374,7 +378,7 @@ METAL_FUNC bool isfinite(bfloat x) { return ::isfinite((float)x); }
 // bfloat, for which OpenCL has none. The parameter types are exact, so a vector or an integer is not taken; a half
 // widens to the float one, sign and all.
 template <typename = void> METAL_FUNC bool signbit(float x) { return (as_uint(x) >> 31) != 0u; }
-template <typename = void> METAL_FUNC bool signbit(bfloat x) { return (as_uint((float)x) >> 31) != 0u; }
+template <typename = void> METAL_FUNC bool signbit(bfloat x) { return (as_type<ushort>(x) >> 15) != 0u; }
 // Metal's frexp and modf give their second result through a reference (`frexp(a, ex)` with `int ex`); OpenCL's take a
 // pointer. No reference binds the pointer of the OpenCL spelling `frexp(a, &ex)`, so that call stays the builtin's.
 template <typename T, typename E> METAL_FUNC T frexp(T x, E& exponent) { return ::frexp(x, &exponent); }
@@ -389,8 +393,11 @@ template <typename T, typename I> METAL_FUNC T modf(T x, I& whole) { return ::mo
 #define M2V_MATH1_BF(N) template <int = 0> METAL_FUNC bfloat N(bfloat x) { return (bfloat)::N((float)x); }
 M2V_MATH1_BF(exp) M2V_MATH1_BF(exp2) M2V_MATH1_BF(log) M2V_MATH1_BF(log2) M2V_MATH1_BF(sqrt) M2V_MATH1_BF(rsqrt)
 M2V_MATH1_BF(tanh) M2V_MATH1_BF(sin) M2V_MATH1_BF(cos) M2V_MATH1_BF(floor) M2V_MATH1_BF(ceil) M2V_MATH1_BF(round)
-M2V_MATH1_BF(rint) M2V_MATH1_BF(trunc) M2V_MATH1_BF(fabs)
+M2V_MATH1_BF(rint) M2V_MATH1_BF(trunc)
 #undef M2V_MATH1_BF
+template <int = 0> METAL_FUNC bfloat fabs(bfloat x) {
+  return numeric_limits<bfloat>::from_bits((ushort)(as_type<ushort>(x) & 0x7FFFu));
+}
 template <int = 0> METAL_FUNC bfloat pow(bfloat x, bfloat y) { return (bfloat)::pow((float)x, (float)y); }
 #endif
 

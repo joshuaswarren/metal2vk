@@ -130,6 +130,21 @@ class ApplyScripts(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"{name}: {r.stderr}")
             self.assertIn("already", r.stdout.lower(), name)
 
+    def test_relative_shuffle_applies_and_preserves_the_absolute_writer(self):
+        script = HERE / "apply-relative-shuffle.py"
+        call, writer = literal("CALL", script), literal("WRITER", script)
+        root = tree({PROD: call + writer})
+        r = run(script, root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = (root / PROD).read_text()
+        self.assertIn("CapabilityGroupNonUniformShuffleRelative", text)
+        self.assertIn("Call->getArgOperand(0) << Call->getArgOperand(1)", text)
+        self.assertIn(writer + literal("RELATIVE_CASES", script), text)
+        self.assertIn(call, text)
+        r = run(script, root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((root / PROD).read_text(), text)
+
     def test_m2v_marker_applies_and_is_idempotent(self):
         root = tree({"lib/Compiler.cpp":
                      "header\n"
