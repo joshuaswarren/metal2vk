@@ -2107,9 +2107,8 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             row["primary"] = row["features"][0]
             return row, {}, [], m4
         txt = ll.read_text()
-    # A packed view is compatible with the original descriptor bytes but not
-    # with mixed scalar accesses to the same argument. The pass proves a single
-    # typed view per buffer; LICM handles aliasing and loop entry independently.
+    # Prove the packed view before strength reduction can replace scaled
+    # indices with new induction variables. LICM handles aliasing and loop entry.
     if ("-DM2V_PACKED_GEMV" in (*M2V_DEFS, *defs) and not psb_case(tag)
             and not any(p.tags.get("coherent") for p in params if p.kernel_decl)):
         packed, loads, stores = packed_gemv_memory.coalesce(txt)
@@ -2125,6 +2124,16 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
                 return row, {}, [], m4
             cleaned.replace(ll)
             row["packed_gemv"] = {"vector_loads": loads, "vector_stores": stores}
+    # induction-variable strength reduction + redundant-phi folding: iv*factor muls become
+    # one add per iteration and trivial phis collapse — fewer ALU ops in GEMM inner loops
+    # for clspv to emit (no-op when the module has no canonical recurrences)
+    rc, out, _ = sh([sys.executable, str(HERE / "iv_strength.py"), str(ll)])
+    if rc != 0:
+        row["ir"] = "FAIL"
+        row["error"] = (out.strip().splitlines() or ["iv_strength failed"])[-1][:140]
+        row["features"] = ["ivs:" + norm_msg(row["error"])]
+        row["primary"] = row["features"][0]
+        return row, {}, [], m4
     spv = d / "spv" / (tag + ".spv")
     spv.parent.mkdir(parents=True, exist_ok=True)
     psb = psb_case(tag)
