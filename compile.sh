@@ -97,13 +97,15 @@ for c in $CASES; do
       fi ;;
   esac
   case " ${M2V_DEFS:-} " in
-    *" -DM2V_FUSE_WORKGROUP_PHASES "*)
-      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_workgroup_phases.py" "$OUT/$c.spv"; then
+    *" -DM2V_BATCH_WORKGROUP_ATOMICS "*)
+      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_workgroup_atomics.py" "$OUT/$c.spv"; then
         rm -f "$OUT/$c.spv"
         continue
       fi ;;
-    *" -DM2V_BATCH_WORKGROUP_ATOMICS "*)
-      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_workgroup_atomics.py" "$OUT/$c.spv"; then
+  esac
+  case " ${M2V_DEFS:-} " in
+    *" -DM2V_FUSE_WORKGROUP_PHASES "*)
+      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_workgroup_phases.py" "$OUT/$c.spv"; then
         rm -f "$OUT/$c.spv"
         continue
       fi ;;
