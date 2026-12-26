@@ -185,7 +185,7 @@ template <bool OWN, typename T> METAL_FUNC T m2v_simd_prefix_product(T x) {
 // VK_SUBGROUP_FEATURE_ARITHMETIC_BIT. Multiplication wraps modulo 2^32;
 // leave floating-point, bfloat and non-32-bit overloads on the portable path.
 #define M2V_INTEGER_PRODUCT(NAME, SYMBOL)                                                                             \
-  extern "C" uint SYMBOL(uint) __attribute__((convergent, const));                                                      \
+  extern "C" uint SYMBOL(uint) __attribute__((convergent));                                                            \
   METAL_FUNC uint NAME(uint x) { return SYMBOL(x); }                                                                   \
   METAL_FUNC int NAME(int x) { return as_type<int>(SYMBOL(as_type<uint>(x))); }
 M2V_INTEGER_PRODUCT(simd_product, m2v_subgroup_product_u32)
