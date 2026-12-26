@@ -502,6 +502,11 @@ fn waiter_loop(device: Arc<DeviceInner>, queue: Weak<QueueInner>, rx: Receiver<S
     if let Some(q) = queue.upgrade() {
         *q.finisher_tid.lock() = Some(finisher.thread().id());
     }
+    // Vulkan consumes these arrays during queue_submit2. Keep their storage
+    // on the submitter; only the owning job and waits travel to the finisher.
+    let mut cb_infos = Vec::new();
+    let mut wait_infos = Vec::new();
+    let mut signal_infos = Vec::new();
     while let Ok(job) = rx.recv() {
         let queue = job.cbs.first().and_then(|cb| cb.queue.upgrade());
         // Test-only delay so lifecycle tests can land a caller-side drop while
@@ -527,30 +532,24 @@ fn waiter_loop(device: Arc<DeviceInner>, queue: Weak<QueueInner>, rx: Receiver<S
             .as_ref()
             .map(|q| std::mem::take(&mut *q.pending_waits.lock()))
             .unwrap_or_default();
-        let raws: Vec<vk::CommandBuffer> = job.cbs.iter().map(|c| c.raw).collect();
-        let wait_infos: Vec<vk::SemaphoreSubmitInfo> = waits
-            .iter()
-            .map(|(e, v)| {
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(e.semaphore)
-                    .value(*v)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            })
-            .collect();
-        let cb_infos: Vec<vk::CommandBufferSubmitInfo> = raws
-            .iter()
-            .map(|c| vk::CommandBufferSubmitInfo::default().command_buffer(*c))
-            .collect();
-        let signal_infos: Vec<vk::SemaphoreSubmitInfo> = job
-            .signals
-            .iter()
-            .map(|(e, v)| {
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(e.semaphore)
-                    .value(*v)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            })
-            .collect();
+        cb_infos.clear();
+        cb_infos.extend(job.cbs.iter().map(|cb| {
+            vk::CommandBufferSubmitInfo::default().command_buffer(cb.raw)
+        }));
+        wait_infos.clear();
+        wait_infos.extend(waits.iter().map(|(event, value)| {
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(event.semaphore)
+                .value(*value)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        }));
+        signal_infos.clear();
+        signal_infos.extend(job.signals.iter().map(|(event, value)| {
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(event.semaphore)
+                .value(*value)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        }));
         let submit_infos = [vk::SubmitInfo2::default()
             .wait_semaphore_infos(&wait_infos)
             .signal_semaphore_infos(&signal_infos)
