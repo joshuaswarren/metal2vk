@@ -30,6 +30,18 @@ the patched `clspv`, `spirv-tools`). Binaries come from the same environment as 
 Set `CLSPV` to an absolute executable path. The current fingerprint code opens that path to hash the binary.
 A bare PATH name passes tool validation but fails fingerprinting when no matching file exists in the working directory.
 
+## Workgroup read forwarding (opt-in)
+
+`M2V_DEFS=-DM2V_FORWARD_WORKGROUP_READS` reuses scalar tile loads across complete,
+straight-line workgroup fence phases when the allocation cannot escape and has
+no store in either phase. A write invalidates the whole allocation, even when
+its index differs. Volatile or otherwise specially ordered loads are not
+forwarded. The pass leaves all barriers and stores in place.
+
+The [lavapipe receipt](../bench/workgroup-reads-lavapipe-abba.json) measures a
+synthetic repeated-read tile. It is software Vulkan timing, not physical GPU or
+model throughput. This optimization is off by default.
+
 ## Math options
 
 `--native-builtins none|fma` chooses how `fma()` is translated.
@@ -74,6 +86,18 @@ argument beats an inherited `M2V_NATIVE_BUILTINS`; with no argument the variable
 An empty argument is rejected; only an unset or empty variable means `none`. Adding the field changed every cache key
 once, including the default recipe's: entries from an older `m2v-compile` are misses, not wrong hits.
 
+### Packed subgroup relay (opt-in)
+
+Use `M2V_DEFS=-DM2V_PACKED_SUBGROUP_RELAY` when a shader shuffles both 16-bit
+halves of a packed `uint` from the same subgroup lane. The compiler can relay
+the original word once and unpack it locally, including when the halfwords
+carry FP16 or BF16 payloads. It does not move memory operations, combine
+intra-invocation vector shuffles, or add a Vulkan capability.
+
+See the [matched software Vulkan receipt](../bench/packed-relay-lavapipe-abba.json)
+and `bench/packed_relay_abba.py`. Physical GPU throughput is not inferred from
+the lavapipe timings. The pass is off by default.
+
 ### Native relative subgroup shuffles (opt-in)
 
 For devices with compute subgroups and `VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT`, set
@@ -85,6 +109,36 @@ Only consume results from active, in-range source lanes. Metal and the native SP
 other lanes undefined; unlike the portable shim, the opt-in path does not substitute the caller's
 value. Descending-offset GEMV reductions that only store lane zero's result meet this condition for
 full subgroups. The recipe does not change the kernel's required subgroup size.
+
+## Independent Workgroup phases (opt-in)
+
+Set `M2V_DEFS=-DM2V_FUSE_WORKGROUP_PHASES` to run a SPIR-V pass that schedules ready
+Workgroup tile stores before an existing fence when those stores access independent,
+non-escaping allocations. The pass leaves the producer and closing fences in place
+and only rewrites straight-line runs where it can remove at least two full Workgroup
+barriers. The default recipe is unchanged.
+
+The [ABBA receipt](../bench/workgroup-phases-lavapipe-abba.json) records counts, bit
+parity against a CPU reference, and Vulkan timestamps for synthetic multi-tile shaders
+on Mesa lavapipe. It does not measure Apple Silicon or RADV hardware.
+
+## Runtime-divisor integer division strength reduction (opt-in)
+
+Set `M2V_DEFS=-DM2V_FAST_RUNTIME_DIV` to strength-reduce loop-invariant runtime
+unsigned 32-bit `OpUDiv` and `OpUMod` operations in SPIR-V. For a non-constant
+divisor `d` dominating a structured `OpLoopMerge` loop's unique unconditional
+preheader (or reused across at least three distinct dividends in one straight-line
+block), the pass hoists one reciprocal `m = OpUDiv(0xFFFFFFFF, d == 0 ? 1 : d)`
+and lowers inner divisions and remainders to core SPIR-V `OpUMulExtended` plus a
+single branchless remainder correction, sharing the product when both quotient
+and remainder are computed for the same `(x, d)`. The pass requires no additional
+SPIR-V capabilities, leaves compile-time constants and signed divisions intact,
+and keeps the default recipe unchanged.
+
+The [ABBA receipt](../bench/fast-div-lavapipe-abba.json) records counts, bit-exact
+parity against a Python integer oracle (including boundary divisors `1`, `2^31 + 1`,
+`2^32 - 1`, and a 0-trip loop with `d = 0`), and Vulkan timestamps on Mesa lavapipe.
+It does not measure physical GPU or end-to-end model throughput.
 
 ### Shared-word subgroup votes (opt-in)
 

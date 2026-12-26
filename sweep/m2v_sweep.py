@@ -2172,6 +2172,10 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["detail"] = "\n".join(lines[:6])[:600]
         return row, {}, [], m4
     row["spv"] = "ok"
+    if "-DM2V_PACKED_SUBGROUP_RELAY" in M2V_DEFS:
+        from spv_packed_relay import rewrite_file
+
+        row["packed_subgroup_relays"] = rewrite_file(spv)
     if spv_subgroup_vote.FLAG in M2V_DEFS:
         data, folded, coalesced = spv_subgroup_vote.optimize(spv.read_bytes())
         if folded or coalesced:
@@ -2201,10 +2205,26 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             row["coherent"]["system"] = {"args": system_coherent, "module": note}
         else:
             row["coherent"] = {"args": system_coherent, "module": note}
+    from spv_vector import rewrite as vector_peepholes
+
+    try:
+        data, counts = vector_peepholes(spv.read_bytes())
+    except spv_coherent.NotCoherent:
+        # a malformed module is spirv-val's call, not the peephole's: fall
+        # through so the row records the validator's FAIL like any other
+        counts = None
+    if counts and counts.instructions_removed:
+        spv.write_bytes(data)
+        row["vector_peepholes"] = vars(counts)
     if "-DM2V_PACKED_FIELD_INSERT" in M2V_DEFS:
         from spv_insert import rewrite_file
 
         row["packed_field_joins"] = rewrite_file(spv)
+    if "-DM2V_FORWARD_WORKGROUP_READS" in M2V_DEFS:
+        from spv_workgroup_reads import rewrite_file
+
+        loads, chains = rewrite_file(spv)
+        row["workgroup_read_forwarding"] = {"loads": loads, "chains": chains}
     if "-DM2V_BATCH_WORKGROUP_ATOMICS" in M2V_DEFS:
         from spv_workgroup_atomics import rewrite_file
 
@@ -2213,6 +2233,14 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_strided_tile import rewrite_file
 
         row["workgroup_tiles_padded"] = rewrite_file(spv)
+    if "-DM2V_FUSE_WORKGROUP_PHASES" in M2V_DEFS:
+        from spv_workgroup_phases import rewrite_file
+
+        row["workgroup_phases_fused"] = rewrite_file(spv)
+    if "-DM2V_FAST_RUNTIME_DIV" in M2V_DEFS:
+        from spv_fast_div import rewrite_file
+
+        row["fast_runtime_divs"] = rewrite_file(spv)
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"

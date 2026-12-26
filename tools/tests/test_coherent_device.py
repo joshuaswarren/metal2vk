@@ -122,6 +122,15 @@ class Pass(unittest.TestCase):
         self.assertEqual(ops[at - 1], (OP["decorate"], [PTR, NON_WRITABLE]))    # after the module's last annotation
         self.assertEqual(ops[at + 1][0], OP["constant"])                        # and before the first type or constant
 
+    def test_bad_framing_of_an_unrelated_instruction_is_refused(self):
+        data, _ = module([(0, 0, 0)])
+        for count in (0, 2):
+            with self.subTest(count=count):
+                bad = data + struct.pack("<I", (count << 16) | 253)  # OpReturn
+                with self.assertRaisesRegex(spv_coherent.NotCoherent,
+                                            f"malformed instruction at word {len(data) // 4}"):
+                    spv_coherent.decorate(bad, [0])
+
     def test_twice_is_once(self):
         data, _ = module([(0, 0, 0), (1, 0, 1)])
         once, added, _ = spv_coherent.decorate(data, [0, 1])

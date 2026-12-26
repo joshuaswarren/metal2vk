@@ -1,0 +1,49 @@
+name: Workgroup read forwarding
+
+on:
+  pull_request:
+    paths: &read-paths
+      - '.github/workflows/workgroup-reads.yml'
+      - 'sweep/spv_workgroup_reads.py'
+      - 'sweep/spv_coherent.py'
+      - 'sweep/m2v_sweep.py'
+      - 'compile.sh'
+      - 'bench/workgroup_reads_abba.py'
+      - 'tools/tests/test_spv_workgroup_reads.py'
+      - 'm2v-run.c'
+  push:
+    branches: [main]
+    paths: *read-paths
+
+permissions:
+  contents: read
+
+jobs:
+  workgroup-reads-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SPIR-V tools and lavapipe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq spirv-tools glslang-tools libvulkan-dev mesa-vulkan-drivers
+      - name: Check SPIR-V matching and visibility boundaries
+        run: python3 -m unittest discover -s tools/tests -p test_spv_workgroup_reads.py -v
+      - name: Compare tile parity, SPIR-V counts and Vulkan ABBA timing
+        env:
+          LP_NUM_THREADS: 1
+        run: |
+          set -euo pipefail
+          cc -O2 m2v-run.c -lvulkan -o "$RUNNER_TEMP/m2v-reads-run"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          python3 bench/workgroup_reads_abba.py --runner "$RUNNER_TEMP/m2v-reads-run" \
+            --out "$RUNNER_TEMP/workgroup-reads" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workgroup-reads-abba
+          path: |
+            ${{ runner.temp }}/workgroup-reads/receipt.json
+            ${{ runner.temp }}/workgroup-reads/*.spvasm
+          if-no-files-found: error

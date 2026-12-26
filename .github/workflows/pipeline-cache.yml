@@ -1,0 +1,71 @@
+name: Host pipeline cache
+
+on:
+  pull_request:
+    paths: &cache-paths
+      - '.github/workflows/pipeline-cache.yml'
+      - 'host/m2v-host/src/device.rs'
+      - 'host/m2v-host/src/library.rs'
+      - 'host/m2v-host/src/pipeline.rs'
+      - 'host/m2v-host/src/encoder.rs'
+      - 'host/m2v-host/tests/gpu_pipeline_cache.rs'
+      - 'host/m2v-host/examples/pipeline_cache_bench.rs'
+      - 'bench/pipeline_cache_abba.py'
+  push:
+    branches: [main]
+    paths: *cache-paths
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline-cache-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install lavapipe Vulkan runtime
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mesa-vulkan-drivers vulkan-validationlayers
+      - name: Run m2v-host unit and GPU pipeline-cache parity tests
+        env:
+          M2V_GPU: "1"
+        working-directory: host
+        run: |
+          set -euo pipefail
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          cargo test -p m2v-host --release --lib
+          cargo test -p m2v-host --release --features test-hooks --test gpu_pipeline_cache -- --nocapture
+          cargo test -p m2v-host --release --features test-hooks --test gpu_encoder_bind --test gpu_pipeline_variants --test gpu_descriptors --test gpu_dispatch_chain
+      - name: Matched ABBA benchmark (base vs HEAD) on lavapipe
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          LP_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          (cd host && cargo build -p m2v-host --release --example pipeline_cache_bench)
+          git worktree add --detach "$RUNNER_TEMP/base-wt" "$BASE_SHA"
+          mkdir -p "$RUNNER_TEMP/base-wt/host/m2v-host/examples"
+          cp host/m2v-host/examples/pipeline_cache_bench.rs "$RUNNER_TEMP/base-wt/host/m2v-host/examples/"
+          (cd "$RUNNER_TEMP/base-wt/host" && cargo build -p m2v-host --release --example pipeline_cache_bench)
+          python3 bench/pipeline_cache_abba.py \
+            --baseline "$RUNNER_TEMP/base-wt/host/target/release/examples/pipeline_cache_bench" \
+            --candidate "host/target/release/examples/pipeline_cache_bench" \
+            --fixture "host/m2v-host/tests/fixtures/vary_add.m2vlib" \
+            --out "$RUNNER_TEMP/pipeline-cache-abba.json" \
+            --repeats 32 --distinct 24 --queues 4 --cycles 9 \
+            --baseline-sha "$BASE_SHA" \
+            --candidate-sha "$(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: pipeline-cache-abba
+          path: ${{ runner.temp }}/pipeline-cache-abba.json
+          if-no-files-found: error
