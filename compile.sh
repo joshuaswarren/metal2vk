@@ -3,6 +3,7 @@
 # Usage: compile.sh OUTDIR [case ...]
 # env: UZU_ROOT (uzu checkout), CLSPV (patched clspv binary), CLANG, OPT (LLVM opt of the same version as clang),
 #      M2V_DEFS (extra clang flags, e.g. -DM2V_NO_COOPMAT),
+#      M2V_CONSTANT_GEP_PLUGIN (optional LLVM pass plugin for invariant constant-buffer addresses),
 #      M2V_OPT (clang optimisation flags; default is the typed-GEP route below; the old route is
 #      M2V_OPT="-O2 -fno-slp-vectorize -fno-vectorize -mllvm -inline-threshold=100000")
 # clang is the front end because it accepts the generic-address-space-free C++ for OpenCL dialect that makes Metal's `thread`
@@ -49,6 +50,11 @@ for c in $CASES; do
       [ -s "$OUT/$c.opt.ll" ] && mv "$OUT/$c.opt.ll" "$OUT/$c.ll"
       ;;
   esac
+  if [ -n "${M2V_CONSTANT_GEP_PLUGIN:-}" ]; then
+    "$OPT" -load-pass-plugin "$M2V_CONSTANT_GEP_PLUGIN" -passes='function(m2v-hoist-constant-gep),verify' \
+      -S "$OUT/$c.ll" -o "$OUT/$c.gep.ll" || exit 1
+    mv "$OUT/$c.gep.ll" "$OUT/$c.ll"
+  fi
   # scoped-alias metadata (and the noalias.scope.decl calls that carry its domains) is in a form the LLVM inside clspv rejects; it is
   # only an optimisation hint
   sed -i -E 's/, !(alias\.scope|noalias) ![0-9]+//g; /llvm\.experimental\.noalias\.scope\.decl/d' "$OUT/$c.ll"
