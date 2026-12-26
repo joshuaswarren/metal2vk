@@ -122,6 +122,24 @@ The [ABBA receipt](../bench/workgroup-phases-lavapipe-abba.json) records counts,
 parity against a CPU reference, and Vulkan timestamps for synthetic multi-tile shaders
 on Mesa lavapipe. It does not measure Apple Silicon or RADV hardware.
 
+## Runtime-divisor integer division strength reduction (opt-in)
+
+Set `M2V_DEFS=-DM2V_FAST_RUNTIME_DIV` to strength-reduce loop-invariant runtime
+unsigned 32-bit `OpUDiv` and `OpUMod` operations in SPIR-V. For a non-constant
+divisor `d` dominating a structured `OpLoopMerge` loop's unique unconditional
+preheader (or reused across at least three distinct dividends in one straight-line
+block), the pass hoists one reciprocal `m = OpUDiv(0xFFFFFFFF, d == 0 ? 1 : d)`
+and lowers inner divisions and remainders to core SPIR-V `OpUMulExtended` plus a
+single branchless remainder correction, sharing the product when both quotient
+and remainder are computed for the same `(x, d)`. The pass requires no additional
+SPIR-V capabilities, leaves compile-time constants and signed divisions intact,
+and keeps the default recipe unchanged.
+
+The [ABBA receipt](../bench/fast-div-lavapipe-abba.json) records counts, bit-exact
+parity against a Python integer oracle (including boundary divisors `1`, `2^31 + 1`,
+`2^32 - 1`, and a 0-trip loop with `d = 0`), and Vulkan timestamps on Mesa lavapipe.
+It does not measure physical GPU or end-to-end model throughput.
+
 ### Shared-word subgroup votes (opt-in)
 
 Set `M2V_DEFS=-DM2V_SUBGROUP_VOTE_FOLD` to combine multiple same-block tests

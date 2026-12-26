@@ -1,0 +1,410 @@
+{
+  "scope": "synthetic Vulkan runtime-divisor division/modulo benchmarks on reported device (software lavapipe, not physical GPU or end-to-end model throughput)",
+  "cpu_affinity": [
+    11
+  ],
+  "lp_num_threads": "1",
+  "spirv_val": "SPIRV-Tools v2023.1 unknown hash, 2023-02-15T14:03:51",
+  "cases": {
+    "loop_divmod_nd": {
+      "name": "loop_divmod_nd",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 128,
+      "local_size": 64,
+      "iters": 24,
+      "cycles": 9,
+      "params": [
+        13,
+        17,
+        32
+      ],
+      "rewritten_ops": 4,
+      "before": {
+        "function_ops": 39,
+        "udivs": 2,
+        "umods": 2,
+        "umul_extended": 0,
+        "sha256": "98d018c141c4f504774397f32e416d97ccff5a525713322b16f73250bc4c9570"
+      },
+      "after": {
+        "function_ops": 59,
+        "udivs": 2,
+        "umods": 0,
+        "umul_extended": 2,
+        "sha256": "596ec55e17b07a696cb62fc4c1790cf01fa2c387003f9e662f5f8eea3695f7f4"
+      },
+      "oracle_sha256": "7a36658a4027e98d49bfd7058c0d95519a292c2fa2305072a5124938b1b44e04",
+      "order": "ABBA",
+      "baseline_median_us": 99057.95,
+      "candidate_median_us": 16255.75,
+      "paired_median_speedup": 6.632428015935495,
+      "paired_speedups": [
+        10.542630786071161,
+        7.739237991888834,
+        6.632428015935495,
+        5.493070897770637,
+        5.55539060743523,
+        5.786657597321055,
+        18.080469244645137,
+        6.519288777290441,
+        7.0106882253770495
+      ],
+      "faster_pairs": 9,
+      "rounds": [
+        {
+          "a1_us": 75888.0,
+          "b1_us": 17666.2,
+          "b2_us": 19241.4,
+          "a2_us": 313215.2,
+          "ratio": 10.542630786071161
+        },
+        {
+          "a1_us": 206003.6,
+          "b1_us": 28600.1,
+          "b2_us": 14895.5,
+          "a2_us": 130619.2,
+          "ratio": 7.739237991888834
+        },
+        {
+          "a1_us": 84864.3,
+          "b1_us": 18345.8,
+          "b2_us": 15189.4,
+          "a2_us": 137555.5,
+          "ratio": 6.632428015935495
+        },
+        {
+          "a1_us": 68899.3,
+          "b1_us": 18325.7,
+          "b2_us": 14535.7,
+          "a2_us": 111610.7,
+          "ratio": 5.493070897770637
+        },
+        {
+          "a1_us": 65917.9,
+          "b1_us": 13952.9,
+          "b2_us": 16292.3,
+          "a2_us": 102106.0,
+          "ratio": 5.55539060743523
+        },
+        {
+          "a1_us": 96009.9,
+          "b1_us": 14426.0,
+          "b2_us": 14242.0,
+          "a2_us": 69882.0,
+          "ratio": 5.786657597321055
+        },
+        {
+          "a1_us": 75916.3,
+          "b1_us": 18225.9,
+          "b2_us": 15257.7,
+          "a2_us": 529482.9,
+          "ratio": 18.080469244645137
+        },
+        {
+          "a1_us": 73224.1,
+          "b1_us": 16916.8,
+          "b2_us": 19881.8,
+          "a2_us": 166676.6,
+          "ratio": 6.519288777290441
+        },
+        {
+          "a1_us": 144980.1,
+          "b1_us": 16219.2,
+          "b2_us": 14506.2,
+          "a2_us": 70426.1,
+          "ratio": 7.0106882253770495
+        }
+      ],
+      "boundary_parity": [
+        {
+          "d0": 1,
+          "d1": 1,
+          "trips": 8,
+          "sha256": "ed5c691ca172bea0bc86dc714a1e14d28b4a2c8b3e18b9ed6263e2e655c7dbd8"
+        },
+        {
+          "d0": 2,
+          "d1": 3,
+          "trips": 8,
+          "sha256": "43a9a2c6249afd37c6d6679f0dec2d269702b6c28e5025b1ea1c633d4a28ddaf"
+        },
+        {
+          "d0": 7,
+          "d1": 13,
+          "trips": 8,
+          "sha256": "f6a30c7ffebdc0150387e9d0942a2291e0cb26ba9ca922a49ed1972d971cf8ec"
+        },
+        {
+          "d0": 65535,
+          "d1": 65537,
+          "trips": 8,
+          "sha256": "94fa0008592ca5314a2c185245c574db715d857dbd618f412148d4af71be3a10"
+        },
+        {
+          "d0": 2147483647,
+          "d1": 2147483648,
+          "trips": 8,
+          "sha256": "caf417961d6f45147720c62f62a58f4a3ad72c5af693fdcc6b822bc67fff115d"
+        },
+        {
+          "d0": 2147483649,
+          "d1": 4294967295,
+          "trips": 8,
+          "sha256": "1ebd4f084328f6d2a844044cd5df9ddb24d3a2646726f1ad3c23db5247eae0ea"
+        },
+        {
+          "d0": 0,
+          "d1": 0,
+          "trips": 0,
+          "sha256": "5341e6b2646979a70e57653007a1f310169421ec9bdd9f1a5648f75ade005af1"
+        }
+      ]
+    },
+    "loop_udiv_only": {
+      "name": "loop_udiv_only",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 128,
+      "local_size": 64,
+      "iters": 24,
+      "cycles": 9,
+      "params": [
+        29
+      ],
+      "rewritten_ops": 1,
+      "before": {
+        "function_ops": 30,
+        "udivs": 1,
+        "umods": 0,
+        "umul_extended": 0,
+        "sha256": "e48dc04fba8cf2c0173c7f3d143ebce3d35cff0680e42e962448b7e51ba6cb4e"
+      },
+      "after": {
+        "function_ops": 39,
+        "udivs": 1,
+        "umods": 0,
+        "umul_extended": 1,
+        "sha256": "5fde078cefc432099ef0fad764c31a869e195e77e6bbb0a3976216960c51d999"
+      },
+      "oracle_sha256": "ad070b7fbafb9622c329f47dccd379e613eed171b50d6c20302f212ff71bd623",
+      "order": "ABBA",
+      "baseline_median_us": 66505.6,
+      "candidate_median_us": 18815.2,
+      "paired_median_speedup": 3.252894479507008,
+      "paired_speedups": [
+        1.953047188945533,
+        4.258358954394068,
+        3.558885559207568,
+        1.4689456850135871,
+        3.8573999304389903,
+        3.252894479507008,
+        2.4095363378264745,
+        3.155414287633136,
+        3.9735144202851798
+      ],
+      "faster_pairs": 9,
+      "rounds": [
+        {
+          "a1_us": 57853.2,
+          "b1_us": 49337.3,
+          "b2_us": 21808.6,
+          "a2_us": 81098.1,
+          "ratio": 1.953047188945533
+        },
+        {
+          "a1_us": 80220.1,
+          "b1_us": 18300.5,
+          "b2_us": 19201.2,
+          "a2_us": 79475.6,
+          "ratio": 4.258358954394068
+        },
+        {
+          "a1_us": 56994.1,
+          "b1_us": 17399.4,
+          "b2_us": 17071.7,
+          "a2_us": 65684.6,
+          "ratio": 3.558885559207568
+        },
+        {
+          "a1_us": 72525.6,
+          "b1_us": 17243.2,
+          "b2_us": 77552.0,
+          "a2_us": 66723.4,
+          "ratio": 1.4689456850135871
+        },
+        {
+          "a1_us": 81130.5,
+          "b1_us": 19665.0,
+          "b2_us": 20012.4,
+          "a2_us": 71921.1,
+          "ratio": 3.8573999304389903
+        },
+        {
+          "a1_us": 65176.7,
+          "b1_us": 20532.9,
+          "b2_us": 18429.2,
+          "a2_us": 61562.9,
+          "ratio": 3.252894479507008
+        },
+        {
+          "a1_us": 64525.3,
+          "b1_us": 16692.8,
+          "b2_us": 43361.7,
+          "a2_us": 80178.2,
+          "ratio": 2.4095363378264745
+        },
+        {
+          "a1_us": 26428.5,
+          "b1_us": 31082.6,
+          "b2_us": 14331.5,
+          "a2_us": 116871.8,
+          "ratio": 3.155414287633136
+        },
+        {
+          "a1_us": 56883.2,
+          "b1_us": 13922.3,
+          "b2_us": 17075.7,
+          "a2_us": 66287.8,
+          "ratio": 3.9735144202851798
+        }
+      ]
+    },
+    "straight_line_multi_div": {
+      "name": "straight_line_multi_div",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 128,
+      "local_size": 64,
+      "iters": 96,
+      "cycles": 9,
+      "params": [
+        19
+      ],
+      "rewritten_ops": 16,
+      "before": {
+        "function_ops": 61,
+        "udivs": 8,
+        "umods": 8,
+        "umul_extended": 0,
+        "sha256": "ee67c36b713f9b94dd7d4760be26161cd927cd2743450a4ab65209712137725f"
+      },
+      "after": {
+        "function_ops": 120,
+        "udivs": 1,
+        "umods": 0,
+        "umul_extended": 8,
+        "sha256": "61120a62e09d6c901ffaf86a5a74d66df7dd111e56c13fd60d07e8be3f201649"
+      },
+      "oracle_sha256": "5cee5c2f402954d87501d8221d0af9b0558ba1a5612426740452cb14664cdc1f",
+      "order": "ABBA",
+      "baseline_median_us": 64427.5,
+      "candidate_median_us": 30025.199999999997,
+      "paired_median_speedup": 2.0862166864763116,
+      "paired_speedups": [
+        1.833141285703459,
+        2.5103720422714164,
+        1.3110250761659246,
+        1.9802135939657661,
+        3.0906060233841806,
+        1.843035607397506,
+        2.2329014364633752,
+        2.5028109578932805,
+        2.0862166864763116
+      ],
+      "faster_pairs": 9,
+      "rounds": [
+        {
+          "a1_us": 68208.8,
+          "b1_us": 28442.5,
+          "b2_us": 36211.6,
+          "a2_us": 50311.3,
+          "ratio": 1.833141285703459
+        },
+        {
+          "a1_us": 58506.8,
+          "b1_us": 35921.2,
+          "b2_us": 30979.8,
+          "a2_us": 109439.6,
+          "ratio": 2.5103720422714164
+        },
+        {
+          "a1_us": 62621.1,
+          "b1_us": 36892.9,
+          "b2_us": 69782.1,
+          "a2_us": 77232.5,
+          "ratio": 1.3110250761659246
+        },
+        {
+          "a1_us": 57591.4,
+          "b1_us": 29836.3,
+          "b2_us": 36279.8,
+          "a2_us": 73332.6,
+          "ratio": 1.9802135939657661
+        },
+        {
+          "a1_us": 87493.6,
+          "b1_us": 27141.4,
+          "b2_us": 24962.2,
+          "a2_us": 73538.1,
+          "ratio": 3.0906060233841806
+        },
+        {
+          "a1_us": 57240.3,
+          "b1_us": 37896.2,
+          "b2_us": 26590.4,
+          "a2_us": 61610.8,
+          "ratio": 1.843035607397506
+        },
+        {
+          "a1_us": 72142.8,
+          "b1_us": 31729.7,
+          "b2_us": 30214.1,
+          "a2_us": 66171.6,
+          "ratio": 2.2329014364633752
+        },
+        {
+          "a1_us": 45853.5,
+          "b1_us": 21198.0,
+          "b2_us": 22168.0,
+          "a2_us": 62683.4,
+          "ratio": 2.5028109578932805
+        },
+        {
+          "a1_us": 67505.8,
+          "b1_us": 25367.6,
+          "b2_us": 29403.7,
+          "a2_us": 46759.0,
+          "ratio": 2.0862166864763116
+        }
+      ]
+    }
+  }
+}
