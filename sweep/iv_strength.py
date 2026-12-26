@@ -200,31 +200,6 @@ def dominators(blocks, succs):
     return dom
 
 
-def live_lines(defs, op, rhs, ghost, protected):
-    """Lines that must stay: every instruction that is not a pure def or a marker, plus — by
-    reverse reachability — whatever feeds them, plus the defs a module-scope directive can
-    still name. The rest is dead text."""
-    deletable = set(ghost) | {i for n, i in defs.items() if op[i] in PURE}
-    alive, work = set(), [i for i in rhs if i not in deletable]
-    work += [defs[n] for n in protected if n in defs]
-    while work:
-        i = work.pop()
-        if i in alive:
-            continue
-        alive.add(i)
-        for t in TOKEN.finditer(rhs[i]):
-            d = defs.get(t.group())
-            if d is not None:
-                work.append(d)
-    # A marker that names a removed value must not survive it (a dangling operand is invalid
-    # IR); a marker of a live value stays — the scope info is wanted.
-    for i in ghost:
-        if not any(t.group() in defs and defs[t.group()] not in alive
-                   for t in TOKEN.finditer(rhs[i])):
-            alive.add(i)
-    return alive
-
-
 def transform_body(body, protected):
     """One function body's lines -> (lines, changed). A fixpoint over three rewrites."""
     fresh_i = [0]
@@ -406,11 +381,37 @@ def transform_body(body, protected):
                     subst[m_name] = sr
                     drop.add(defs[m_name])
 
-        # ---- dead text the rewrites leave behind. A def that is a substitution target is
-        # not dead: the renamed uses land on it this round.
+        # ---- dead text the rewrites leave behind. Only a def whose death this pass
+        # caused goes out: a pure def joins the kill set when every use of it is already
+        # deleted and at least one of those uses died this round. A def that was dead
+        # before the pass — no uses, or only uses that stay — is left byte for byte.
+        # A def that is a substitution target is not dead: the renamed uses land on it.
         keep = {defs[v] for v in subst.values() if v in defs}
-        dead = {i for i in rhs
-                if i not in live_lines(defs, op, rhs, ghost, protected)} - drop - keep
+        insert_refs = {t.group() for lines in insert.values() for t_line in lines
+                       for t in TOKEN.finditer(t_line)}
+        kill = set(drop)
+        moved = True
+        while moved:
+            moved = False
+            for n, i in defs.items():
+                if (i in kill or i in keep or op[i] not in PURE
+                        or n in protected or n in insert_refs):
+                    continue
+                uses = [u for u in refs.get(n, ()) if u != i and u not in ghost]
+                if uses and all(u in kill for u in uses):
+                    kill.add(i)
+                    moved = True
+        # A marker that names a removed value must not survive it (a dangling operand is
+        # invalid IR); a marker of a kept value stays.
+        for i in ghost:
+            if i in kill:
+                continue
+            for t in TOKEN.finditer(rhs[i]):
+                d = defs.get(t.group())
+                if d is not None and d in kill:
+                    kill.add(i)
+                    break
+        dead = kill - drop
         if not subst and not dead:
             break
         # Chains are acyclic: a phi's replacement is a non-phi, an arg, or strictly
