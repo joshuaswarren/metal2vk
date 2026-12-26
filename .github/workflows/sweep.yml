@@ -201,6 +201,12 @@ jobs:
           SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
           SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
         run: python3 -m unittest discover -s tools/tests -p test_barrier_flags.py -v
+      - name: Packed Q4/Q8 GEMV IR, memory instruction counts and lavapipe parity
+        env:
+          M2V_REQUIRE_E2E: 1
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+        run: python3 -m unittest discover -s sweep/tests -p test_packed_gemv_memory.py -v
       - name: Compile the matmul2d and convolution2d cooperative-matrix paths, h1_scan and the SIMD-group votes
         env:
           M2V_REQUIRE_E2E: 1  # a missing tool fails here instead of skipping
