@@ -18,6 +18,7 @@ import os
 import pathlib
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,7 @@ class Kernel:
         if row["val"] != "ok":
             raise AssertionError(f"{name}: no valid SPIR-V: {row['error']}")
         self.args = [a["name"] for a in row["args"] if a["kind"] != "builtin"]
+        self.paths = paths
         ir = re.sub(r"(?m)^target (datalayout|triple) = .*$", "", paths["ll"].read_text())
         ir = re.sub(r"\bspir_(kernel|func) ", "", ir)
         if re.search(r"\bdouble\b", ir):
@@ -318,6 +320,39 @@ class Shim(HostRun):
     def test_narrowing_to_bfloat(self):
         x = values("float32", 22)
         self.same_bits(self.elementwise("narrow", "float", "bfloat", "bfloat(a[i])", x), narrow(x), "bfloat16")
+
+    def test_bfloat_abs_and_neg_lower_to_bitwise_ops_without_rne_narrow(self):
+        """bfloat abs() and unary negation compile to single 16-bit bitwise ops
+        (OpBitwiseAnd / OpBitwiseXor) instead of widening to float and running
+        the 10-instruction RNE + NaN narrow sequence."""
+        dis = os.environ.get("SPIRV_DIS") or shutil.which("spirv-dis")
+        for name, expr, want_op, spv_op in (
+            ("bf_abs_opt", "abs(a[i])", UNARY["Abs"], "OpBitwiseAnd"),
+            ("bf_neg_opt", "-a[i]", UNARY["Negative"], "OpBitwiseXor"),
+        ):
+            with self.subTest(name=name):
+                x = values("bfloat16", 24)
+                msl = self.dir / f"{name}.metal"
+                msl.write_text(
+                    f"#include <metal_stdlib>\nusing namespace metal;\n"
+                    f"kernel void {name}(device const bfloat* a [[buffer(0)]], "
+                    f"device bfloat* b [[buffer(1)]], uint i [[thread_position_in_grid]]) {{ b[i] = {expr}; }}\n"
+                )
+                out = np.zeros(len(x), "u2")
+                k = Kernel(msl, name, self.dir)
+                k((len(x),), a=x, b=out)
+                self.same_bits(out, want_op("bfloat16", x), "bfloat16")
+                ir = k.paths["ll"].read_text()
+                self.assertNotIn("select i1", ir)
+                if dis and (os.path.isabs(dis) and pathlib.Path(dis).exists() or shutil.which(dis)):
+                    spv_txt = subprocess.run(
+                        [dis, "--no-color", str(k.paths["spv"])],
+                        capture_output=True, text=True, check=True,
+                    ).stdout
+                    self.assertIn(spv_op, spv_txt)
+                    self.assertNotIn("OpFNegate", spv_txt)
+                    self.assertNotIn(" FAbs ", spv_txt)
+                    self.assertNotIn("OpSelect", spv_txt)
 
     def test_logging_is_accepted_and_writes_nothing(self):
         # what MLX's logging.h selects for Metal 3.2 and later
