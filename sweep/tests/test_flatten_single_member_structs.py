@@ -61,11 +61,79 @@ class StructShapeGuardTest(unittest.TestCase):
         self.assertTrue(flatten.needs_struct_shape(
             "s.v", "  %g = getelementptr %s.v, ptr %p, i64 0, i32 0"))
 
+    def test_nested_array_member_walk_refuses(self):
+        # [M x [N x %s]] hides the struct inside a second array: the flat
+        # [N x %s] element-type fullmatch never fired, so a trailing i32 0
+        # member walk survived flattening and left an index into the bare
+        # vector — LLVM accepts that index, but it is exactly the unaccounted
+        # shape the pass refuses to hand clspv.
+        body = "  %g = getelementptr [2 x [4 x %s.v]], ptr %p, i64 0, i32 1, i32 %d, i32 0"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+
+    def test_struct_field_member_walk_refuses(self):
+        # { %s, i32 } carries the candidate as a member; the last i32 0
+        # walks into the former struct's own member.
+        body = "  %g = getelementptr { %s.v, i32 }, ptr %p, i64 0, i32 0, i32 0"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+
+    def test_trailing_struct_member_walk_refuses(self):
+        # { i32, %s } hides the candidate behind an inner comma: operand
+        # splitting cut the source type there, so the name was never seen
+        # and the walk was not refused.
+        body = "  %g = getelementptr { i32, %s.v }, ptr %p, i64 0, i32 1, i32 0"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+
+    def test_array_of_struct_member_walk_refuses(self):
+        # [4 x { i32, %s }]: pointer step + array select + struct select reach
+        # the candidate; the fourth index walks into it.
+        body = "  %g = getelementptr [4 x { i32, %s.v }], ptr %p, i64 0, i32 1, i32 1, i32 0"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+        # ...while the select that lands on the candidate itself is allowed.
+        body = "  %g = getelementptr [4 x { i32, %s.v }], ptr %p, i64 0, i32 1, i32 1"
+        self.assertFalse(flatten.needs_struct_shape("s.v", body))
+
+    def test_closed_sibling_bracket_does_not_inflate_depth(self):
+        # { [4 x i32], %s } has one enclosing level at the candidate — the
+        # sibling's [ ] pair is closed before the name appears. A three-index
+        # walk into the member must still refuse.
+        body = "  %g = getelementptr { [4 x i32], %s.v }, ptr %p, i64 0, i32 1, i32 0"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+        body = "  %g = getelementptr { [4 x i32], %s.v }, ptr %p, i64 0, i32 1"
+        self.assertFalse(flatten.needs_struct_shape("s.v", body))
+
+    def test_shallowest_occurrence_sets_the_bound(self):
+        # { [2 x %s], %s } carries the name twice: deeper inside the array
+        # member, shallower as a direct member. The walk past the shallow
+        # occurrence must refuse — the first match must not set the bound.
+        body = "  %g = getelementptr { [2 x %s.v], %s.v }, ptr %p, i64 0, i32 1, i32 0"
+        self.assertTrue(flatten.needs_struct_shape("s.v", body))
+        body = "  %g = getelementptr { [2 x %s.v], %s.v }, ptr %p, i64 0, i32 1"
+        self.assertFalse(flatten.needs_struct_shape("s.v", body))
+
+    def test_nested_element_index_is_allowed(self):
+        # Pointer step + one select per array level lands on the element:
+        # this is the dynamic-index case the pass exists to flatten, not a
+        # member walk.
+        body = "  %g = getelementptr [2 x [4 x %s.v]], ptr %p, i64 0, i32 1, i32 %d"
+        self.assertFalse(flatten.needs_struct_shape("s.v", body))
+
+    def test_nested_outer_index_only_is_allowed(self):
+        body = "  %g = getelementptr [2 x [4 x %s.v]], ptr %p, i64 0, i32 1"
+        self.assertFalse(flatten.needs_struct_shape("s.v", body))
+
     def test_operands_respects_quoted_commas(self):
         parts = flatten.operands(
             '[4 x %"struct.metal::pair<float, float>"], ptr %p, i64 0, i64 2, i32 0')
         self.assertEqual(len(parts), 5)
         self.assertEqual(parts[0].strip(), '[4 x %"struct.metal::pair<float, float>"]')
+
+    def test_operands_respects_commas_inside_type_delimiters(self):
+        parts = flatten.operands('{ i32, %s.v }, ptr %p, i64 0, i32 1, i32 0')
+        self.assertEqual(parts[0].strip(), '{ i32, %s.v }')
+        self.assertEqual(len(parts), 5)
+        parts = flatten.operands('[4 x { i32, %s.v }], ptr %p, i64 0, i32 1')
+        self.assertEqual(parts[0].strip(), '[4 x { i32, %s.v }]')
+        self.assertEqual(len(parts), 4)
 
 
 if __name__ == "__main__":

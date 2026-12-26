@@ -50,16 +50,27 @@ def spellings(name):
 
 
 def operands(rest):
-    """The comma-separated parts of an instruction tail, honouring the commas inside quoted names.
+    """The comma-separated parts of an instruction tail, honouring the commas inside quoted
+    names and nested type delimiters.
 
     A quoted type name may contain a comma — `%"struct.metal::pair<float, float>"` — and a plain
-    split(",") cuts that name in half, hiding both the source type and the member index that follows."""
+    split(",") cuts that name in half, hiding both the source type and the member index that follows.
+    A struct or array literal source such as `{ i32, %s }` or `[4 x { i32, %s }]` carries a comma of
+    its own: cutting there truncates the source type so the candidate name is never seen."""
     parts, cur, quoted = [], [], False
+    closers = {"[": "]", "{": "}", "(": ")"}
+    stack = []
     for ch in rest:
         if ch == '"':
             quoted = not quoted
             cur.append(ch)
-        elif ch == "," and not quoted:
+        elif not quoted and ch in closers:
+            stack.append(closers[ch])
+            cur.append(ch)
+        elif not quoted and stack and ch == stack[-1]:
+            stack.pop()
+            cur.append(ch)
+        elif ch == "," and not quoted and not stack:
             parts.append("".join(cur))
             cur = []
         else:
@@ -100,10 +111,25 @@ def needs_struct_shape(name, body):
             src = parts[0].strip()
             if re.fullmatch(toks, src):
                 return True
-            m = re.fullmatch(r"\[\d+ x (?:" + toks + r")\]", src)
-            if m:
-                # Indices are everything after the pointer operand; a third one walks the (former) struct.
-                if len(parts) - 2 > 2:
+            if re.search(toks, src):
+                # Indices reach the candidate after the pointer step plus one select per
+                # enclosing level ([N x ...], { ... }); one index past that walks into the
+                # former struct's member. The shallowest occurrence sets the bound — a
+                # deeper sibling aggregate ({ [4 x i32], %s }) must not inflate it — and an
+                # index that only lands on the element is the case this pass exists to
+                # flatten: clspv cannot lower a dynamic index into an aggregate element.
+                def _depth(pos):
+                    unquoted = re.sub(r'"[^"]*"', "", src[:pos])
+                    depth = 0
+                    for ch in unquoted:
+                        if ch in "[{":
+                            depth += 1
+                        elif ch in "]}":
+                            depth -= 1
+                    return depth
+
+                shallow = min(_depth(m.start()) for m in re.finditer(toks, src))
+                if len(parts) - 2 > 1 + shallow:
                     return True
         # By-value use: on a call, define or declare the type name directly followed by a value, function or
         # struct literal opening. (A store or phi spelling the type before a value or bracket list survives
