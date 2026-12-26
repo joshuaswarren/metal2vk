@@ -79,6 +79,32 @@ def parse_ptr(arg):
     return (int(m.group(1) or 0), int(m.group(2) or 0), m.group("val"))
 
 
+def copy_chunks(size, src_align, dst_align):
+    """Partition `size` bytes into `(offset, width, llvm_ty, align)` tuples.
+
+    Widens aligned copies to native 32-bit `i32` words (or 16-bit `i16` words)
+    instead of byte-by-byte `i8` loops, cutting IR/SPIR-V memory ops by up to
+    4x and avoiding subword 8-bit storage emulation on Vulkan/Honeykrisp.
+    Never claims more alignment than the lesser of both operands' declared
+    alignments (an omitted align attribute promises 1)."""
+    sal = src_align if src_align else 1
+    dal = dst_align if dst_align else 1
+    chunks = []
+    off = 0
+    rem = size
+    while rem > 0:
+        if rem >= 4 and (sal & 3) == 0 and (dal & 3) == 0 and (off & 3) == 0:
+            w, ty = 4, "i32"
+        elif rem >= 2 and (sal & 1) == 0 and (dal & 1) == 0 and (off & 1) == 0:
+            w, ty = 2, "i16"
+        else:
+            w, ty = 1, "i8"
+        chunks.append((off, w, ty, w))
+        off += w
+        rem -= w
+    return chunks
+
+
 def expand(txt, ptr_mode):
     """The module text with its mixed-address-space memcpys expanded -> (text, whether any was)."""
     psize = pointer_size(txt) if ptr_mode else 0
@@ -141,27 +167,28 @@ def expand(txt, ptr_mode):
                 out.append(f"{indent}%mcp{seq} = load {vop}ptr addrspace(1), ptr addrspace({src[0]}) {sptr}, align {sal}\n")
                 out.append(f"{indent}store {vop}ptr addrspace(1) %mcp{seq}, ptr addrspace({dst[0]}) {dptr}, align {dal}\n")
             continue
-        # loads first: every source byte, in offset order
+        # loads first: widest aligned word per chunk, in offset order
+        chunks = copy_chunks(size, src[1], dst[1])
         names = []
-        for i in range(size):
-            if i == 0:
+        for off, _w, ty, al in chunks:
+            if off == 0:
                 sptr = src[2]
             else:
                 seq += 1
-                out.append(f"{indent}%mcp{seq}g = getelementptr i8, ptr addrspace({src[0]}) {src[2]}, i64 {i}\n")
+                out.append(f"{indent}%mcp{seq}g = getelementptr i8, ptr addrspace({src[0]}) {src[2]}, i64 {off}\n")
                 sptr = f"%mcp{seq}g"
             seq += 1
-            out.append(f"{indent}%mcp{seq} = load {vop}i8, ptr addrspace({src[0]}) {sptr}, align 1\n")
+            out.append(f"{indent}%mcp{seq} = load {vop}{ty}, ptr addrspace({src[0]}) {sptr}, align {al}\n")
             names.append(f"%mcp{seq}")
         # then the stores, in offset order
-        for i in range(size):
-            if i == 0:
+        for (off, _w, ty, al), val in zip(chunks, names):
+            if off == 0:
                 dptr = dst[2]
             else:
                 seq += 1
-                out.append(f"{indent}%mcp{seq}g = getelementptr i8, ptr addrspace({dst[0]}) {dst[2]}, i64 {i}\n")
+                out.append(f"{indent}%mcp{seq}g = getelementptr i8, ptr addrspace({dst[0]}) {dst[2]}, i64 {off}\n")
                 dptr = f"%mcp{seq}g"
-            out.append(f"{indent}store {vop}i8 {names[i]}, ptr addrspace({dst[0]}) {dptr}, align 1\n")
+            out.append(f"{indent}store {vop}{ty} {val}, ptr addrspace({dst[0]}) {dptr}, align {al}\n")
 
     return "".join(out), changed
 
