@@ -153,6 +153,7 @@ jobs:
           python3 utils/fetch_sources.py --shallow
           # order matters: the f16 and matmul2d scripts need the lowering, the epilogue needs matmul2d, bf16-tile and int8 need the epilogue; list a new patch here
           for p in apply-coopmat-lowering.py apply-coopmat-f16.py apply-coopmat-matmul2d.py apply-coopmat-epilogue.py apply-coopmat-bf16-tile.py apply-coopmat-int8.py apply-m2v-marker.py apply-spec-constants.py apply-undef-pointer-type.py apply-simplify-ptr-bitcast-converge.py apply-untyped-gep-predicate.py apply-untyped-capability-gate.py apply-implicit-casts-converge.py apply-implicit-casts-hash-break.py apply-simplify-iteration-hash-break.py apply-simplify-no-exit.py apply-continue-latch.py apply-producer-private-ptr-access-chain.py apply-implicit-casts-lossless-merge.py apply-isolate-continue-exits.py apply-spb-converge.py apply-structured-merge-continue.py apply-bool-vector-bitcast.py apply-ptr-convert-route.py apply-pointer-type-fatal.py apply-producer-ptr-select.py apply-relative-shuffle.py; do python3 "$GITHUB_WORKSPACE/clspv-patches/$p" .; done
+          python3 ../clspv-patches/apply-integer-subgroup-product.py .
           cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCLSPV_BUILD_TESTS=OFF -B build
           ninja -C build clspv spirv-val spirv-dis
 
@@ -239,6 +240,12 @@ jobs:
         run: |
           sudo apt-get install -y -qq libvulkan-dev mesa-vulkan-drivers
           python3 -m unittest discover -s tools/tests -p test_relative_shuffle.py -v
+      - name: Native integer subgroup product Metal lowering and parity
+        env:
+          M2V_REQUIRE_E2E: 1
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+        run: python3 -m unittest discover -s tools/tests -p test_integer_subgroup_product.py -v
       - name: Matched subgroup vote instruction counts, parity and timing on lavapipe
         env:
           LP_NUM_THREADS: 2

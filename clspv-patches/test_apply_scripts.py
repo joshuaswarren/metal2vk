@@ -145,6 +145,32 @@ class ApplyScripts(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((root / PROD).read_text(), text)
 
+    def test_integer_product_preserves_existing_subgroup_writer_and_all_group_modes(self):
+        script = HERE / "apply-integer-subgroup-product.py"
+        call, writer = literal("CALL", script), literal("WRITER", script)
+        root = tree({PROD: call + writer})
+        result = run(script, root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = (root / PROD).read_text()
+        self.assertIn(writer + literal("WRITE_PRODUCT", script), text)
+        self.assertIn("CapabilityGroupNonUniformArithmetic", text)
+        for mode in ("Reduce", "InclusiveScan", "ExclusiveScan"):
+            self.assertIn("spv::GroupOperation" + mode, text)
+        self.assertIn("<< M2vProductOp << Call->getArgOperand(0)", text)
+        self.assertIn(call, text)
+        result = run(script, root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((root / PROD).read_text(), text)
+
+    def test_integer_product_rejects_producer_drift(self):
+        script = HERE / "apply-integer-subgroup-product.py"
+        call, writer = literal("CALL", script), literal("WRITER", script)
+        for original in (call, writer, call + call + writer):
+            with self.subTest(original=original):
+                root = tree({PROD: original})
+                self.assertNotEqual(run(script, root).returncode, 0)
+                self.assertEqual((root / PROD).read_text(), original)
+
     def test_m2v_marker_applies_and_is_idempotent(self):
         root = tree({"lib/Compiler.cpp":
                      "header\n"
