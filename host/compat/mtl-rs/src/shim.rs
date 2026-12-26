@@ -463,10 +463,10 @@ static TRACED: LazyLock<Mutex<std::collections::HashSet<String>>> =
 // Argument table
 // ---------------------------------------------------------------------------
 
-/// Argument-table entries in first-touch (commit) order; values update in place.
+/// Argument-table entries in first-touch (commit) order.
 #[derive(Debug, Default)]
 pub struct TableState {
-    pub(crate) entries: Vec<(u32, u64)>,
+    entries: Arc<Vec<(u32, u64)>>,
 }
 
 #[derive(Debug, Default)]
@@ -488,9 +488,13 @@ unsafe impl MTL4ArgumentTable for ArgumentTableShim {
     }
     fn set_address_at_index(&self, gpu_address: MTLGPUAddress, binding_index: usize) {
         let mut state = self.state.lock();
-        match state.entries.iter_mut().find(|(index, _)| *index == binding_index as u32) {
-            Some(entry) => entry.1 = gpu_address,
-            None => state.entries.push((binding_index as u32, gpu_address)),
+        let index = binding_index as u32;
+        if let Some(slot) = state.entries.iter().position(|&(i, _)| i == index) {
+            if state.entries[slot].1 != gpu_address {
+                Arc::make_mut(&mut state.entries)[slot].1 = gpu_address;
+            }
+        } else {
+            Arc::make_mut(&mut state.entries).push((index, gpu_address));
         }
     }
     fn host_state(&self) -> &Arc<Mutex<TableState>> {
@@ -714,13 +718,20 @@ impl ComputeEncoderShim {
         }
         let cmd = self.slot.lock().take().expect("m2v-host: command buffer already consumed");
         let mut encoder = cmd.begin().unwrap_or_else(|e| encode_failed("begin", e));
-        let mut table: Option<Arc<Mutex<TableState>>> = None;
+        let mut table = None;
+        let mut applied_table = None;
+        let mut current_pipeline = None;
         for op in self.ops.lock().drain(..) {
             match op {
                 RecordedOp::Barrier => encoder.barrier().unwrap_or_else(|e| encode_failed("barrier", e)),
                 RecordedOp::SetRefusedPipeline { .. } => {}
                 RecordedOp::SetPipeline(pipeline) => {
-                    encoder.set_pipeline(&pipeline).unwrap_or_else(|e| encode_failed("set_pipeline", e))
+                    // The host encoder clears its addresses only on a pipeline change.
+                    if !current_pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, &pipeline)) {
+                        encoder.set_pipeline(&pipeline).unwrap_or_else(|e| encode_failed("set_pipeline", e));
+                        current_pipeline = Some(pipeline);
+                        applied_table = None;
+                    }
                 },
                 RecordedOp::SetThreadgroupLength { index, bytes } => encoder
                     .set_threadgroup_memory_length(index, bytes)
@@ -732,19 +743,19 @@ impl ComputeEncoderShim {
                     encoder.fill(&dst, range, value).unwrap_or_else(|e| encode_failed("fill", e))
                 },
                 RecordedOp::DispatchThreads(threads, tpt) => {
-                    apply_table(&mut encoder, &table);
+                    apply_table(&mut encoder, table.as_deref(), &mut applied_table);
                     encoder
                         .dispatch_threads(threads, tpt)
                         .unwrap_or_else(|e| encode_failed("dispatch_threads", e));
                 },
                 RecordedOp::DispatchThreadgroups(groups, tpt) => {
-                    apply_table(&mut encoder, &table);
+                    apply_table(&mut encoder, table.as_deref(), &mut applied_table);
                     encoder
                         .dispatch_threadgroups(groups, tpt)
                         .unwrap_or_else(|e| encode_failed("dispatch_threadgroups", e));
                 },
                 RecordedOp::DispatchIndirect(address, tpt) => {
-                    apply_table(&mut encoder, &table);
+                    apply_table(&mut encoder, table.as_deref(), &mut applied_table);
                     encoder
                         .dispatch_indirect(address, tpt)
                         .unwrap_or_else(|e| encode_failed("dispatch_indirect", e));
@@ -774,11 +785,22 @@ impl Drop for ComputeEncoderShim {
     }
 }
 
-fn apply_table(encoder: &mut metal2vk::Encoder, table: &Option<Arc<Mutex<TableState>>>) {
-    let Some(state) = table else { return };
-    for (index, address) in state.lock().entries.iter().copied() {
+fn apply_table(
+    encoder: &mut metal2vk::Encoder,
+    table: Option<&Mutex<TableState>>,
+    applied: &mut Option<Arc<Vec<(u32, u64)>>>,
+) {
+    let Some(table) = table else { return };
+    // Observe live edits at each dispatch, like the uncached replay. Retaining
+    // the applied snapshot gives it stable identity even if the table is edited.
+    let state = table.lock();
+    if applied.as_ref().is_some_and(|prior| Arc::ptr_eq(prior, &state.entries)) {
+        return;
+    }
+    for &(index, address) in state.entries.iter() {
         encoder.set_address(index, address).unwrap_or_else(|e| encode_failed("set_address", e));
     }
+    *applied = Some(Arc::clone(&state.entries));
 }
 
 fn encode_failed(what: &str, error: metal2vk::Error) -> ! {
@@ -1127,6 +1149,27 @@ pub(crate) fn size3(size: MTLSize) -> [u32; 3] {
 }
 
 
+
+#[cfg(test)]
+mod table_tests {
+    use super::{Arc, ArgumentTableShim, MTL4ArgumentTable};
+
+    #[test]
+    fn table_edit_preserves_applied_snapshot() {
+        let table = ArgumentTableShim::new();
+        table.set_address_at_index(12, 3);
+        table.set_address_at_index(20, 1);
+        let applied = Arc::clone(&table.state.lock().entries);
+
+        table.set_address_at_index(12, 3);
+        assert!(Arc::ptr_eq(&applied, &table.state.lock().entries));
+
+        table.set_address_at_index(24, 3);
+        table.set_address_at_index(32, 2);
+        assert_eq!(&*applied, &[(3, 12), (1, 20)]);
+        assert_eq!(&*table.state.lock().entries, &[(3, 24), (1, 20), (2, 32)]);
+    }
+}
 
 #[cfg(test)]
 mod lazy_tests {

@@ -32,6 +32,8 @@ MEMORY_MODEL_VULKAN = 3
 REFLECTION = "NonSemantic.ClspvReflection."
 ARGUMENT_STORAGE_BUFFER = 3     # (kernel, ordinal, descriptor set, binding[, argument info]), each an id; the three numbers are constants
 ARGUMENTS = {3, 4, 5, 6, 7, 8, 9, 10, 11, 26, 27, 34, 35}   # every instruction that places a kernel argument: (kernel, ordinal, ...)
+COHERENCE_OPS = {OP_EXT_INST_IMPORT, OP_EXT_INST, OP_MEMORY_MODEL, OP_ENTRY_POINT, OP_CONSTANT,
+                 OP_CONSTANT_NULL, OP_VARIABLE, OP_DECORATE, OP_MEMBER_DECORATE}
 
 
 class NotCoherent(Exception):
@@ -54,6 +56,21 @@ def instructions(words):
         i += count
 
 
+def _coherence_instructions(words):
+    """Check every instruction's framing, but read operands only for coherence metadata."""
+    end = len(words)
+    at = 5
+    while at < end:
+        header = words[at]
+        stop = at + (header >> 16)
+        if stop == at or stop > end:
+            raise NotCoherent(f"malformed instruction at word {at}")
+        opcode = header & 0xFFFF
+        if opcode in COHERENCE_OPS:
+            yield stop, opcode, words[at + 1:stop]
+        at = stop
+
+
 def decorate(data, ordinals, count=None):
     """The module `data` (bytes) with the storage buffer of each kernel argument in `ordinals` decorated Coherent.
 
@@ -65,7 +82,8 @@ def decorate(data, ordinals, count=None):
     Raises NotCoherent when an argument the module places cannot be decorated."""
     if len(data) % 4 or len(data) < 20:
         raise NotCoherent("not a SPIR-V module")
-    words = list(struct.unpack(f"<{len(data) // 4}I", data))
+    raw = memoryview(data)
+    words = raw.cast("I") if sys.byteorder == "little" else struct.unpack(f"<{len(data) // 4}I", data)
     if words[0] != MAGIC:
         raise NotCoherent("not a little-endian SPIR-V module")
     requested = sorted(set(ordinals))
@@ -78,7 +96,7 @@ def decorate(data, ordinals, count=None):
     arguments = {}          # ordinal -> (descriptor set id, binding id)
     placed = []             # ordinal constant ids of every argument the module places
     last_decoration = None  # offset just past the last annotation
-    for at, opcode, ops in instructions(words):
+    for stop, opcode, ops in _coherence_instructions(words):
         if opcode == OP_EXT_INST_IMPORT and literal_string(ops[1:]).startswith(REFLECTION):
             reflection.add(ops[0])
         elif opcode == OP_MEMORY_MODEL and ops[1] == MEMORY_MODEL_VULKAN:
@@ -97,13 +115,13 @@ def decorate(data, ordinals, count=None):
         elif opcode == OP_CONSTANT_NULL:
             constant[ops[1]] = 0
         elif opcode == OP_DECORATE:
-            last_decoration = at + 1 + len(ops)
+            last_decoration = stop
             if ops[1] in (DECORATION_BINDING, DECORATION_DESCRIPTOR_SET):
                 where.setdefault(ops[0], {})[ops[1]] = ops[2]
             elif ops[1] == DECORATION_COHERENT:
                 coherent.add(ops[0])
         elif opcode == OP_MEMBER_DECORATE:
-            last_decoration = at + 1 + len(ops)
+            last_decoration = stop
         elif opcode == OP_VARIABLE and ops[2] == STORAGE_BUFFER:
             buffers.add(ops[1])
         elif opcode == OP_EXT_INST and ops[2] in reflection and ops[3] in ARGUMENTS and len(ops) >= 6:
@@ -138,8 +156,9 @@ def decorate(data, ordinals, count=None):
         new = []
         for variable in added:
             new += [(3 << 16) | OP_DECORATE, variable, DECORATION_COHERENT]
-        words[last_decoration:last_decoration] = new
-    return struct.pack(f"<{len(words)}I", *words), added, absent
+        offset = last_decoration * 4
+        data = b"".join((raw[:offset], struct.pack(f"<{len(new)}I", *new), raw[offset:]))
+    return data, added, absent
 
 
 def main():

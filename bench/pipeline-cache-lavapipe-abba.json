@@ -1,0 +1,502 @@
+{
+  "scope": "m2v-host pipeline cache on reported Vulkan device (matched fresh-process ABBA)",
+  "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+  "baseline_sha": "5c207af481a08fb1004b220c0339198e9fb25e02",
+  "candidate_sha": "perf/host-pipeline-cache",
+  "cpu_affinity": [
+    11
+  ],
+  "lp_num_threads": "1",
+  "repeats": 32,
+  "distinct_n": 24,
+  "queues_n": 4,
+  "cycles": 9,
+  "order": "ABBA",
+  "output_fnv1a": "6a4cbf1c0fa5b534",
+  "metrics": {
+    "repeated_create_us": {
+      "baseline_median_us": 21215.841,
+      "candidate_median_us": 663.954,
+      "paired_median_speedup": 30.17311623368526,
+      "paired_speedups": [
+        33.3209850569965,
+        25.541735370505357,
+        37.615406616797905,
+        29.981488291865332,
+        32.27338797653095,
+        28.003121355492592,
+        30.61869561910658,
+        30.138426588811868,
+        30.17311623368526
+      ],
+      "faster_pairs": 9
+    },
+    "cross_queue_tg_us": {
+      "baseline_median_us": 2257.5065,
+      "candidate_median_us": 769.354,
+      "paired_median_speedup": 2.9438519968059573,
+      "paired_speedups": [
+        6.156467905553206,
+        2.8233954900260194,
+        2.5249541537556026,
+        1.1051722700584754,
+        3.382469550435457,
+        3.821253538756206,
+        2.9438519968059573,
+        4.278056348310877,
+        2.8499834273426163
+      ],
+      "faster_pairs": 9
+    },
+    "dup_handle_encode_us": {
+      "baseline_median_us": 172.953,
+      "candidate_median_us": 116.419,
+      "paired_median_speedup": 1.3062520769765265,
+      "paired_speedups": [
+        1.0075193343214113,
+        1.4339599978646547,
+        1.3062520769765265,
+        1.3959884390948833,
+        1.0090201922316853,
+        1.6627029640091375,
+        1.0562086283635161,
+        1.1529144392880222,
+        1.4651234486342697
+      ],
+      "faster_pairs": 9
+    },
+    "distinct_create_us": {
+      "baseline_median_us": 4074.5465,
+      "candidate_median_us": 3688.67,
+      "paired_median_speedup": 1.0166663833203116,
+      "paired_speedups": [
+        0.9571526607683979,
+        0.9150407840532678,
+        1.1720287543328431,
+        1.0166663833203116,
+        0.9717921080671919,
+        1.3546565553295318,
+        0.8751354099027225,
+        1.0995223537105927,
+        1.0239792818510207
+      ],
+      "faster_pairs": 5
+    }
+  },
+  "rounds": [
+    [
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4200.796,
+        "repeated_create_us": 21777.042,
+        "cross_queue_tg_us": 8097.805,
+        "dup_handle_encode_us": 196.678,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4200.896,
+        "repeated_create_us": 651.494,
+        "cross_queue_tg_us": 761.704,
+        "dup_handle_encode_us": 156.129,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 5001.239,
+        "repeated_create_us": 902.812,
+        "cross_queue_tg_us": 918.353,
+        "dup_handle_encode_us": 165.708,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4607.052,
+        "repeated_create_us": 30013.965,
+        "cross_queue_tg_us": 2245.412,
+        "dup_handle_encode_us": 127.579,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      }
+    ],
+    [
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4044.937,
+        "repeated_create_us": 19470.411,
+        "cross_queue_tg_us": 2457.89,
+        "dup_handle_encode_us": 195.108,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4776.821,
+        "repeated_create_us": 958.922,
+        "cross_queue_tg_us": 717.284,
+        "dup_handle_encode_us": 111.149,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3675.87,
+        "repeated_create_us": 595.455,
+        "cross_queue_tg_us": 777.004,
+        "dup_handle_encode_us": 113.639,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3689.62,
+        "repeated_create_us": 20231.075,
+        "cross_queue_tg_us": 1761.076,
+        "dup_handle_encode_us": 127.229,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      }
+    ],
+    [
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4671.162,
+        "repeated_create_us": 25496.352,
+        "cross_queue_tg_us": 1994.534,
+        "dup_handle_encode_us": 175.228,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3926.308,
+        "repeated_create_us": 625.755,
+        "cross_queue_tg_us": 835.514,
+        "dup_handle_encode_us": 108.089,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3560.981,
+        "repeated_create_us": 765.764,
+        "cross_queue_tg_us": 853.283,
+        "dup_handle_encode_us": 156.719,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4104.156,
+        "repeated_create_us": 26846.201,
+        "cross_queue_tg_us": 2269.601,
+        "dup_handle_encode_us": 170.678,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      }
+    ],
+    [
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3239.493,
+        "repeated_create_us": 18016.222,
+        "cross_queue_tg_us": 1680.527,
+        "dup_handle_encode_us": 118.329,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3569.211,
+        "repeated_create_us": 581.365,
+        "cross_queue_tg_us": 2691.958,
+        "dup_handle_encode_us": 113.919,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3195.184,
+        "repeated_create_us": 647.695,
+        "cross_queue_tg_us": 582.755,
+        "dup_handle_encode_us": 104.749,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3637.64,
+        "repeated_create_us": 18832.826,
+        "cross_queue_tg_us": 1938.595,
+        "dup_handle_encode_us": 186.929,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      }
+    ],
+    [
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4318.795,
+        "repeated_create_us": 21113.727,
+        "cross_queue_tg_us": 2947.336,
+        "dup_handle_encode_us": 206.949,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3949.698,
+        "repeated_create_us": 633.485,
+        "cross_queue_tg_us": 907.302,
+        "dup_handle_encode_us": 174.428,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4978.229,
+        "repeated_create_us": 858.863,
+        "cross_queue_tg_us": 786.893,
+        "dup_handle_encode_us": 167.139,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4357.294,
+        "repeated_create_us": 27049.399,
+        "cross_queue_tg_us": 2783.227,
+        "dup_handle_encode_us": 137.699,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      }
+    ],
+    [
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4442.533,
+        "repeated_create_us": 20059.106,
+        "cross_queue_tg_us": 2012.783,
+        "dup_handle_encode_us": 206.128,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3671.24,
+        "repeated_create_us": 929.702,
+        "cross_queue_tg_us": 597.465,
+        "dup_handle_encode_us": 107.359,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3159.904,
+        "repeated_create_us": 593.995,
+        "cross_queue_tg_us": 592.925,
+        "dup_handle_encode_us": 103.639,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4811.321,
+        "repeated_create_us": 22609.166,
+        "cross_queue_tg_us": 2535.999,
+        "dup_handle_encode_us": 144.699,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      }
+    ],
+    [
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3584.011,
+        "repeated_create_us": 21317.955,
+        "cross_queue_tg_us": 2819.367,
+        "dup_handle_encode_us": 177.278,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3389.583,
+        "repeated_create_us": 734.944,
+        "cross_queue_tg_us": 808.943,
+        "dup_handle_encode_us": 130.869,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4878.83,
+        "repeated_create_us": 763.974,
+        "cross_queue_tg_us": 891.723,
+        "dup_handle_encode_us": 159.638,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3651.97,
+        "repeated_create_us": 24576.959,
+        "cross_queue_tg_us": 2187.142,
+        "dup_handle_encode_us": 129.558,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      }
+    ],
+    [
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4413.974,
+        "repeated_create_us": 18789.916,
+        "cross_queue_tg_us": 2356.91,
+        "dup_handle_encode_us": 110.069,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 4063.267,
+        "repeated_create_us": 676.414,
+        "cross_queue_tg_us": 593.155,
+        "dup_handle_encode_us": 106.729,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3450.452,
+        "repeated_create_us": 593.985,
+        "cross_queue_tg_us": 612.205,
+        "dup_handle_encode_us": 165.639,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3847.528,
+        "repeated_create_us": 19497.911,
+        "cross_queue_tg_us": 2799.688,
+        "dup_handle_encode_us": 203.948,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      }
+    ],
+    [
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3972.007,
+        "repeated_create_us": 22359.458,
+        "cross_queue_tg_us": 1882.305,
+        "dup_handle_encode_us": 188.469,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3701.47,
+        "repeated_create_us": 758.694,
+        "cross_queue_tg_us": 735.094,
+        "dup_handle_encode_us": 118.919,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3415.382,
+        "repeated_create_us": 612.535,
+        "cross_queue_tg_us": 631.615,
+        "dup_handle_encode_us": 108.139,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      },
+      {
+        "device": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "repeats": 32,
+        "distinct_n": 24,
+        "queues_n": 4,
+        "distinct_create_us": 3315.502,
+        "repeated_create_us": 19014.794,
+        "cross_queue_tg_us": 2012.793,
+        "dup_handle_encode_us": 144.199,
+        "output_fnv1a": "6a4cbf1c0fa5b534"
+      }
+    ]
+  ]
+}
