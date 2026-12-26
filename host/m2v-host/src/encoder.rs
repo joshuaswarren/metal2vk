@@ -78,6 +78,47 @@ fn layout_compatible(
     a_bindings == b_bindings && push_ranges_equal(a_push_size, b_push_size)
 }
 
+/// The vkCmdFillBuffer size for `range` on a `len`-byte buffer, or the error
+/// to report. `end <= start` refuses: `end - start` would underflow and even
+/// the empty case is an invalid command (VUID-vkCmdFillBuffer-size-00025;
+/// Metal's own contract wants a non-empty range).
+fn fill_size(range: &std::ops::Range<u64>, len: u64) -> Result<u64> {
+    if range.start % 4 != 0 || range.end % 4 != 0 {
+        return Err(Error::Invalid(format!(
+            "fill: range {range:?} must be 4-byte aligned (Vulkan constraint; Metal allows any byte)"
+        )));
+    }
+    if range.end <= range.start || range.end > len {
+        return Err(Error::Invalid(format!(
+            "fill: range {range:?} is empty or outside the buffer"
+        )));
+    }
+    Ok(range.end - range.start)
+}
+
+/// The region checks for vkCmdCopyBuffer. `offset + size` must not wrap: an
+/// offset near u64::MAX makes the sum wrap under the length bound and hands
+/// the driver a wild copy region. A zero size is an invalid command
+/// (VUID-VkBufferCopy-size-01988).
+fn copy_size(
+    src_offset: u64,
+    dst_offset: u64,
+    size: u64,
+    src_len: u64,
+    dst_len: u64,
+) -> Result<()> {
+    if src_offset % 4 != 0 || dst_offset % 4 != 0 || size % 4 != 0 {
+        return Err(Error::Invalid("copy: offsets and size must be 4-byte aligned".into()));
+    }
+    if size == 0
+        || src_offset.checked_add(size).unwrap_or(u64::MAX) > src_len
+        || dst_offset.checked_add(size).unwrap_or(u64::MAX) > dst_len
+    {
+        return Err(Error::Invalid("copy: range outside a buffer".into()));
+    }
+    Ok(())
+}
+
 /// Cached pipelines specialised for one base pipeline's dynamic threadgroup
 /// lengths. The entry pins the base `Arc` so the pointer key cannot be
 /// recycled by a new allocation while the entry lives.
@@ -220,20 +261,13 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
 
     /// vkCmdFillBuffer; the Vulkan command requires 4-byte-aligned offset/size.
     pub fn fill(&mut self, dst: &Arc<crate::Buffer>, range: std::ops::Range<u64>, value: u8) -> Result<()> {
-        if range.start % 4 != 0 || range.end % 4 != 0 {
-            return Err(Error::Invalid(format!(
-                "fill: range {range:?} must be 4-byte aligned (Vulkan constraint; Metal allows any byte)"
-            )));
-        }
-        if range.end > dst.len() as u64 {
-            return Err(Error::Invalid("fill: range outside buffer".into()));
-        }
+        let size = fill_size(&range, dst.len() as u64)?;
         unsafe {
             self.cb.device.device.cmd_fill_buffer(
                 self.cb.raw,
                 dst.buffer,
                 range.start,
-                range.end - range.start,
+                size,
                 u32::from_ne_bytes([value; 4]),
             );
         }
@@ -250,12 +284,7 @@ pub(crate) fn new(cb: Arc<crate::queue::CbInner>) -> Self {
         dst_offset: u64,
         size: u64,
     ) -> Result<()> {
-        if src_offset % 4 != 0 || dst_offset % 4 != 0 || size % 4 != 0 {
-            return Err(Error::Invalid("copy: offsets and size must be 4-byte aligned".into()));
-        }
-        if src_offset + size > src.len() as u64 || dst_offset + size > dst.len() as u64 {
-            return Err(Error::Invalid("copy: range outside a buffer".into()));
-        }
+        copy_size(src_offset, dst_offset, size, src.len() as u64, dst.len() as u64)?;
         unsafe {
             self.cb.device.device.cmd_copy_buffer(
                 self.cb.raw,
@@ -670,8 +699,43 @@ impl Drop for Encoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_bits, layout_compatible};
+    use super::{constant_bits, copy_size, fill_size, layout_compatible};
     use crate::ConstantValue;
+
+    /// A reversed or empty range must refuse before `end - start` runs:
+    /// `8..4` underflows u64 into a ~2^64-byte vkCmdFillBuffer (release) or a
+    /// panic across the FFI boundary (debug), and `4..4` is an invalid
+    /// zero-size command either way. This is the arg order of the neighbouring
+    /// copy entry point (offset, length), so a caller that mixes the two
+    /// conventions lands here.
+    #[test]
+    fn fill_size_refuses_reversed_and_empty_ranges() {
+        assert!(fill_size(&(8..4), 4096).is_err(), "reversed range");
+        assert!(fill_size(&(4..4), 4096).is_err(), "empty range");
+        assert!(fill_size(&(4096..4), 4096).is_err(), "reversed, start in bounds");
+        assert!(fill_size(&(0..8192), 4096).is_err(), "end past the buffer");
+        assert_eq!(fill_size(&(8..16), 4096).unwrap(), 8);
+        assert_eq!(fill_size(&(0..4096), 4096).unwrap(), 4096);
+        // unaligned ends refuse before any length math
+        assert!(fill_size(&(1..4), 4096).is_err());
+        assert!(fill_size(&(0..4098), 8192).is_err());
+    }
+
+    /// `offset + size` near u64::MAX wraps under the length bound: the release
+    /// build would then record a vkCmdCopyBuffer with a wild offset instead of
+    /// refusing. A zero size is invalid Vulkan too.
+    #[test]
+    fn copy_size_refuses_wrapping_offsets_and_zero_size() {
+        // 2^64 - 4 is 4-aligned and +8 wraps to 4: under the old `offset + size > len`
+        // check both of these passed and reached vkCmdCopyBuffer.
+        assert!(copy_size(u64::MAX - 3, 0, 8, 4096, 4096).is_err(), "src end wraps to 4");
+        assert!(copy_size(0, u64::MAX - 3, 8, 4096, 4096).is_err(), "dst end wraps");
+        assert!(copy_size(0, 0, 0, 4096, 4096).is_err(), "zero size");
+        assert!(copy_size(4, 0, 4096, 4096, 4096).is_err(), "src end past len");
+        assert!(copy_size(0, 8, 4096, 4096, 4096).is_err(), "dst end past len");
+        copy_size(0, 4, 4096, 4096, 8192).unwrap();
+        copy_size(4092, 0, 4, 4096, 4096).unwrap();
+    }
 
     /// Set-0 compatibility needs identical binding tables AND identical
     /// push-constant ranges — a binding-table match alone lets a variant
