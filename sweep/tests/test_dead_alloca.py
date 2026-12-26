@@ -97,6 +97,14 @@ class LiveSlots(unittest.TestCase):
         out, changed = process(src)
         self.assertFalse(changed)
 
+    def test_storing_an_adapter_result_keeps_its_stack_slot(self):
+        src = module(
+            "  %slot = alloca [4 x i32], align 16\n"
+            "  %element = getelementptr [4 x i32], ptr %slot, i64 0, i64 1\n"
+            "  %generic = addrspacecast ptr %element to ptr addrspace(4)\n"
+            "  store ptr addrspace(4) %generic, ptr addrspace(1) %buf, align 8\n")
+        self.assertEqual(process(src), (src, False))
+
     def test_an_opaque_call_keeps_the_slot(self):
         src = module(
             "  %a = alloca i32, align 4\n"
