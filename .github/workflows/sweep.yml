@@ -170,7 +170,7 @@ jobs:
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm23.list
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-23 llvm-23 spirv-tools python3
+          sudo apt-get install -y -qq clang-23 llvm-23 spirv-tools python3 libvulkan-dev mesa-vulkan-drivers
       - name: Kernel sources
         run: git clone -q https://github.com/trymirai/uzu && git -C uzu checkout -q "$UZU_SHA"
       - name: Compile the reference cases
@@ -184,7 +184,13 @@ jobs:
             spirv-val --target-env vulkan1.3 "out/$c.spv" || { echo "::error::$c: spirv-val failed"; fail=1; }
           done
           exit $fail
-      - name: Compile the matmul2d and convolution2d cooperative-matrix paths, h1_scan, the SIMD-group votes and the barriers
+      - name: Measure Steel GEMM fence lowering and check parity on lavapipe
+        env:
+          M2V_REQUIRE_E2E: 1
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+        run: python3 -m unittest discover -s tools/tests -p test_barrier_flags.py -v
+      - name: Compile the matmul2d and convolution2d cooperative-matrix paths, h1_scan and the SIMD-group votes
         env:
           M2V_REQUIRE_E2E: 1  # a missing tool fails here instead of skipping
           SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
@@ -198,7 +204,6 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_multidimensional_index.py -v
           python3 -m unittest discover -s tools/tests -p test_h1_scan.py -v
           python3 -m unittest discover -s tools/tests -p test_simd_vote.py -v
-          python3 -m unittest discover -s tools/tests -p test_barrier_flags.py -v
           python3 -m unittest discover -s tools/tests -p test_coherent_device.py -v
           python3 -m unittest discover -s tools/tests -p test_signbit.py -v
           python3 -m unittest discover -s tools/tests -p test_constant_struct_copy.py -v
