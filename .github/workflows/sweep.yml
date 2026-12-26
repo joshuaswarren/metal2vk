@@ -34,8 +34,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Python deps
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy spirv-tools glslang-tools
+      - name: Python and independent compiler test tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy spirv-tools glslang-tools llvm libvulkan-dev mesa-vulkan-drivers
+      - name: Verify and measure packed-vector shuffle composition
+        env:
+          M2V_REQUIRE_E2E: 1
+        run: python3 -m unittest discover -s tools/tests -p test_spv_compose_shuffles.py -k Masks -k IndependentGate -v
       - name: Coverage gate CPU-only tests
         run: python3 -m unittest discover -s sweep/tests -p test_coverage.py -v
       - name: Every tracked test file is run by a workflow
@@ -223,6 +227,12 @@ jobs:
         run: |
           sudo apt-get install -y -qq libvulkan-dev mesa-vulkan-drivers
           python3 -m unittest discover -s tools/tests -p test_relative_shuffle.py -v
+      - name: Production clspv shuffle composition and LLVM verifier
+        env:
+          M2V_REQUIRE_E2E: 1
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+        run: python3 -m unittest discover -s tools/tests -p test_spv_compose_shuffles.py -k ClspvPipeline -v
       - name: Host-joined sources in the sweep's inventory
         env:
           M2V_REQUIRE_E2E: 1  # a missing clang fails here instead of skipping
