@@ -43,12 +43,15 @@ class StrengthReduction(unittest.TestCase):
             "  %more = icmp ult i32 %i.next, %n\n"
         )
         exit_ = "  br i1 %more, label %loop, label %done\ndone:\n" + TAIL
-        src = HEAD + LOOP + (
+        # Cleanup must not delete instructions already dead before the rewrite.
+        independent = "  %already_dead = mul i32 %n, %n\n"
+        src = HEAD + LOOP + independent + (
             "  %off = mul i32 %i, 16\n"
             "  store i32 %off, ptr addrspace(1) %buf, align 4\n"
         ) + latch + exit_
         expected = HEAD + LOOP + (
             "  %.ivsr.0 = phi i32 [ 0, %entry ], [ %.ivsr.1, %loop ]\n"
+        ) + independent + (
             "  store i32 %.ivsr.0, ptr addrspace(1) %buf, align 4\n"
         ) + latch + "  %.ivsr.1 = add i32 %.ivsr.0, 16\n" + exit_
         self.assertEqual(process(src), (expected, True))
