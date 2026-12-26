@@ -71,6 +71,8 @@ for c in $CASES; do
   # pointer members of kernel argument structs are inexpressible on 32-bit Vulkan; hoist the
   # loaded ones to buffer arguments and retype the dead ones (no-op otherwise)
   grep -qE '^%[A-Za-z0-9_.]+ = type \{.*ptr addrspace' "$OUT/$c.ll" && python3 "$H/sweep/hoist_struct_ptr_args.py" "$OUT/$c.ll" || true
+  # iv*factor muls become a stepping phi + one add per iteration; trivial phis collapse (no-op otherwise)
+  python3 "$H/sweep/iv_strength.py" "$OUT/$c.ll"
   PSB_FLAGS=$( [ "$PSB" = 1 ] && echo "--arch=spir64 --physical-storage-buffers" || true )
   # shellcheck disable=SC2086
   "$CLSPV" -x ir --cl-std=CLC++2021 --fp16 --inline-entry-points --spv-version=1.5 --long-vector $PSB_FLAGS "$OUT/$c.ll" -o "$OUT/$c.spv" > "$OUT/$c.clspv.log" 2>&1

@@ -2106,6 +2106,16 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             row["primary"] = row["features"][0]
             return row, {}, [], m4
         txt = ll.read_text()
+    # induction-variable strength reduction + redundant-phi folding: iv*factor muls become
+    # one add per iteration and trivial phis collapse — fewer ALU ops in GEMM inner loops
+    # for clspv to emit (no-op when the module has no canonical recurrences)
+    rc, out, _ = sh([sys.executable, str(HERE / "iv_strength.py"), str(ll)])
+    if rc != 0:
+        row["ir"] = "FAIL"
+        row["error"] = (out.strip().splitlines() or ["iv_strength failed"])[-1][:140]
+        row["features"] = ["ivs:" + norm_msg(row["error"])]
+        row["primary"] = row["features"][0]
+        return row, {}, [], m4
     spv = d / "spv" / (tag + ".spv")
     spv.parent.mkdir(parents=True, exist_ok=True)
     psb = psb_case(tag)
