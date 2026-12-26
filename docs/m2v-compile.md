@@ -97,6 +97,19 @@ The recipe is off by default. See the [matched Vulkan software receipt](../bench
 for the integer oracle, instruction counts and lavapipe ABBA; physical GPU timing
 is not covered by that receipt.
 
+### Native integer subgroup products (opt-in)
+
+Set `M2V_DEFS=-DM2V_NATIVE_INTEGER_SUBGROUP_PRODUCTS` with the patched clspv on
+devices that advertise compute `VK_SUBGROUP_FEATURE_ARITHMETIC_BIT`. The 32-bit
+integer `simd_product`, `simd_prefix_inclusive_product`, and
+`simd_prefix_exclusive_product` use native Vulkan subgroup arithmetic instead
+of ballot and shuffle loops. Only active lanes participate; an empty prefix
+has product one. Floating-point and bfloat products keep the portable path.
+
+The [ABBA receipt](../bench/subgroup-product-lavapipe-abba.json) measures this
+algorithm on a synthetic dense and divergent shader on Mesa lavapipe. It does
+not measure physical GPU or model throughput.
+
 ## Outputs
 
 A successful invocation writes two files. It does not clear previous outputs or unrelated files from DIR:

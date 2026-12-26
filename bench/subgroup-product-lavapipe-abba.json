@@ -1,0 +1,285 @@
+{
+  "scope": "Mesa lavapipe software Vulkan. Synthetic GLSL translation of the portable Metal shim versus native subgroup arithmetic. Not a physical GPU or model throughput result.",
+  "method": "Nine matched ABBA cycles per run, device timestamp queries, two warmups per arm. Both modules optimized with spirv-opt -O and validated with spirv-val. GLSL source, tool options, dispatch dimensions and input are identical within each comparison except the collective implementation. All output bytes match a CPU oracle and across the measured arms.",
+  "reproduce": "LP_NUM_THREADS=1 python3 bench/subgroup_product_abba.py --runner /path/to/m2v-run --out /tmp/product-abba (select the lavapipe ICD via VK_ICD_FILENAMES; use --sparse and/or --iters 48 for the other cases).",
+  "cases": [
+    {
+      "case": "dense",
+      "scope": "synthetic subgroup integer products; device timings, not model throughput",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 96,
+      "local_size": 64,
+      "sites": 32,
+      "cpu_affinity": [
+        18
+      ],
+      "lp_num_threads": "1",
+      "sparse": false,
+      "order": "ABBA",
+      "counts": {
+        "before": {
+          "function_ops": 305,
+          "imul_collectives": 0,
+          "ballots": 3,
+          "shuffles": 7,
+          "sha256": "7d85e9d37641ed096c24d49cbc59ab61c4e5b8aa24bdd1898a004fdf8c41773d"
+        },
+        "after": {
+          "function_ops": 58,
+          "imul_collectives": 3,
+          "ballots": 0,
+          "shuffles": 0,
+          "sha256": "4d0fcb9a1cf2f49186618b6abfbeab3fa1f9b856935ff046b17b71f0e3a5f975"
+        }
+      },
+      "checked_lanes_per_arm": 6144,
+      "output_sha256": "c66d92679d2df53fe26ad1efa62534110b159df811cea79b63a89b219c18491c",
+      "paired_speedups": [
+        1.7731335346305719,
+        1.2320971539099794,
+        0.973205174423704,
+        1.058471798328617,
+        0.7670556698373963,
+        1.0350282013056726,
+        1.3988650589481504,
+        0.9507914343506411,
+        0.786528311555214
+      ],
+      "paired_median_speedup": 1.0350282013056726,
+      "dispatches_per_arm": 24,
+      "faster_pairs": 5,
+      "median_us_per_dispatch": {
+        "before": 4072.9083,
+        "after": 3327.1938
+      }
+    },
+    {
+      "case": "dense-repeat",
+      "scope": "synthetic subgroup integer products; device timings, not model throughput",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 96,
+      "local_size": 64,
+      "sites": 32,
+      "cpu_affinity": [
+        18
+      ],
+      "lp_num_threads": "1",
+      "sparse": false,
+      "order": "ABBA",
+      "counts": {
+        "before": {
+          "function_ops": 305,
+          "imul_collectives": 0,
+          "ballots": 3,
+          "shuffles": 7,
+          "sha256": "7d85e9d37641ed096c24d49cbc59ab61c4e5b8aa24bdd1898a004fdf8c41773d"
+        },
+        "after": {
+          "function_ops": 58,
+          "imul_collectives": 3,
+          "ballots": 0,
+          "shuffles": 0,
+          "sha256": "4d0fcb9a1cf2f49186618b6abfbeab3fa1f9b856935ff046b17b71f0e3a5f975"
+        }
+      },
+      "checked_lanes_per_arm": 6144,
+      "output_sha256": "c66d92679d2df53fe26ad1efa62534110b159df811cea79b63a89b219c18491c",
+      "paired_speedups": [
+        1.7920870734416436,
+        1.4513762077694703,
+        1.0379312596011825,
+        0.698761896350067,
+        1.1417924181291383,
+        0.8979662428397487,
+        0.7469849931787176,
+        1.214409924519479,
+        0.7866016213706654
+      ],
+      "paired_median_speedup": 1.0379312596011825,
+      "dispatches_per_arm": 48,
+      "faster_pairs": 5,
+      "median_us_per_dispatch": {
+        "before": 3901.9292,
+        "after": 4476.1323
+      }
+    },
+    {
+      "case": "sparse",
+      "scope": "synthetic subgroup integer products; device timings, not model throughput",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 96,
+      "local_size": 64,
+      "sites": 32,
+      "cpu_affinity": [
+        18
+      ],
+      "lp_num_threads": "1",
+      "sparse": true,
+      "order": "ABBA",
+      "counts": {
+        "before": {
+          "function_ops": 305,
+          "imul_collectives": 0,
+          "ballots": 3,
+          "shuffles": 7,
+          "sha256": "7d85e9d37641ed096c24d49cbc59ab61c4e5b8aa24bdd1898a004fdf8c41773d"
+        },
+        "after": {
+          "function_ops": 58,
+          "imul_collectives": 3,
+          "ballots": 0,
+          "shuffles": 0,
+          "sha256": "4d0fcb9a1cf2f49186618b6abfbeab3fa1f9b856935ff046b17b71f0e3a5f975"
+        }
+      },
+      "checked_lanes_per_arm": 6144,
+      "output_sha256": "ff1327b2c4d784f00dc545d5b4d7f61b858dcd2e9d5723fb3f6884d976578d1f",
+      "paired_speedups": [
+        2.3953441176074692,
+        2.485170949514943,
+        2.412903801430129,
+        2.355043175993353,
+        1.9775119261639513,
+        1.4826781511949456,
+        2.5523291242017874,
+        2.4837153151161275,
+        2.24516278362458
+      ],
+      "paired_median_speedup": 2.3953441176074692,
+      "dispatches_per_arm": 24,
+      "faster_pairs": 9,
+      "median_us_per_dispatch": {
+        "before": 4314.2854,
+        "after": 1886.3042
+      }
+    },
+    {
+      "case": "sparse-repeat",
+      "scope": "synthetic subgroup integer products; device timings, not model throughput",
+      "device": {
+        "name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+        "type": "cpu",
+        "vendor_id": 65541,
+        "device_id": 0,
+        "api_version": "1.3.230",
+        "driver_version": 1,
+        "driver_id": 13,
+        "driver_name": "llvmpipe",
+        "driver_info": "Mesa 22.3.6 (LLVM 15.0.6)"
+      },
+      "groups": 96,
+      "local_size": 64,
+      "sites": 32,
+      "cpu_affinity": [
+        18
+      ],
+      "lp_num_threads": "1",
+      "sparse": true,
+      "order": "ABBA",
+      "counts": {
+        "before": {
+          "function_ops": 305,
+          "imul_collectives": 0,
+          "ballots": 3,
+          "shuffles": 7,
+          "sha256": "7d85e9d37641ed096c24d49cbc59ab61c4e5b8aa24bdd1898a004fdf8c41773d"
+        },
+        "after": {
+          "function_ops": 58,
+          "imul_collectives": 3,
+          "ballots": 0,
+          "shuffles": 0,
+          "sha256": "4d0fcb9a1cf2f49186618b6abfbeab3fa1f9b856935ff046b17b71f0e3a5f975"
+        }
+      },
+      "checked_lanes_per_arm": 6144,
+      "output_sha256": "ff1327b2c4d784f00dc545d5b4d7f61b858dcd2e9d5723fb3f6884d976578d1f",
+      "paired_speedups": [
+        2.285314721955871,
+        2.2829812801144307,
+        2.1401518883358475,
+        2.672532783194944,
+        1.8344421162806757,
+        2.5161800299735466,
+        1.8225493418973082,
+        2.920403869341133,
+        3.2932259528354475
+      ],
+      "paired_median_speedup": 2.285314721955871,
+      "dispatches_per_arm": 48,
+      "faster_pairs": 9,
+      "median_us_per_dispatch": {
+        "before": 4624.3385,
+        "after": 1804.0917
+      }
+    }
+  ],
+  "rounds": [
+    {"case": "dense", "cycle": 1, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 82106.9, "gpu_us": 82014.5}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 71668.1, "gpu_us": 71576.3}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 74448.0, "gpu_us": 74343.9}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 176953.4, "gpu_us": 176721.5}]},
+    {"case": "dense", "cycle": 2, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 81836.5, "gpu_us": 81725.3}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 78245.1, "gpu_us": 78134.5}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 107223.8, "gpu_us": 107105.6}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 148372.8, "gpu_us": 146508.5}]},
+    {"case": "dense", "cycle": 3, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 133829.2, "gpu_us": 133665.4}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 145280.8, "gpu_us": 145199.0}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 113704.2, "gpu_us": 113604.7}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 120342.0, "gpu_us": 118203.7}]},
+    {"case": "dense", "cycle": 4, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 110716.6, "gpu_us": 110602.1}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 133185.7, "gpu_us": 133070.1}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 81232.8, "gpu_us": 81147.7}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 116237.2, "gpu_us": 116141.4}]},
+    {"case": "dense", "cycle": 5, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 118959.6, "gpu_us": 118867.8}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 78246.9, "gpu_us": 78149.0}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 196690.0, "gpu_us": 196561.7}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 91968.3, "gpu_us": 91850.6}]},
+    {"case": "dense", "cycle": 6, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 78978.1, "gpu_us": 78889.5}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 90550.2, "gpu_us": 90440.3}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 69786.0, "gpu_us": 69676.4}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 86947.5, "gpu_us": 86835.8}]},
+    {"case": "dense", "cycle": 7, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 82812.9, "gpu_us": 82703.2}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 68718.2, "gpu_us": 68622.2}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 76853.4, "gpu_us": 76759.8}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 120815.2, "gpu_us": 120666.6}]},
+    {"case": "dense", "cycle": 8, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 103748.0, "gpu_us": 103649.0}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 122005.6, "gpu_us": 121925.8}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 71156.6, "gpu_us": 70932.9}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 79822.5, "gpu_us": 79719.4}]},
+    {"case": "dense", "cycle": 9, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 88790.8, "gpu_us": 88693.1}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 117083.3, "gpu_us": 116592.4}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 78673.3, "gpu_us": 78557.6}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 64907.3, "gpu_us": 64797.9}]},
+    {"case": "dense-repeat", "cycle": 1, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 615391.5, "gpu_us": 615276.0}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 265567.1, "gpu_us": 265456.7}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 205079.7, "gpu_us": 204950.8}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 227837.0, "gpu_us": 227735.2}]},
+    {"case": "dense-repeat", "cycle": 2, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 441417.0, "gpu_us": 440204.6}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 218258.1, "gpu_us": 218168.9}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 224248.9, "gpu_us": 224144.4}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 201852.8, "gpu_us": 201758.4}]},
+    {"case": "dense-repeat", "cycle": 3, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 199208.1, "gpu_us": 199110.3}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 237452.4, "gpu_us": 237341.8}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 236083.8, "gpu_us": 235972.3}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 292242.1, "gpu_us": 292157.2}]},
+    {"case": "dense-repeat", "cycle": 4, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 342404.6, "gpu_us": 342312.3}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 175064.8, "gpu_us": 174970.6}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 554290.6, "gpu_us": 554160.6}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 167276.4, "gpu_us": 167176.8}]},
+    {"case": "dense-repeat", "cycle": 5, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 326699.8, "gpu_us": 326610.6}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 200679.6, "gpu_us": 200574.4}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 239124.9, "gpu_us": 239029.5}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 175694.4, "gpu_us": 175325.8}]},
+    {"case": "dense-repeat", "cycle": 6, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 125323.1, "gpu_us": 125235.7}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 250982.4, "gpu_us": 250868.7}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 180566.3, "gpu_us": 180470.9}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 262232.4, "gpu_us": 262092.7}]},
+    {"case": "dense-repeat", "cycle": 7, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 128497.3, "gpu_us": 128409.8}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 221802.7, "gpu_us": 221728.2}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 185190.7, "gpu_us": 185086.8}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 175575.7, "gpu_us": 175474.9}]},
+    {"case": "dense-repeat", "cycle": 8, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 150582.9, "gpu_us": 150468.1}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 134578.3, "gpu_us": 134494.6}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 129479.8, "gpu_us": 129401.3}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 170101.3, "gpu_us": 170009.7}]},
+    {"case": "dense-repeat", "cycle": 9, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 143165.5, "gpu_us": 143066.4}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 214005.4, "gpu_us": 211539.8}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 138564.6, "gpu_us": 138472.7}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 132339.4, "gpu_us": 132254.0}]},
+    {"case": "sparse", "cycle": 1, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 118878.6, "gpu_us": 118789.4}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 50987.5, "gpu_us": 50909.6}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 45764.5, "gpu_us": 45669.3}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 112659.1, "gpu_us": 112550.3}]},
+    {"case": "sparse", "cycle": 2, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 96773.4, "gpu_us": 96705.6}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 46469.5, "gpu_us": 46375.6}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 40634.4, "gpu_us": 40521.4}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 119335.9, "gpu_us": 119248.3}]},
+    {"case": "sparse", "cycle": 3, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 106365.1, "gpu_us": 106263.8}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 42870.9, "gpu_us": 42755.0}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 42519.7, "gpu_us": 42426.1}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 99340.6, "gpu_us": 99270.0}]},
+    {"case": "sparse", "cycle": 4, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 101087.8, "gpu_us": 101016.3}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 65126.9, "gpu_us": 65028.7}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 43248.0, "gpu_us": 43168.0}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 153861.6, "gpu_us": 153791.6}]},
+    {"case": "sparse", "cycle": 5, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 143243.3, "gpu_us": 142983.2}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 64197.9, "gpu_us": 64096.4}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 49012.8, "gpu_us": 48932.4}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 80600.6, "gpu_us": 80532.6}]},
+    {"case": "sparse", "cycle": 6, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 102111.4, "gpu_us": 102005.9}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 80704.6, "gpu_us": 80592.1}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 51593.3, "gpu_us": 51434.8}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 93863.9, "gpu_us": 93747.5}]},
+    {"case": "sparse", "cycle": 7, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 201469.9, "gpu_us": 201370.3}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 79209.1, "gpu_us": 79061.5}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 43951.1, "gpu_us": 43853.8}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 112444.5, "gpu_us": 112350.0}]},
+    {"case": "sparse", "cycle": 8, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 97061.9, "gpu_us": 96961.1}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 40075.9, "gpu_us": 39983.6}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 39719.1, "gpu_us": 39618.8}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 100821.2, "gpu_us": 100748.6}]},
+    {"case": "sparse", "cycle": 9, "arms": [{"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 105156.8, "gpu_us": 105079.8}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 44648.6, "gpu_us": 44558.3}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 44990.3, "gpu_us": 44873.3}, {"timestamps": true, "iters": 24, "warmup": 2, "wall_us": 95801.1, "gpu_us": 95708.7}]},
+    {"case": "sparse-repeat", "cycle": 1, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 190135.0, "gpu_us": 190034.8}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 85934.2, "gpu_us": 85828.8}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 105115.2, "gpu_us": 105022.2}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 246205.2, "gpu_us": 246119.8}]},
+    {"case": "sparse-repeat", "cycle": 2, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 158736.2, "gpu_us": 158646.2}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 78232.3, "gpu_us": 78131.1}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 135737.7, "gpu_us": 135657.6}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 329512.5, "gpu_us": 329429.4}]},
+    {"case": "sparse-repeat", "cycle": 3, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 172059.4, "gpu_us": 171970.2}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 128935.4, "gpu_us": 128834.3}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 87458.7, "gpu_us": 87364.0}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 290823.5, "gpu_us": 290727.0}]},
+    {"case": "sparse-repeat", "cycle": 4, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 216630.6, "gpu_us": 216517.8}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 78997.5, "gpu_us": 78887.7}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 79134.1, "gpu_us": 79036.2}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 205644.6, "gpu_us": 205539.0}]},
+    {"case": "sparse-repeat", "cycle": 5, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 229814.5, "gpu_us": 229713.6}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 103071.5, "gpu_us": 102959.1}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 144804.4, "gpu_us": 144684.8}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 224683.7, "gpu_us": 224574.8}]},
+    {"case": "sparse-repeat", "cycle": 6, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 197310.8, "gpu_us": 197220.7}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 84399.3, "gpu_us": 84307.1}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 81135.2, "gpu_us": 81038.7}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 218899.8, "gpu_us": 218819.1}]},
+    {"case": "sparse-repeat", "cycle": 7, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 274255.4, "gpu_us": 274139.9}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 159654.3, "gpu_us": 157694.4}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 95495.2, "gpu_us": 95396.8}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 187445.8, "gpu_us": 187131.3}]},
+    {"case": "sparse-repeat", "cycle": 8, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 219456.2, "gpu_us": 219361.7}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 93941.4, "gpu_us": 93655.4}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 85014.7, "gpu_us": 84907.3}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 302226.9, "gpu_us": 302113.5}]},
+    {"case": "sparse-repeat", "cycle": 9, "arms": [{"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 250891.0, "gpu_us": 250793.1}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 81162.8, "gpu_us": 81074.4}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 81225.3, "gpu_us": 81115.2}, {"timestamps": true, "iters": 48, "warmup": 2, "wall_us": 283445.3, "gpu_us": 283333.9}]}
+  ]
+}
