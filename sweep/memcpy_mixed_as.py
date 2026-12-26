@@ -39,6 +39,10 @@ CALL = re.compile(
 PTR = re.compile(r"^ptr(?: addrspace\((\d+)\))?(?: align (\d+))?(?: (?P<val>%[\w.]+|null))?$")
 # the expansion is one instruction per copied byte; the sweep's struct copies are well under this
 MAX_BYTES = 1 << 16
+# Volatile copies spell out one access per chunk that clspv must keep
+# (unfoldable), so their expansion budget is deliberately tight — the
+# sweep's struct/record copies are all far below it.
+VOLATILE_MAX_BYTES = 512
 MCP_NAME = re.compile(r"%mcp(\d+)")
 
 
@@ -139,6 +143,13 @@ def expand(txt, ptr_mode):
         size = int(size_m.group(1))
         indent = m.group(1)
         if size > MAX_BYTES:
+            out.append(line)
+            continue
+        if vol and size > VOLATILE_MAX_BYTES:
+            # A volatile access cannot be folded, so clspv keeps every spelled
+            # load/store. The sweep regression hit a kernel whose large volatile
+            # copy blew up SPIRVProducer when spelled out; volatile copies past
+            # this budget stay on the intrinsic for clspv's own lowering.
             out.append(line)
             continue
         changed = True

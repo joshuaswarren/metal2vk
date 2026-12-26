@@ -241,6 +241,37 @@ class WideAlignedCopies(unittest.TestCase):
         r = subprocess.run([opt, "-passes=verify", "-disable-output"], input=out, text=True, capture_output=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_volatile_copy_keeps_its_qualifier_when_expanded(self):
+        out, changed = pass_.expand(module(
+            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
+            "ptr addrspace(1) align 4 %g, i64 32, i1 true)\n"), True)
+        self.assertTrue(changed)
+        self.assertIn("load volatile i32, ptr addrspace(1) %g", out)
+        self.assertIn("store volatile i32 %mcp", out)
+
+    def test_volatile_copy_over_the_budget_stays_on_the_intrinsic(self):
+        # clspv cannot fold a volatile access, so a large volatile copy spelled
+        # out access-by-access is catastrophic (sv2_Selectcomplex64: SPIRVProducer
+        # SmallVector blow-up on the sweep corpus). Past the budget the copy is
+        # left for clspv's own lowering of the intrinsic.
+        raw = ("  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 16 %t, "
+               "ptr addrspace(1) align 16 %g, i64 4096, i1 true)\n")
+        out, changed = pass_.expand(module(raw), False)
+        self.assertFalse(changed)
+        self.assertIn(raw, out)
+        self.assertNotIn("load volatile", out)
+
+    def test_non_volatile_copies_over_the_budget_use_the_wide_chunks(self):
+        # The budget only applies to volatile copies: a plain 4096-byte copy
+        # still widens (16 x i64 chunks), preserving the PR's throughput goal.
+        out, changed = pass_.expand(module(
+            "  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 16 %t, "
+            "ptr addrspace(1) align 16 %g, i64 4096, i1 false)\n"), False)
+        self.assertTrue(changed)
+        self.assertNotIn("load volatile", out)
+        self.assertLess(out.count("load i64, ptr addrspace(1)"), 16)
+        self.assertNotIn("call void @llvm.memcpy", out)
+
 
 if __name__ == "__main__":
     unittest.main()
