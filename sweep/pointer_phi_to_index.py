@@ -29,8 +29,9 @@ exactly as before (a module with no candidate is a byte-identical no-op):
   the entry value resolves through bitcasts and single-index GEPs with at most one dynamic index to a
   root base that is a function argument or a global,
   element types are scalars / vectors / arrays of them (no structs), and a step is the size LLVM
-  allocates for one, padding included (<3 x float> is 16 bytes); offsets fit in the pointer's
-  index width (the byte index rides in i64 on 64-bit layouts, i32 on 32-bit).
+  allocates for one, padding included (<3 x float> is 16 bytes). Each GEP operand is interpreted
+  at its own width, then offsets are scaled and summed modulo the pointer's index width (the
+  byte index rides in i64 on 64-bit layouts, i32 on 32-bit).
 
 addrspacecast chains, multi-index GEPs and quoted labels are out of scope. Runs as a text pass before
 clspv, next to bfloat_to_i16 and flatten_single_member_structs; skip it with M2V_KEEP_PTR_PHI=1.
@@ -42,7 +43,7 @@ import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests load this file by path
-from psb_ptr_to_int import abi_alignments, align_up, layout
+from psb_ptr_to_int import abi_alignments, align_up, layout, signed_at_width
 
 PTR = r"ptr(?:\s+addrspace\(\d+\))?"
 PHI = re.compile(rf"^(\s*)(%[\w.$]+)\s+= phi ({PTR}) ((?:\[[^\]]*\](?:,\s*)?)+)\s*$")
@@ -123,7 +124,7 @@ def parse_gep(rhs):
         return None  # wrong operand count or a multi-index GEP (element-size math across members)
     base = parts[1].rsplit(None, 1)
     idx = parts[2].split(None, 1)
-    if len(base) != 2 or len(idx) != 2 or idx[0].startswith("<"):
+    if len(base) != 2 or len(idx) != 2 or not re.fullmatch(r"i[1-9]\d*", idx[0]):
         return None
     return parts[0], parts[1], base[1], idx[0], idx[1]
 
@@ -149,15 +150,15 @@ def fresh(func, hint):
     return base
 
 
-def walk(func, val, phi_name):
+def walk(func, val, phi_name, bits):
     """Follow one incoming value down through bitcasts and single-index GEPs to its root base.
 
     -> None when out of scope, else a dict: advance=True for the constant-stride GEP off the phi
     (const_bytes, listed incoming block, def line), or the entry chain (root base, its typed text,
     total constant bytes, the one dynamic index + its byte scale, the line to anchor helpers after,
-    the index width seen).
+    its operand type).
     """
-    name, walked, dyn, dyn_scale, const_bytes, idx_ty, anchor = val, False, None, 1, 0, None, None
+    name, walked, dyn, dyn_scale, const_bytes, dyn_ty, anchor = val, False, None, 1, 0, None, None
     last_base = last_base_ty = None
     while True:
         i = func.defs.get(name)
@@ -165,7 +166,7 @@ def walk(func, val, phi_name):
             # root: function argument (%0 style) or a global; with no GEP walked its spelled type is
             # the phi's own, which plan_phi substitutes
             return {"advance": False, "base": name, "base_ty": None, "const_bytes": const_bytes,
-                    "dyn": dyn, "dyn_scale": dyn_scale, "idx_ty": idx_ty, "anchor_i": anchor,
+                    "dyn": dyn, "dyn_scale": dyn_scale, "idx_ty": dyn_ty, "anchor_i": anchor,
                     "last_base": last_base, "last_base_ty": last_base_ty}
         rhs = DEF.match(func.lines[i]).group(2)
         if rhs.startswith("bitcast "):
@@ -181,26 +182,34 @@ def walk(func, val, phi_name):
             return None  # fed from a select, load, another phi, an alloca...: out of scope
         src_ty, base_ty_text, base, ity, idx = g
         size = type_size(src_ty, func.abi)
-        if size is None or (idx_ty and ity != idx_ty):
+        if size is None:
             return None
-        idx_ty = ity
+        if INT.fullmatch(idx):
+            # LLVM first interprets the operand as signed in its own type,
+            # then sign-extends or truncates before multiplying by the stride.
+            index = signed_at_width(int(idx), min(int(ity[1:]), bits))
+        elif ity == "i1" and idx in ("true", "false"):
+            index = -1 if idx == "true" else 0
+        elif re.fullmatch(r"%[\w.$-]+", idx):
+            index = None
+        else:
+            return None
         if base == phi_name:
             # the advance is a constant-stride GEP chain off the phi and
             # nothing else: a dynamic index in the chain makes the step
             # depend on a value, and the bytes walked so far are part of
             # the stride, not a separate offset
-            if not INT.match(idx) or dyn is not None:
+            if index is None or dyn is not None:
                 return None
-            return {"advance": True, "const_bytes": const_bytes + int(idx) * size, "idx_ty": idx_ty,
-                    "def_i": i}
+            return {"advance": True, "const_bytes": const_bytes + index * size, "def_i": i}
         if base == name:
             return None  # self-referential but not the advance: a cycle
-        if INT.match(idx):
-            const_bytes += int(idx) * size
+        if index is not None:
+            const_bytes += index * size
         else:
             if dyn is not None or walked:
-                return None  # the one dynamic index must be the innermost GEP
-            dyn, dyn_scale, anchor = idx, size, i
+                return None  # the one dynamic index must be on the outermost GEP
+            dyn, dyn_scale, dyn_ty, anchor = idx, size, ity, i
         walked = True
         name = base
         last_base_ty = base_ty_text
@@ -214,7 +223,7 @@ def plan_phi(func, i, m, bits):
         return None
     advance, entry = None, None
     for val, blk in pairs:
-        chain = walk(func, val, phi_name)
+        chain = walk(func, val, phi_name, bits)
         if chain is None:
             return None
         if chain.get("advance"):
@@ -232,34 +241,29 @@ def plan_phi(func, i, m, bits):
     # the remembered base text is the complete typed operand of the innermost GEP; a bare argument
     # root gets the phi's own type
     base_text = entry["last_base_ty"] or f"{phi_ty} {entry['base']}"
-    step = advance["const_bytes"]
-    width = "i64" if bits == 64 else "i32"
-    lim = 1 << (bits - 1)
-    # The byte index rides at the pointer's index width: LLVM scales every GEP
-    # index in that width, so a narrower accumulator would wrap where the
-    # original pointer arithmetic did not (an i32 stride-256 loop over a >2 GiB
-    # table folds back under the base on a 64-bit layout). The spelled index
-    # types only decide how a dynamic entry index is converted; the step and
-    # entry offset literals must fit the emitted width.
-    if not -lim <= step < lim or not -lim <= entry["const_bytes"] < lim:
-        return None
+    width = f"i{bits}"
+    # Plain byte GEPs and unflagged integer arithmetic wrap at the pointer's
+    # index width. Spell folded offsets in that width, even when the original
+    # scaled indices or their sum crossed its signed range.
+    step = signed_at_width(advance["const_bytes"], bits)
+    total = signed_at_width(entry["const_bytes"], bits)
 
     new = fresh(func, phi_name.strip("%"))
     off_val, off_lines = "0", []
     if entry["dyn"] is not None:
-        total = entry["const_bytes"]
         dv = entry["dyn"]
         if entry["idx_ty"] != width:
             conv = "sext" if int(entry["idx_ty"][1:]) < bits else "trunc"
             off_lines.append(f"  %{new}.off.c = {conv} {entry['idx_ty']} {dv} to {width}\n")
             dv = f"%{new}.off.c"
-        off_lines.append(f"  %{new}.off = mul {width} {dv}, {entry['dyn_scale']}\n")
+        scale = signed_at_width(entry["dyn_scale"], bits)
+        off_lines.append(f"  %{new}.off = mul {width} {dv}, {scale}\n")
         off_val = f"%{new}.off"
         if total:
             off_lines.append(f"  %{new}.off0 = add {width} {off_val}, {total}\n")
             off_val = f"%{new}.off0"
-    elif entry["const_bytes"]:
-        off_val = str(entry["const_bytes"])
+    elif total:
+        off_val = str(total)
 
     # A plain source GEP may compute an out-of-object pointer without poison.
     # The combined offset has no proved bounds relative to the root base.
