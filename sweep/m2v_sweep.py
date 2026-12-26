@@ -1996,6 +1996,12 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     txt = re.sub(r", !(alias\.scope|noalias) ![0-9]+", "", txt)
     txt = re.sub(r"^\s*(?:tail |musttail |notail )?call void @llvm\.experimental\.noalias\.scope\.decl\(.*\)\s*$", "", txt, flags=re.M)
     txt = bool_constant_storage(txt)
+    if not os.environ.get("M2V_KEEP_BARRIERS"):
+        from coalesce_barriers import rewrite
+
+        txt, removed = rewrite(txt)
+        if removed:
+            row["barriers_removed"] = removed
     ll.write_text(txt)
     # the shim's bfloat is a real __bf16 on clang 20+; clspv rejects that LLVM type, so retype it to i16 first (no-op otherwise)
     if re.search(r"(?<![\w.])bfloat\b", txt):
