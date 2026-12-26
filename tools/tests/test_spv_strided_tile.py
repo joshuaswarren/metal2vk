@@ -53,7 +53,7 @@ class StridedTileTest(unittest.TestCase):
         self.check_shader("tile[32u * x + y]", "tile[y + (x << 5u)]")
 
     def test_unproven_column_leaves_entire_tile_unchanged(self):
-        self.check_shader("tile[32u * x + y]", "tile[32u * x + gl_LocalInvocationID.y]", changed=0)
+        self.check_shader("tile[32u * x + y]", "tile[32u * x + (gl_LocalInvocationID.y & 63u)]", changed=0)
 
     def test_literal_column_at_row_boundary(self):
         self.check_shader("tile[32u * x + y]", "tile[32u * (gl_LocalInvocationID.y & 31u) + 32u]", changed=0)
