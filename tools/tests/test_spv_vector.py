@@ -132,14 +132,34 @@ class VectorPeepholeTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(out.read_bytes(), expected)
 
+    def test_cli_keeps_candidate_free_module_byte_identical(self):
+        script = ROOT / "sweep" / "spv_vector.py"
+        blob = (ROOT / "host/m2v-host/tests/fixtures/descriptors.spv").read_bytes()
+        with tempfile.TemporaryDirectory() as td:
+            module = Path(td) / "plain.spv"
+            module.write_bytes(blob)
+            out = subprocess.check_output([sys.executable, str(script), str(module)], text=True, timeout=30)
+            self.assertEqual(json.loads(out), {"rebuilds": 0, "bitcast_round_trips": 0, "instructions_removed": 0})
+            self.assertEqual(module.read_bytes(), blob)
+
     def test_cli_passes_an_unparseable_module_through_for_spirv_val(self):
         # compile.sh runs the peephole before spirv-val: a module it cannot
         # parse must exit 0 untouched so the validator records the FAIL
         script = ROOT / "sweep" / "spv_vector.py"
-        blob = b"\xde\xad\xbe\xef" * 6
+        header = struct.pack("<5I", 0x07230203, 0x00010000, 0, 10, 0)
+        # Two OpBitcast headers satisfy the prefilter. A malformed tail must
+        # still be reported before trying to rewrite either instruction.
+        pair = struct.pack("<8I", 4 << 16 | 124, 1, 2, 3, 4 << 16 | 124, 4, 5, 2)
+        cases = (
+            (b"\xde\xad\xbe\xef" * 6, "not a little-endian SPIR-V module"),
+            (header + b"\0" * 4, "malformed instruction at word 5"),
+            (header + pair + struct.pack("<I", 2 << 16), "malformed instruction at word 13"),
+        )
         with tempfile.TemporaryDirectory() as td:
             bad = Path(td) / "bad.spv"
-            bad.write_bytes(blob)
-            out = subprocess.check_output([sys.executable, str(script), str(bad)], text=True, timeout=30)
-            self.assertEqual(json.loads(out)["skipped"], "not a little-endian SPIR-V module")
-            self.assertEqual(bad.read_bytes(), blob)
+            for blob, reason in cases:
+                with self.subTest(reason=reason):
+                    bad.write_bytes(blob)
+                    out = subprocess.check_output([sys.executable, str(script), str(bad)], text=True, timeout=30)
+                    self.assertEqual(json.loads(out)["skipped"], reason)
+                    self.assertEqual(bad.read_bytes(), blob)

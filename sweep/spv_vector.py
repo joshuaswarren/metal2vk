@@ -35,15 +35,20 @@ class Module:
         self.scalars = {a[0]: a[1] for op, a in self.code if op in (TYPE_INT, TYPE_FLOAT)}
         self.vectors = {a[0]: (a[1], a[2]) for op, a in self.code
                         if op == TYPE_VECTOR and a[1] in self.scalars and 2 <= a[2] <= 4}
-        self.removable = {a[1] for op, a in self.code if op in (EXTRACT, INSERT, BITCAST)}
         # Preserve result decorations such as RelaxedPrecision: changing which
         # opcode performs the operation could change where precision is reduced.
         self.decorated = {a[0] for op, a in self.code if op in (71, 332, 5632)}
         self.decorated.update(w for op, a in self.code if op == 74 for w in a[1:])
-        # Count literal collisions too. This is conservative: unknown operands, annotations,
-        # and non-local uses all prevent deleting the ID, without needing a grammar at runtime.
-        self.refs = Counter(w for _, args in self.code for w in args if w in self.removable)
+        self.refs = None
         self.counts = Counts()
+
+    def _index_references(self):
+        # Build the full operand census only once a structurally valid rewrite
+        # needs it. No instruction has changed on the first call.
+        self.removable = {a[1] for op, a in self.code if op in (EXTRACT, INSERT, BITCAST)}
+        # Count literal collisions too: unknown operands, annotations, and
+        # non-local uses all prevent deletion without needing an opcode grammar.
+        self.refs = Counter(w for _, args in self.code for w in args if w in self.removable)
 
     def definition(self, value):
         i = self.defs.get(value)
@@ -142,6 +147,8 @@ class Module:
             return
         if deleted_ids.intersection(replacement[1]):
             return  # a shuffle mask collision is harmless, but needn't be optimized
+        if self.refs is None:
+            self._index_references()
         removed_words = Counter(w for i in dead | {at} for w in self.code[i][1] if w in self.removable)
         if any(self.refs[i] != removed_words[i] for i in deleted_ids):
             return
@@ -177,14 +184,41 @@ class Module:
         return struct.pack(f"<{len(words)}I", *words)
 
 
+def _has_candidates(words):
+    """Scan headers until a candidate is found, or every span is validated."""
+    end = len(words)
+    at = 5
+    extract = rebuild = bitcast = False
+    while at < end:
+        header = words[at]
+        count = header >> 16
+        next_at = at + count
+        if not count or next_at > end:
+            raise NotCoherent(f"malformed instruction at word {at}")
+        op = header & 0xFFFF
+        if op == EXTRACT:
+            if rebuild:
+                return True
+            extract = True
+        elif op in (CONSTRUCT, INSERT):
+            if extract:
+                return True
+            rebuild = True
+        elif op == BITCAST:
+            if bitcast:
+                return True
+            bitcast = True
+        at = next_at
+    return False
+
+
 def rewrite(data):
     if len(data) < 20 or len(data) % 4 or int.from_bytes(data[:4], "little") != MAGIC:
         raise NotCoherent("not a little-endian SPIR-V module")
     words = struct.unpack(f"<{len(data) // 4}I", data)
-    code = [(op, operands) for _, op, operands in instructions(words)]
-    ops = Counter(op for op, _ in code)
-    if not (ops[EXTRACT] and (ops[CONSTRUCT] or ops[INSERT])) and ops[BITCAST] < 2:
+    if not _has_candidates(words):
         return data, Counts()
+    code = [(op, operands) for _, op, operands in instructions(words)]
     module = Module(words[:5], code)
     module.optimize()
     return (module.encode() if module.counts.instructions_removed else data), module.counts
