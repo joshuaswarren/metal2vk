@@ -191,6 +191,10 @@ jobs:
             spirv-val --target-env vulkan1.3 "out/$c.spv" || { echo "::error::$c: spirv-val failed"; fail=1; }
           done
           exit $fail
+      - name: Verify vector peephole instruction counts and Vulkan bit parity
+        env:
+          M2V_REQUIRE_E2E: 1
+        run: python3 -m unittest discover -s tools/tests -p test_spv_vector.py -v
       - name: Verify the source scan leaves compiled MLX IR and SPIR-V unchanged
         env:
           M2V_REQUIRE_E2E: 1
@@ -385,6 +389,14 @@ jobs:
         run: |
           set -o pipefail  # without it the step takes tee's exit status, and a lost entry passes
           python3 sweep/check_coverage.py out/ci.json | tee coverage.txt
+
+      - name: Count saved vector instructions in the kernel corpus
+        run: |
+          jq -r '
+            [.[] | select(.val == "ok")] as $valid
+            | [$valid[] | select(.vector_peepholes != null)] as $optimized
+            | "Vector peepholes: \($optimized | length)/\($valid | length) validated variants; \([$optimized[].vector_peepholes.instructions_removed] | add // 0) SPIR-V instructions removed"
+          ' out/ci.json | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Parity harness dry run
         run: |

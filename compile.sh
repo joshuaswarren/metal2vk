@@ -87,6 +87,7 @@ for c in $CASES; do
     case " ${M2V_DEFS:-} " in
       *" -DM2V_SUBGROUP_VOTE_FOLD "*) python3 "$H/sweep/spv_subgroup_vote.py" "$OUT/$c.spv" ;;
     esac
+    python3 "$H/sweep/spv_vector.py" "$OUT/$c.spv" > "$OUT/$c.vector.json" || exit 1
   fi
   case " ${M2V_DEFS:-} " in
     *" -DM2V_PACKED_FIELD_INSERT "*)
