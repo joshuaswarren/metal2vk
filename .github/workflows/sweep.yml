@@ -185,6 +185,12 @@ jobs:
             spirv-val --target-env vulkan1.3 "out/$c.spv" || { echo "::error::$c: spirv-val failed"; fail=1; }
           done
           exit $fail
+      - name: Verify the source scan leaves compiled MLX IR and SPIR-V unchanged
+        env:
+          M2V_REQUIRE_E2E: 1
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+        run: python3 -m unittest discover -s sweep/tests -p test_comment_scan.py -v
       - name: Measure Steel GEMM fence lowering and check parity on lavapipe
         env:
           M2V_REQUIRE_E2E: 1
