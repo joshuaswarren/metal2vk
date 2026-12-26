@@ -383,5 +383,178 @@ define spir_kernel void @k(bfloat %x, <4 x bfloat> %va, <4 x bfloat> %vb, ptr ad
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class DirectCompareAndSelectFusion(unittest.TestCase):
+    def test_same_operand_nan_and_ordered_fcmp_lower_to_two_i16_ops(self):
+        out = rewrite(
+            "  %u = fcmp uno bfloat %x, %x\n"
+            "  %o = fcmp ord bfloat %x, %x\n"
+            "  %ne = fcmp une <4 x bfloat> %v, %v\n"
+            "  %eq = fcmp oeq <4 x bfloat> %v, %v\n"
+        )
+        self.assertIn("%u = icmp ugt i16 %fc1m, 32640", out)
+        self.assertIn("%o = icmp ule i16 %fc2m, 32640", out)
+        self.assertIn("%ne = icmp ugt <4 x i16> %fc3m, <i16 32640, i16 32640, i16 32640, i16 32640>", out)
+        self.assertIn("%eq = icmp ule <4 x i16> %fc4m, <i16 32640, i16 32640, i16 32640, i16 32640>", out)
+        for bad in ("fcmp", "zext", "shl", "bitcast", "bfloat"):
+            self.assertNotIn(bad, out)
+
+    def test_zero_and_exact_const_fcmp_lower_without_float_widen(self):
+        out = rewrite(
+            "  %gt0 = fcmp ogt bfloat %x, 0.000000e+00\n"
+            "  %lt0 = fcmp olt bfloat %x, -0.000000e+00\n"
+            "  %swp = fcmp olt bfloat 0.000000e+00, %x\n"
+            "  %eq0 = fcmp oeq <4 x bfloat> %v, zeroinitializer\n"
+            "  %pinf = fcmp oeq bfloat %x, +inf\n"
+            "  %ninf = fcmp une bfloat %x, -inf\n"
+            "  %one = fcmp oeq bfloat %x, 1.000000e+00\n"
+        )
+        self.assertIn("%fc1s = add i16 %x, 65535", out)
+        self.assertIn("%gt0 = icmp ult i16 %fc1s, 32640", out)
+        self.assertIn("%fc2s = add i16 %x, 32767", out)
+        self.assertIn("%lt0 = icmp ult i16 %fc2s, 32640", out)
+        # Swapped `0.0 < %x` lowers identically to `%x > 0.0`.
+        self.assertIn("%fc3s = add i16 %x, 65535", out)
+        self.assertIn("%swp = icmp ult i16 %fc3s, 32640", out)
+        self.assertIn("%eq0 = icmp eq <4 x i16> %fc4m, <i16 0, i16 0, i16 0, i16 0>", out)
+        self.assertIn("%pinf = icmp eq i16 %x, 32640", out)
+        self.assertIn("%ninf = icmp ne i16 %x, 65408", out)
+        self.assertIn("%one = icmp eq i16 %x, 16256", out)
+        for bad in ("fcmp", "zext", "shl", "bitcast", "bfloat"):
+            self.assertNotIn(bad, out)
+
+    def test_promoted_relu_and_clamp_fuse_fcmp_and_select_without_narrow(self):
+        mod = """target triple = "spir64-unknown-unknown"
+target datalayout = "e-p:64:64-G1"
+
+define spir_kernel void @k(bfloat %x, bfloat %lo, bfloat %hi, <4 x bfloat> %vx) {
+  %wx = fpext bfloat %x to float
+  %wlo = fpext bfloat %lo to float
+  %whi = fpext bfloat %hi to float
+  %pos = fcmp ogt float %wx, 0.000000e+00
+  %relu_f = select i1 %pos, float %wx, float 0.000000e+00
+  %relu = fptrunc float %relu_f to bfloat
+  %c_lo = fcmp olt float %wx, %wlo
+  %s1 = select i1 %c_lo, float %wlo, float %wx
+  %c_hi = fcmp ogt float %wx, %whi
+  %s2 = select i1 %c_hi, float %whi, float %s1
+  %clamped = fptrunc float %s2 to bfloat
+  %wvx = fpext <4 x bfloat> %vx to <4 x float>
+  %vpos = fcmp ogt <4 x float> %wvx, zeroinitializer
+  %vrelu_f = select <4 x i1> %vpos, <4 x float> %wvx, <4 x float> zeroinitializer
+  %vrelu = fptrunc <4 x float> %vrelu_f to <4 x bfloat>
+  ret void
+}
+"""
+        out = rewrite_module(mod)
+        # ReLU comparison lowered directly on i16 %x and select fused without narrow_value.
+        self.assertIn("%pos = icmp ult i16 %fc1s, 32640", out)
+        self.assertIn("%relu = select i1 %pos, i16 %x, i16 0", out)
+        self.assertIn("%sel2 = select i1 %c_lo, i16 %lo, i16 %x", out)
+        self.assertIn("%clamped = select i1 %c_hi, i16 %hi, i16 %sel2", out)
+        self.assertIn("%vpos = icmp ult <4 x i16> %fc3s, <i16 32640, i16 32640, i16 32640, i16 32640>", out)
+        self.assertIn("%vrelu = select <4 x i1> %vpos, <4 x i16> %vx, <4 x i16> zeroinitializer", out)
+        # Zero RNE+NaN narrow_value sequences emitted (no lshr/32767/32704 narrowing).
+        self.assertNotIn("lshr", out)
+        self.assertNotIn("32704", out)
+        self.assertNotIn("bfloat", out)
+
+    def test_inexact_float_const_keeps_widen_and_narrow(self):
+        mod = """target triple = "spir64-unknown-unknown"
+target datalayout = "e-p:64:64-G1"
+
+define spir_kernel void @k(bfloat %x, i1 %c) {
+  %wx = fpext bfloat %x to float
+  %eq = fcmp oeq float %wx, 0x3FB99999A0000000
+  %sel = select i1 %c, float %wx, float 0x3FB99999A0000000
+  %out = fptrunc float %sel to bfloat
+  ret void
+}
+"""
+        out = rewrite_module(mod)
+        # 0.1f is not exact in bf16: fcmp and fptrunc must NOT fold to i16.
+        self.assertIn("%eq = fcmp oeq float %wx, 0x3FB99999A0000000", out)
+        self.assertIn("%noutu = bitcast float %sel to i32", out)
+
+    def test_widen_inf_const_to_f64_hex_on_arithmetic(self):
+        out = rewrite("  %s = fadd bfloat %x, -inf\n  %t = fadd bfloat %x, +inf\n")
+        self.assertIn("0xFFF0000000000000", out)
+        self.assertIn("0x7FF0000000000000", out)
+
+    def test_all_65536_bf16_patterns_match_ieee754_for_classify_and_zero_fcmp(self):
+        for bits in range(0x10000):
+            f = struct.unpack("<f", struct.pack("<I", bits << 16))[0]
+            mag = bits & 0x7FFF
+            is_nan = math.isnan(f)
+            is_inf = math.isinf(f)
+            is_fin = math.isfinite(f)
+            # include/metal_stdlib direct 16-bit classification formulas.
+            self.assertEqual(mag > 0x7F80, is_nan, hex(bits))
+            self.assertEqual(mag == 0x7F80, is_inf, hex(bits))
+            self.assertEqual(mag < 0x7F80, is_fin, hex(bits))
+            # All 14 IEEE-754 zero-comparison formulas in emit_i16_fcmp_const.
+            self.assertEqual(mag == 0, (not is_nan) and (f == 0.0), ("oeq", hex(bits)))
+            self.assertEqual(mag != 0, is_nan or (f != 0.0), ("une", hex(bits)))
+            self.assertEqual(mag > 0x7F80, is_nan, ("uno", hex(bits)))
+            self.assertEqual(mag <= 0x7F80, not is_nan, ("ord", hex(bits)))
+            self.assertEqual(((bits + 0xFFFF) & 0xFFFF) < 0x7F80, (not is_nan) and (f > 0.0), ("ogt", hex(bits)))
+            self.assertEqual(((bits + 0xFFFF) & 0xFFFF) >= 0x7F80, is_nan or (f <= 0.0), ("ule", hex(bits)))
+            self.assertEqual(((bits + 0x7FFF) & 0xFFFF) < 0x7F80, (not is_nan) and (f < 0.0), ("olt", hex(bits)))
+            self.assertEqual(((bits + 0x7FFF) & 0xFFFF) >= 0x7F80, is_nan or (f >= 0.0), ("uge", hex(bits)))
+            self.assertEqual((bits <= 0x7F80) or (bits == 0x8000), (not is_nan) and (f >= 0.0), ("oge", hex(bits)))
+            self.assertEqual((bits > 0x7F80) and (bits != 0x8000), is_nan or (f < 0.0), ("ult", hex(bits)))
+            self.assertEqual(((bits ^ 0x8000) <= 0x7F80) or (bits == 0), (not is_nan) and (f <= 0.0), ("ole", hex(bits)))
+            self.assertEqual(((bits ^ 0x8000) > 0x7F80) and (bits != 0), is_nan or (f > 0.0), ("ugt", hex(bits)))
+            self.assertEqual(((mag + 0xFFFF) & 0xFFFF) < 0x7F80, (not is_nan) and (f != 0.0), ("one", hex(bits)))
+            self.assertEqual(((mag + 0xFFFF) & 0xFFFF) >= 0x7F80, is_nan or (f == 0.0), ("ueq", hex(bits)))
+            # Exact non-zero constant equality/inequality against +inf, -inf, 1.0, -2.5.
+            for cbits in (0x7F80, 0xFF80, 0x3F80, 0xC020):
+                cf = struct.unpack("<f", struct.pack("<I", cbits << 16))[0]
+                self.assertEqual(bits == cbits, (not is_nan) and (f == cf), ("oeq_c", hex(bits), hex(cbits)))
+                self.assertEqual(bits != cbits, is_nan or (f != cf), ("une_c", hex(bits), hex(cbits)))
+
+    def test_opt_verifies_direct_fcmp_and_select_fusion(self):
+        opt = os.environ.get("OPT") or shutil.which("opt")
+        if not opt or not shutil.which(opt):
+            self.skipTest("opt not available")
+        mod = """target triple = "spir64-unknown-unknown"
+target datalayout = "e-p:64:64-G1"
+
+define spir_kernel void @k(bfloat %x, bfloat %lo, bfloat %hi, <4 x bfloat> %vx, ptr addrspace(1) %out) {
+  %c_nan = fcmp uno bfloat %x, %x
+  %c_zero = fcmp oeq bfloat %x, 0.000000e+00
+  %c_ge = fcmp oge bfloat %x, 0.000000e+00
+  %c_le = fcmp ole bfloat %x, -0.000000e+00
+  %c_one = fcmp one bfloat %x, 0.000000e+00
+  %c_inf = fcmp oeq bfloat %x, +inf
+  %wx = fpext bfloat %x to float
+  %wlo = fpext bfloat %lo to float
+  %whi = fpext bfloat %hi to float
+  %pos = fcmp ogt float %wx, 0.000000e+00
+  %rf = select i1 %pos, float %wx, float 0.000000e+00
+  %r = fptrunc float %rf to bfloat
+  %cl = fcmp olt float %wx, %wlo
+  %s1 = select i1 %cl, float %wlo, float %wx
+  %ch = fcmp ogt float %wx, %whi
+  %s2 = select i1 %ch, float %whi, float %s1
+  %clamped = fptrunc float %s2 to bfloat
+  %wvx = fpext <4 x bfloat> %vx to <4 x float>
+  %vpos = fcmp ogt <4 x float> %wvx, zeroinitializer
+  %vrf = select <4 x i1> %vpos, <4 x float> %wvx, <4 x float> zeroinitializer
+  %vr = fptrunc <4 x float> %vrf to <4 x bfloat>
+  %m1 = xor i1 %c_nan, %c_zero
+  %m2 = xor i1 %c_ge, %c_le
+  %m3 = xor i1 %c_one, %c_inf
+  %m4 = xor i1 %m1, %m2
+  %m5 = xor i1 %m4, %m3
+  %pick = select i1 %m5, bfloat %r, bfloat %clamped
+  store bfloat %pick, ptr addrspace(1) %out, align 2
+  ret void
+}
+"""
+        out = rewrite_module(mod)
+        r = subprocess.run([opt, "-passes=verify", "-disable-output"], input=out, text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

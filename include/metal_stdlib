@@ -367,10 +367,11 @@ template <typename T> METAL_FUNC T pow(T x, T y) { return ::pow(x, y); }
 template <typename T> METAL_FUNC bool isnan(T x) { return ::isnan(x); }
 template <typename T> METAL_FUNC bool isinf(T x) { return ::isinf(x); }
 template <typename T> METAL_FUNC bool isfinite(T x) { return ::isfinite(x); }
-// The OpenCL builtins are overloaded per float type; a real bfloat argument matches several of them.
-METAL_FUNC bool isnan(bfloat x) { return ::isnan((float)x); }
-METAL_FUNC bool isinf(bfloat x) { return ::isinf((float)x); }
-METAL_FUNC bool isfinite(bfloat x) { return ::isfinite((float)x); }
+// Direct 16-bit IEEE-754 classification: avoids widening bfloat to float and
+// stays immune to fast-math NaN/Inf assumptions on Vulkan drivers.
+METAL_FUNC bool isnan(bfloat x) { return (ushort)(as_type<ushort>(x) & 0x7FFFu) > 0x7F80u; }
+METAL_FUNC bool isinf(bfloat x) { return (ushort)(as_type<ushort>(x) & 0x7FFFu) == 0x7F80u; }
+METAL_FUNC bool isfinite(bfloat x) { return (ushort)(as_type<ushort>(x) & 0x7FFFu) < 0x7F80u; }
 // Read from the bits, so that -0.0 and a negative NaN count and no fast-math pass can fold the test.
 // Each is a template with a parameter nobody passes. OpenCL has a signbit of its own for float and half, and a plain
 // function here would make the unqualified call ambiguous (`signbit(v)` in TensorFold's kernels). Against a template
