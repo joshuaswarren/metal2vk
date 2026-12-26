@@ -6,9 +6,11 @@ import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).absolute().parents[2]
+sys.path.insert(0, str(ROOT / "sweep"))
 sys.path.insert(0, str(ROOT / "bench"))
-from strided_tile_abba import build, counts, pad
+from spv_strided_tile import pad
+from strided_tile_abba import build, counts
 
 
 SPIRV_TOOLS = ("glslangValidator", "spirv-opt", "spirv-val", "spirv-as", "spirv-dis")
@@ -52,6 +54,9 @@ class StridedTileTest(unittest.TestCase):
 
     def test_unproven_column_leaves_entire_tile_unchanged(self):
         self.check_shader("tile[32u * x + y]", "tile[32u * x + gl_LocalInvocationID.y]", changed=0)
+
+    def test_literal_column_at_row_boundary(self):
+        self.check_shader("tile[32u * x + y]", "tile[32u * (gl_LocalInvocationID.y & 31u) + 32u]", changed=0)
 
     def test_stronger_alignment_leaves_entire_tile_unchanged(self):
         self.check_shader("tile[32u * x + y]", "tile[32u * x + 0u]", changed=0, aligned=True)
