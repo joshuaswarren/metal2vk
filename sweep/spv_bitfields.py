@@ -13,10 +13,21 @@ from spv_coherent import MAGIC, OP_CONSTANT, instructions
 
 OP_TYPE_INT = 21
 OP_FUNCTION, OP_FUNCTION_END, OP_LABEL = 54, 56, 248
-OP_DECORATE, OP_GROUP_DECORATE, OP_DECORATE_ID = 71, 74, 332
+OP_DECORATE, OP_GROUP_DECORATE, OP_DECORATE_ID, OP_DECORATE_STRING = 71, 74, 332, 5632
 SHR, ASHR, SHL, AND = 194, 195, 196, 199
 BFE_S, BFE_U = 202, 203
 PATTERN_OPS = {SHR, ASHR, SHL, AND}
+# These producers all start with a type and result ID. Unknown producers
+# are skipped: shifts and masks allow different signedness for Base, but
+# the extract requires the exact same type ID for both Base and Result.
+TYPED_PRODUCERS = {
+    12, 43, 46, 50, 52,                 # ExtInst, (spec) constants
+    55, 57, 61, 77, 81, 83,             # parameters, calls, loads, extract/copy
+    109, 110, 113, 114, 124,            # conversions and bitcast
+    126, 128, 130, 132, 134, 135, 137, 138, 139,  # integer arithmetic
+    169, 245,                            # Select, Phi
+    *range(194, 206),                    # shifts and bitwise ops
+}
 
 
 def _low_width(mask):
@@ -52,6 +63,7 @@ def fold(data):
         raise ValueError("expected little-endian SPIR-V")
     code = list(instructions(words))
     ints = {p[0] for _, op, p in code if op == OP_TYPE_INT and p[1] == 32}
+    value_types = {p[1]: p[0] for _, op, p in code if op in TYPED_PRODUCERS and p[0] in ints}
     literals = {p[1]: (p[0], p[2]) for _, op, p in code if op == OP_CONSTANT and len(p) == 3 and p[0] in ints}
     constant_ids = {value: ident for ident, value in literals.items()}
     # Count raw operand occurrences rather than guessing unknown instruction
@@ -59,7 +71,7 @@ def fold(data):
     # cannot let a live result (including an annotation reference) be erased.
     mentions = Counter(word for _, _, p in code for word in p)
     decorated = {target for _, op, p in code for target in (
-        p[:1] if op in (OP_DECORATE, OP_DECORATE_ID) else p[1:] if op == OP_GROUP_DECORATE else ()
+        p[:1] if op in (OP_DECORATE, OP_DECORATE_ID, OP_DECORATE_STRING) else p[1:] if op == OP_GROUP_DECORATE else ()
     )}
     added, erased, replacement = [], set(), {}
     block = {}
@@ -88,7 +100,7 @@ def fold(data):
             continue
         ty, result, lhs, rhs = p
         spec = _match(op, lhs, rhs, inner, literal) if result not in decorated else None
-        if spec and spec[1] == ty:
+        if spec and spec[1] == ty and value_types.get(spec[3]) == ty:
             old, _, extract, base, offset, width = spec
             replacement[at] = [(6 << 16) | extract, ty, result, base, constant(ty, offset), constant(ty, width)]
             erased.add(old)

@@ -25,7 +25,7 @@ import spv_bitfields as bfe
 # Use IDs above fixture literals to test true single-use results separately
 # from the binary pass's intentional raw-word collision false positives.
 U32, I32, VEC, BASE, C0, C4, C8, C12, C15, C28, C_HOLES = range(100, 111)
-INNER, RESULT, OTHER = range(200, 203)
+INNER, RESULT, OTHER, SIGNED_BASE = range(200, 204)
 
 
 def module(body, annotations=()):
@@ -33,7 +33,8 @@ def module(body, annotations=()):
     declaration = [(bfe.OP_TYPE_INT, U32, 32, 0), (bfe.OP_TYPE_INT, I32, 32, 1), (23, VEC, U32, 2)]
     declaration += [(bfe.OP_CONSTANT, U32, c, k) for c, k in zip(
         (C0, C4, C8, C12, C15, C28, C_HOLES), (0, 4, 8, 12, 15, 28, 0x50))]
-    declaration += [(50, U32, 211, 8), (bfe.OP_FUNCTION, 290, 291, 0, 292), (bfe.OP_LABEL, 293)]
+    declaration += [(50, U32, 211, 8), (bfe.OP_FUNCTION, 290, 291, 0, 292), (bfe.OP_LABEL, 293),
+                    (61, U32, BASE, 294), (61, I32, SIGNED_BASE, 295)]
     for op, *args in (*annotations, *declaration, *body):
         words.extend([((len(args) + 1) << 16) | op, *args])
     return struct.pack(f"<{len(words)}I", *words)
@@ -60,7 +61,7 @@ class Rewrite(unittest.TestCase):
     def test_signed_extract_at_zero_and_nonzero_offset(self):
         for left in (C28, C12):
             with self.subTest(left=left):
-                self.assert_pair([(bfe.SHL, I32, INNER, BASE, left), (bfe.ASHR, I32, RESULT, INNER, C28)],
+                self.assert_pair([(bfe.SHL, I32, INNER, SIGNED_BASE, left), (bfe.ASHR, I32, RESULT, INNER, C28)],
                                  bfe.BFE_S, I32, 0 if left == C28 else 16, 4)
 
     def test_ineligible_pairs_leave_binary_identical(self):
@@ -72,6 +73,7 @@ class Rewrite(unittest.TestCase):
             [(bfe.SHR, U32, INNER, BASE, 211), mask],  # OpSpecConstant
             [(bfe.SHR, U32, INNER, BASE, C0), mask],
             [shift, (bfe.AND, U32, RESULT, INNER, C_HOLES)],
+            [(bfe.SHR, U32, INNER, SIGNED_BASE, C8), mask],  # legal shift, but not a legal extract
             [(bfe.SHL, U32, INNER, BASE, C12), (bfe.ASHR, U32, RESULT, INNER, C8)],
             [(bfe.SHR, VEC, INNER, BASE, C8), (bfe.AND, VEC, RESULT, INNER, C15)],
             [(bfe.ASHR, U32, INNER, BASE, C28), (bfe.AND, U32, RESULT, INNER, C_HOLES)],
@@ -87,8 +89,8 @@ class Rewrite(unittest.TestCase):
 
     def test_new_constants_are_shared_and_inside_module_bound(self):
         original = module([
-            (bfe.SHL, I32, INNER, BASE, C12), (bfe.ASHR, I32, RESULT, INNER, C28),
-            (bfe.SHL, I32, 203, BASE, C12), (bfe.ASHR, I32, OTHER, 203, C28),
+            (bfe.SHL, I32, INNER, SIGNED_BASE, C12), (bfe.ASHR, I32, RESULT, INNER, C28),
+            (bfe.SHL, I32, 204, SIGNED_BASE, C12), (bfe.ASHR, I32, OTHER, 204, C28),
         ])
         optimized, count = bfe.fold(original)
         self.assertEqual(count, 2)
@@ -96,8 +98,8 @@ class Rewrite(unittest.TestCase):
         code = decode(optimized)
         fn = next(i for i, (op, _) in enumerate(code) if op == bfe.OP_FUNCTION)
         self.assertEqual(code[fn - 2:fn], [(bfe.OP_CONSTANT, (I32, 300, 16)), (bfe.OP_CONSTANT, (I32, 301, 4))])
-        self.assertIn((bfe.BFE_S, (I32, RESULT, BASE, 300, 301)), code)
-        self.assertIn((bfe.BFE_S, (I32, OTHER, BASE, 300, 301)), code)
+        self.assertIn((bfe.BFE_S, (I32, RESULT, SIGNED_BASE, 300, 301)), code)
+        self.assertIn((bfe.BFE_S, (I32, OTHER, SIGNED_BASE, 300, 301)), code)
         self.assertEqual(bfe.fold(optimized), (optimized, 0))
 
     def assert_pair(self, body, opcode, ty, offset, width):
@@ -111,7 +113,7 @@ class Rewrite(unittest.TestCase):
         constants = {ident: (kind, val) for kind, ident, val in
                      (args for op, args in code if op == bfe.OP_CONSTANT)}
         [(kind, result, base, pos, nbits)] = [args for op, args in code if op == opcode]
-        self.assertEqual((kind, result, base), (ty, RESULT, BASE))
+        self.assertEqual((kind, result, base), (ty, RESULT, SIGNED_BASE if ty == I32 else BASE))
         self.assertEqual((constants[pos], constants[nbits]), ((ty, offset), (ty, width)))
         self.assertFalse(any(INNER in args for _, args in code))
 
