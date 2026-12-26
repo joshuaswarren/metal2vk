@@ -90,7 +90,10 @@ def decorate(data, ordinals, count=None):
             if requested and entry_count > 1:
                 raise NotCoherent("multiple entry points: cannot resolve argument ordinals without an entry name")
         elif opcode == OP_CONSTANT and len(ops) == 3:
-            constant[ops[1]] = ops[2]
+            # clspv's argument ordinals are 32-bit signed, so the literal word
+            # decodes two's-complement: a -1 ordinal arrives as 0xFFFFFFFF.
+            word = ops[2]
+            constant[ops[1]] = word - (1 << 32) if word >= (1 << 31) else word
         elif opcode == OP_CONSTANT_NULL:
             constant[ops[1]] = 0
         elif opcode == OP_DECORATE:
