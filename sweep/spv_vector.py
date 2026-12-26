@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Fold clspv's scalar lane rebuilds and numeric bitcast round trips before Vulkan validation."""
+import json
+import struct
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+from spv_coherent import MAGIC, NotCoherent, instructions
+
+# SPIR-V core instruction numbers. Only listed producers are used to infer value types.
+TYPE_INT, TYPE_FLOAT, TYPE_VECTOR = 21, 22, 23
+UNDEF, EXT_INST, CONSTANT, CONSTANT_COMPOSITE, CONSTANT_NULL, SPEC_CONSTANT_COMPOSITE = 1, 12, 43, 44, 46, 51
+PARAMETER, FUNCTION_CALL, LOAD, PHI, SELECT = 55, 57, 61, 245, 169
+SHUFFLE, CONSTRUCT, EXTRACT, INSERT, COPY, BITCAST = 79, 80, 81, 82, 83, 124
+TYPED = {UNDEF, EXT_INST, CONSTANT, CONSTANT_COMPOSITE, CONSTANT_NULL, SPEC_CONSTANT_COMPOSITE,
+         PARAMETER, FUNCTION_CALL, LOAD, PHI, SELECT, SHUFFLE, CONSTRUCT, EXTRACT, INSERT, COPY, BITCAST,
+         # Numeric conversions and arithmetic; other producers are not inferred.
+         109, 110, 111, 112, 113, 114, 115, 116, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136}
+
+
+@dataclass
+class Counts:
+    rebuilds: int = 0
+    bitcast_round_trips: int = 0
+    instructions_removed: int = 0
+
+
+class Module:
+    def __init__(self, header, code):
+        self.header = header
+        self.code = code
+        self.defs = {args[1]: i for i, (op, args) in enumerate(self.code) if op in TYPED}
+        self.scalars = {a[0]: a[1] for op, a in self.code if op in (TYPE_INT, TYPE_FLOAT)}
+        self.vectors = {a[0]: (a[1], a[2]) for op, a in self.code
+                        if op == TYPE_VECTOR and a[1] in self.scalars and 2 <= a[2] <= 4}
+        self.removable = {a[1] for op, a in self.code if op in (EXTRACT, INSERT, BITCAST)}
+        # Preserve result decorations such as RelaxedPrecision: changing which
+        # opcode performs the operation could change where precision is reduced.
+        self.decorated = {a[0] for op, a in self.code if op in (71, 332, 5632)}
+        self.decorated.update(w for op, a in self.code if op == 74 for w in a[1:])
+        # Count literal collisions too. This is conservative: unknown operands, annotations,
+        # and non-local uses all prevent deleting the ID, without needing a grammar at runtime.
+        self.refs = Counter(w for _, args in self.code for w in args if w in self.removable)
+        self.counts = Counts()
+
+    def definition(self, value):
+        i = self.defs.get(value)
+        inst = self.code[i] if i is not None else None
+        return (i, inst[0], inst[1]) if inst is not None else (None, None, ())
+
+    def value_type(self, value):
+        _, _, args = self.definition(value)
+        return args[0] if args else None
+
+    def shape(self, typ):
+        if typ in self.scalars:
+            return 1, self.scalars[typ]
+        if typ in self.vectors:
+            elem, lanes = self.vectors[typ]
+            return lanes, self.scalars[elem]
+        return None  # no pointer or differently packed vector casts
+
+    def extract(self, value, elem):
+        index, op, args = self.definition(value)
+        if op != EXTRACT or len(args) != 4 or args[0] != elem:
+            return None
+        vector, lane = args[2:]
+        source = self.vectors.get(self.value_type(vector))
+        if source and source[0] == elem and lane < source[1]:
+            return index, vector, lane
+        return None
+
+    def shuffle(self, typ, result, lanes):
+        sources = list(dict.fromkeys(v for v, _ in lanes))
+        if len(sources) > 2:
+            return None
+        a, b = sources[0], sources[-1]
+        if a == b and self.value_type(a) == typ and [lane for _, lane in lanes] == list(range(len(lanes))):
+            return COPY, [typ, result, a]
+        width = self.vectors[self.value_type(a)][1]
+        return SHUFFLE, [typ, result, a, b, *(i if v == a else width + i for v, i in lanes)]
+
+    def rebuild(self, at, op, args):
+        typ, result = args[:2]
+        if typ not in self.vectors:
+            return None
+        elem, width = self.vectors[typ]
+        if op == CONSTRUCT:
+            if len(args) != 2 + width:
+                return None
+            extracts = [self.extract(value, elem) for value in args[2:]]
+            if any(x is None for x in extracts):
+                return None
+            return self.shuffle(typ, result, [(v, lane) for _, v, lane in extracts]), {i for i, _, _ in extracts}
+
+        # Follow at most one vector's worth of inserts. Unmodified lanes come from the base.
+        chosen, removed = {}, set()
+        current = at
+        for _ in range(width):
+            _, _, obj, base, lane = self.code[current][1]
+            extract = self.extract(obj, elem)
+            if extract is None or lane >= width:
+                if current == at:
+                    return None
+                base = self.code[current][1][1]  # keep this older insert as the base
+                break
+            ix, vector, component = extract
+            removed.add(ix)
+            if current != at:
+                removed.add(current)
+            chosen.setdefault(lane, (vector, component))  # walking backwards: latest write wins
+            parent, parent_op, parent_args = self.definition(base)
+            if parent_op != INSERT or len(parent_args) != 5 or parent_args[0] != typ:
+                break
+            current = parent
+        if self.value_type(base) != typ:
+            return None
+        lanes = [chosen.get(i, (base, i)) for i in range(width)]
+        return self.shuffle(typ, result, lanes), removed
+
+    def bitcast(self, args):
+        typ, result, source = args
+        i, op, inner = self.definition(source)
+        if op == BITCAST and len(inner) == 3 and self.value_type(inner[2]) == typ:
+            shape = self.shape(typ)
+            if shape is not None and shape == self.shape(inner[0]):
+                return (COPY, [typ, result, inner[2]]), {i}
+        return None
+
+    def replace(self, at, root, proposal):
+        if proposal is None:
+            return
+        # The new operands already dominate the root transitively through the
+        # old (non-Phi) operand chain, even if the chain spans multiple blocks.
+        replacement, dead = proposal
+        if replacement is None or not dead or at in dead:
+            return
+        deleted_ids = {self.code[i][1][1] for i in dead}
+        if deleted_ids & self.decorated:
+            return
+        if deleted_ids.intersection(replacement[1]):
+            return  # a shuffle mask collision is harmless, but needn't be optimized
+        removed_words = Counter(w for i in dead | {at} for w in self.code[i][1] if w in self.removable)
+        if any(self.refs[i] != removed_words[i] for i in deleted_ids):
+            return
+        self.refs.subtract(removed_words)
+        self.refs.update(w for w in replacement[1] if w in self.removable)
+        for i in dead:
+            self.code[i] = None
+        self.code[at] = replacement
+        self.counts.instructions_removed += len(dead)
+        if root == BITCAST:
+            self.counts.bitcast_round_trips += 1
+        else:
+            self.counts.rebuilds += 1
+
+    def optimize(self):
+        for i in range(len(self.code) - 1, -1, -1):
+            item = self.code[i]
+            if item is None:
+                continue
+            op, args = item
+            if op not in (CONSTRUCT, INSERT, BITCAST) or args[1] in self.decorated:
+                continue
+            if op == CONSTRUCT or (op == INSERT and len(args) == 5):
+                self.replace(i, op, self.rebuild(i, op, args))
+            elif op == BITCAST and len(args) == 3:
+                self.replace(i, op, self.bitcast(args))
+
+    def encode(self):
+        words = list(self.header)  # unchanged IDs and bound; gaps are legal
+        for op, args in (inst for inst in self.code if inst is not None):
+            words.append(((1 + len(args)) << 16) | op)
+            words.extend(args)
+        return struct.pack(f"<{len(words)}I", *words)
+
+
+def rewrite(data):
+    if len(data) < 20 or len(data) % 4 or int.from_bytes(data[:4], "little") != MAGIC:
+        raise NotCoherent("not a little-endian SPIR-V module")
+    words = struct.unpack(f"<{len(data) // 4}I", data)
+    code = [(op, operands) for _, op, operands in instructions(words)]
+    ops = Counter(op for op, _ in code)
+    if not (ops[EXTRACT] and (ops[CONSTRUCT] or ops[INSERT])) and ops[BITCAST] < 2:
+        return data, Counts()
+    module = Module(words[:5], code)
+    module.optimize()
+    return (module.encode() if module.counts.instructions_removed else data), module.counts
+
+
+if __name__ == "__main__":
+    path = Path(sys.argv[1])
+    try:
+        data, counts = rewrite(path.read_bytes())
+    except NotCoherent as e:
+        # the peephole is an optimiser, not the validator: a module it cannot
+        # parse passes through unchanged for spirv-val to judge and record
+        print(json.dumps({**vars(Counts()), "skipped": str(e)}, sort_keys=True))
+        sys.exit(0)
+    if counts.instructions_removed:
+        path.write_bytes(data)
+    print(json.dumps(vars(counts), sort_keys=True))
