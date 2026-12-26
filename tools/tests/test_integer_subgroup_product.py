@@ -67,13 +67,15 @@ class IntegerSubgroupProductTests(unittest.TestCase):
             source_dir.mkdir()
             src = source_dir / 'product.metal'
             src.write_text(PROBE, encoding='utf-8')
-            # int products are exactly representable for these inputs. Use an
-            # inactive lane before and between active lanes and ensure the
-            # first participating lane's exclusive result is the identity.
+            # Give one lane per participating workgroup a large signed
+            # factor. Other factors are 0 or ±1, so signed intermediate
+            # products are representable regardless of subgroup mapping.
+            # The sparse workgroup tests the first active lane's identity.
             groups = 3
             n = groups * LOCAL
-            values = [((MASK, 1, MASK, 0, 1)[i % 5], int(i < LOCAL or (i >= 2 * LOCAL and i % 3 != 1)))
-                      for i in range(n)]
+            large = {0: 0x40000000, 2 * LOCAL: 0xC0000000}
+            values = [(large.get(i, (MASK, 1, MASK, 0, 1)[i % 5]),
+                       int(i < LOCAL or (i >= 2 * LOCAL and i % 3 != 1))) for i in range(n)]
             inp, blank, result = (base / f'{name}.bin' for name in ('input', 'blank', 'output'))
             inp.write_bytes(b''.join(struct.pack('<II', *v) for v in values))
             blank.write_bytes(bytes(n * 20))
