@@ -37,6 +37,7 @@ m2v_constant_value() (constant_copy.py). The same for a conditional between two 
 Usage: m2v_sweep.py OUTDIR [--set uzu|tf|all] [--dir PATH]... [--jobs N] [--limit N] [--only SUBSTR] [--no-spv] [--no-join] [--tag NAME]
 env:   UZU_ROOT (uzu checkout), TF_ROOT (TensorFold checkout), CLANG (default clang-19), CLSPV (patched clspv; spv/val skipped if absent),
        OPT (the LLVM opt of CLANG's version), M2V_OPT (clang optimisation flags; default is the typed-GEP route of compile.sh),
+       M2V_CONSTANT_GEP_PLUGIN (opt-in LLVM plugin for loop-invariant constant-buffer GEPs),
        M2V_INCLUDE=DIR uses another shim include directory (a baseline run),
        M2V_NATIVE_BUILTINS=fma compiles with clspv --use-native-builtins=fma (default: none, software)
 --dir sweeps every *.metal directly in PATH as an extra set named after the directory (include search: PATH itself and its parent), without
@@ -1993,6 +1994,18 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             row["primary"] = row["features"][0]
             return row, {}, [], m4
         pathlib.Path(str(ll) + ".opt").replace(ll)
+        txt = ll.read_text()
+    if plugin := os.environ.get("M2V_CONSTANT_GEP_PLUGIN"):
+        optimized = ll.with_suffix(".gep.ll")
+        rc, out, _ = sh([OPT, "-load-pass-plugin", plugin, "-passes=function(m2v-hoist-constant-gep),verify",
+                         "-S", str(ll), "-o", str(optimized)])
+        if rc != 0 or not optimized.is_file():
+            row["ir"] = "FAIL"
+            row["error"] = (out.strip().splitlines() or ["constant GEP optimization failed"])[0][:140]
+            row["features"] = ["cgep:" + norm_msg(row["error"])]
+            row["primary"] = row["features"][0]
+            return row, {}, [], m4
+        optimized.replace(ll)
         txt = ll.read_text()
     row["ir"] = "ok"
     if not use_spv:
