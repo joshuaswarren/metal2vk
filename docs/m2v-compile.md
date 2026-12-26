@@ -296,6 +296,18 @@ A compiler can read an external header through a symlink without hashing its con
 Changing that target can therefore leave a stale cache hit.
 Keep headers as regular files within the hashed roots, or use a fresh cache after external header changes.
 
+## Workgroup atomic batching (opt-in)
+
+`M2V_DEFS=-DM2V_BATCH_WORKGROUP_ATOMICS` merges unused, relaxed `uint` atomic
+adds on an unaliased workgroup scalar in a straight-line phase bracketed by
+workgroup AcquireRelease barriers. It preserves the modular sum and leaves
+both barriers untouched. A read, used atomic result, alias, or non-relaxed
+access prevents batching that accumulator.
+
+See the [lavapipe ABBA receipt](../bench/workgroup-atomics-lavapipe-abba.json)
+and `bench/workgroup_atomics_abba.py` for matched counts, parity, and timing
+of a synthetic accumulator, not physical GPU or model throughput.
+
 ## Tests
 
 `python3 tools/tests/run.py` from the repo root. It drives the CLI as a subprocess exactly as a host would, on
