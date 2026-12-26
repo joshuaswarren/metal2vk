@@ -325,8 +325,10 @@ M2V_LANES(broadcast)
 #undef M2V_LANES
 
 enum mem_flags { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_threadgroup_imageblock = 4 };
-// Every memory the flags name. mem_none becomes the local fence: Vulkan rejects an ordered barrier that names no storage class.
+// mem_none synchronizes execution only. clspv lowers a zero mask to OpControlBarrier with zero memory semantics, not to
+// an acquire/release without a storage class. Don't put a Workgroup fence on every register-tile step of Steel GEMM.
 METAL_FUNC cl_mem_fence_flags m2v_fence_bits(mem_flags f) {
+  if (f == mem_none) return 0u;
   const uint bits = ((f & mem_device) ? CLK_GLOBAL_MEM_FENCE : 0) | ((f & mem_threadgroup) ? CLK_LOCAL_MEM_FENCE : 0);
   return bits ? bits : CLK_LOCAL_MEM_FENCE;
 }
