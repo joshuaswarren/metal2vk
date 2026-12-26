@@ -63,7 +63,9 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))   # host_join and spv_coherent sit beside this file, whichever way this module was loaded
 import constant_copy
 import host_join
+import packed_gemv_memory
 import spv_coherent
+import spv_subgroup_vote
 
 INC = pathlib.Path(os.environ.get("M2V_INCLUDE", HERE.parent / "include"))  # another shim, to measure a baseline
 CLANG = os.environ.get("CLANG", "clang-19")
@@ -126,32 +128,28 @@ SCALAR_ATTRS = {
 }
 
 
+# Scan ordinary source in the regex engine instead of visiting each character
+# in Python. A quote consumes its entire literal (including escaped quotes),
+# preventing comment delimiters inside it from matching. Unterminated comments
+# and literals consume through EOF just as the original scanner did.
+_COMMENT_OR_LITERAL = re.compile(
+    r"""//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z)""",
+    re.DOTALL,
+)
+
+
+def _blank_comment_or_keep_literal(match):
+    token = match[0]
+    if token.startswith("//"):
+        return " " * len(token)
+    if token.startswith("/*"):
+        return "\n".join(" " * len(line) for line in token.split("\n"))
+    return token
+
+
 def blank_comments(src):
-    """Replace comments with spaces of equal length (offsets and line numbers stay valid); string literals are skipped."""
-    out = []
-    i, n = 0, len(src)
-    while i < n:
-        c = src[i]
-        if c == '"' or c == "'":
-            j = i + 1
-            while j < n and src[j] != c:
-                j += 2 if src[j] == "\\" else 1
-            out.append(src[i:j + 1])
-            i = j + 1
-        elif src.startswith("//", i):
-            j = src.find("\n", i)
-            j = n if j < 0 else j
-            out.append(" " * (j - i))
-            i = j
-        elif src.startswith("/*", i):
-            j = src.find("*/", i + 2)
-            j = n if j < 0 else j + 2
-            out.append("".join(ch if ch == "\n" else " " for ch in src[i:j]))
-            i = j
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
+    """Blank comments without changing character offsets or line boundaries."""
+    return _COMMENT_OR_LITERAL.sub(_blank_comment_or_keep_literal, src)
 
 
 def balanced(s, i, open_c="(", close_c=")"):
@@ -2000,6 +1998,12 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
     txt = re.sub(r", !(alias\.scope|noalias) ![0-9]+", "", txt)
     txt = re.sub(r"^\s*(?:tail |musttail |notail )?call void @llvm\.experimental\.noalias\.scope\.decl\(.*\)\s*$", "", txt, flags=re.M)
     txt = bool_constant_storage(txt)
+    if not os.environ.get("M2V_KEEP_BARRIERS"):
+        from coalesce_barriers import rewrite
+
+        txt, removed = rewrite(txt)
+        if removed:
+            row["barriers_removed"] = removed
     ll.write_text(txt)
     # the shim's bfloat is a real __bf16 on clang 20+; clspv rejects that LLVM type, so retype it to i16 first (no-op otherwise)
     if re.search(r"(?<![\w.])bfloat\b", txt):
@@ -2106,6 +2110,33 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             row["primary"] = row["features"][0]
             return row, {}, [], m4
         txt = ll.read_text()
+    # Prove the packed view before strength reduction can replace scaled
+    # indices with new induction variables. LICM handles aliasing and loop entry.
+    if ("-DM2V_PACKED_GEMV" in (*M2V_DEFS, *defs) and not psb_case(tag)
+            and not any(p.tags.get("coherent") for p in params if p.kernel_decl)):
+        packed, loads, stores = packed_gemv_memory.coalesce(txt)
+        if loads or stores:
+            ll.write_text(packed)
+            cleaned = ll.with_suffix(".packed.ll")
+            rc, out, _ = sh([OPT, "-passes=" + packed_gemv_memory.CLEANUP_PASSES, "-S", str(ll), "-o", str(cleaned)])
+            if rc or not cleaned.exists():
+                row["ir"] = "FAIL"
+                row["error"] = (out.strip().splitlines() or ["packed GEMV LICM failed"])[0][:140]
+                row["features"] = ["packed-gemv:" + norm_msg(row["error"])]
+                row["primary"] = row["features"][0]
+                return row, {}, [], m4
+            cleaned.replace(ll)
+            row["packed_gemv"] = {"vector_loads": loads, "vector_stores": stores}
+    # induction-variable strength reduction + redundant-phi folding: iv*factor muls become
+    # one add per iteration and trivial phis collapse — fewer ALU ops in GEMM inner loops
+    # for clspv to emit (no-op when the module has no canonical recurrences)
+    rc, out, _ = sh([sys.executable, str(HERE / "iv_strength.py"), str(ll)])
+    if rc != 0:
+        row["ir"] = "FAIL"
+        row["error"] = (out.strip().splitlines() or ["iv_strength failed"])[-1][:140]
+        row["features"] = ["ivs:" + norm_msg(row["error"])]
+        row["primary"] = row["features"][0]
+        return row, {}, [], m4
     # dead stack slots and generic-AS cast round trips clang -O0 left behind: dead OpVariable
     # footprint and pointer casts clspv still emits (the pointer passes also walk fewer nodes).
     # Runs last of the text passes so it collects whatever the rewrites above leave (no-op otherwise)
@@ -2114,6 +2145,8 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["ir"] = "FAIL"
         row["error"] = (out.strip().splitlines() or ["dead_alloca failed"])[-1][:140]
         row["features"] = ["dal:" + norm_msg(row["error"])]
+        row["primary"] = row["features"][0]
+        return row, {}, [], m4
         row["primary"] = row["features"][0]
         return row, {}, [], m4
     spv = d / "spv" / (tag + ".spv")
@@ -2151,6 +2184,11 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["detail"] = "\n".join(lines[:6])[:600]
         return row, {}, [], m4
     row["spv"] = "ok"
+    if spv_subgroup_vote.FLAG in M2V_DEFS:
+        data, folded, coalesced = spv_subgroup_vote.optimize(spv.read_bytes())
+        if folded or coalesced:
+            spv.write_bytes(data)
+            row["subgroup_votes"] = {"count_folds": folded, "coalesced": coalesced}
     kernel_args = [p for p in params if p.kernel_decl]
     device_coherent = [n for n, p in enumerate(kernel_args) if p.tags.get("coherent") == ["device"]]
     system_coherent = [p.name for p in kernel_args if p.tags.get("coherent") == ["system"]]
@@ -2175,6 +2213,14 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             row["coherent"]["system"] = {"args": system_coherent, "module": note}
         else:
             row["coherent"] = {"args": system_coherent, "module": note}
+    if "-DM2V_PACKED_FIELD_INSERT" in M2V_DEFS:
+        from spv_insert import rewrite_file
+
+        row["packed_field_joins"] = rewrite_file(spv)
+    if "-DM2V_BATCH_WORKGROUP_ATOMICS" in M2V_DEFS:
+        from spv_workgroup_atomics import rewrite_file
+
+        row["workgroup_atomic_adds_removed"] = rewrite_file(spv)
     rc, out, _ = sh([SPIRV_VAL, "--target-env", "vulkan1.3", str(spv)])
     if rc != 0:
         row["val"] = "FAIL"

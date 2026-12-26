@@ -23,7 +23,7 @@ Exit codes: 0 ok, 2 usage, 3 refused (a Metal feature known untranslatable, e.g.
 error, 5 spirv-val failure. --json prints one JSON object on stdout with status (ok, refused, error), cache hit or
 miss, paths and seconds.
 
-env: CLANG, OPT, CLSPV, SPIRV_VAL, M2V_OPT, M2V_DEFS, M2V_INCLUDE (pipeline, as in sweep/m2v_sweep.py);
+env: CLANG, OPT, CLSPV, SPIRV_VAL, M2V_OPT, M2V_DEFS, M2V_INCLUDE, M2V_KEEP_BARRIERS (pipeline, as in sweep/m2v_sweep.py);
      M2V_NATIVE_BUILTINS (none or fma; the default for --native-builtins, which beats it);
      M2V_CLSPV_TIMEOUT is ignored (--timeout governs every stage); M2V_CACHE_DIR (default cache directory).
 """
@@ -226,7 +226,8 @@ def main(argv=None):
     include_dirs = [msl.parent, msl.parent.parent]
     fp = fingerprint(include_dirs, native, skip=[out, cache])
     key = cache_key(msl.read_bytes(), args.name, fp, include_dirs, {"fe": m2v_sweep.FE_OPT, "defs": m2v_sweep.M2V_DEFS,
-                                                                   "no_coherent": bool(os.environ.get("M2V_NO_COHERENT"))})
+                                                                   "no_coherent": bool(os.environ.get("M2V_NO_COHERENT")),
+                                                                   "keep_barriers": bool(os.environ.get("M2V_KEEP_BARRIERS"))})
     entry = cache / "keys" / key
 
     def copy_out(name):

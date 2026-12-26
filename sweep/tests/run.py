@@ -127,14 +127,17 @@ def verify(ll, name):
                 print(f"FAIL bfloat_consts: bare integer float phi constant survived: {ln.strip()}")
                 return False
         code = "\n".join(ln.split(";")[0] for ln in txt.splitlines())
-        if re.search(r"i16 [-+]?(inf|\+\d)|\[ \+", code) or code.count("32640") != 3:
-            print("FAIL bfloat_consts: a bfloat +inf in a phi, a select or a store is not the bare bits 32640")
+        if re.search(r"i16 [-+]?(inf|\+\d)|\[ \+", code) or code.count("32640") != 4:
+            print("FAIL bfloat_consts: a bfloat +inf in a phi, select, store or icmp is not the bare bits 32640")
+            return False
+        if "icmp eq i16 %x, 65408" not in code or "icmp eq i16 %x, 32640" not in code:
+            print("FAIL bfloat_consts: fcmp oeq against +/-inf was not lowered to direct i16 icmp")
             return False
         if "nan" in code or len(re.findall(r"(?:\[|i16) 32704\b", code)) < 3:
             print("FAIL bfloat_consts: a bfloat NaN literal is not the bare bits 32704")
             return False
-        if "0xFFF0000000000000" not in txt or "0x7FF0000000000000" not in txt:
-            print("FAIL bfloat_consts: the inf operands were not rewritten to the exact f64 hex form")
+        if "0x7FF0000000000000" not in txt:
+            print("FAIL bfloat_consts: the +inf constant was not preserved in f64 hex form")
             return False
     if name == "dynamic_struct_array":
         if '%"' + 'struct.metal::simdgroup_matrix" = type {' in txt:
@@ -156,6 +159,24 @@ def verify(ll, name):
             return False
         if "ptr addrspace(1) %buf" not in code:
             print("FAIL dead_alloca: the folded store did not land on the original pointer")
+            return False
+    if name == "iv_strength":
+        code = "\n".join(ln.split(";")[0] for ln in txt.splitlines())
+        if "mul i32 %i" in code or "%off.a" in code or "%off.b" in code or "%out" in code:
+            print("FAIL iv_strength: a per-iteration multiply or the exit phi survived")
+            return False
+        if code.count("%.ivsr.") < 4 or code.count("phi i32 [ 0, %entry ]") < 2:
+            print("FAIL iv_strength: the stepping phis were not introduced")
+            return False
+        if code.count("= add i32 %.ivsr.") != 2 or ", 64" not in code:
+            print("FAIL iv_strength: the latch steps are missing or stride 64 did not fold")
+            return False
+        if "%tile = mul i32 %k, 4" not in code or "store i32 %tile" not in code:
+            print("FAIL iv_strength: the non-IV multiply was disturbed")
+            return False
+        if "%acc = phi float" not in code or code.count("fadd") != 2 or \
+                "store float %acc.next2" not in code:
+            print("FAIL iv_strength: the accumulator chain was disturbed")
             return False
     if name == "spb_tail_drift":
         # The IR is already in clspv's input form. The SPIR-V check
@@ -385,6 +406,7 @@ CASES = {
     "pointer_phi_to_index.ll": ["pointer_phi_to_index.py"],
     "pointer_phi_skip.ll": ["pointer_phi_to_index.py"],
     "dead_alloca.ll": ["dead_alloca.py"],
+    "iv_strength.ll": ["iv_strength.py"],
 }
 
 fails = 0
