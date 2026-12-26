@@ -154,6 +154,26 @@ class Pass(unittest.TestCase):
             self.assertIn("multiple entry points", result.stderr)
             self.assertEqual(path.read_bytes(), data)
 
+    def test_a_negative_module_ordinal_is_refused(self):
+        # a corrupted reflection constant must not wrap a negative argument into a real one
+        data, _ = module([(0, 0, 0), (-1, 0, 1)])
+        with self.assertRaisesRegex(spv_coherent.NotCoherent, r"places argument -1"):
+            spv_coherent.decorate(data, [0])
+
+    def test_a_negative_asked_ordinal_is_refused_on_the_command(self):
+        data, _ = module([(0, 0, 0)])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "one.spv"
+            path.write_bytes(data)
+            for argv in (["-1"], ["0", "-1"], ["not-a-number"]):
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "sweep" / "spv_coherent.py"), str(path), *argv],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("never negative" if argv[0].startswith("-") else "whole number", result.stderr)
+            self.assertEqual(path.read_bytes(), data)
+
     def test_an_argument_that_is_not_a_storage_buffer_is_refused(self):
         data, _ = module([(0, 0, 0)], others=[1])
         with self.assertRaisesRegex(spv_coherent.NotCoherent, "argument 1 is not a storage buffer variable"):
