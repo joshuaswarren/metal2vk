@@ -169,6 +169,15 @@ class CoalescingIR(unittest.TestCase):
         before = barrier_ir(alloca + GROUP_WAIT + private + GROUP_WAIT + GROUP_WAIT)
         self.assertEqual(coalesce_barriers.rewrite(before), (barrier_ir(alloca + GROUP_WAIT + private), 2))
 
+    def test_register_ops_without_trailing_spaces_keep_the_wait_run(self):
+        registers = "  %sum = add i32 1, 2\n  %value = mul i32 %sum, 4\n"
+        store = "  store i32 %value, ptr addrspace(1) %out, align 4\n"
+        before = barrier_ir(GROUP_WAIT + registers + GROUP_WAIT + store)
+        self.assertEqual(
+            coalesce_barriers.rewrite(before),
+            (barrier_ir(GROUP_WAIT + registers + store), 1),
+        )
+
     def test_effects_scopes_masks_and_cfg_keep_rendezvous(self):
         for cut in ("  store i32 0, ptr addrspace(3) %tile, align 4\n",
                     "  store i32 0, ptr addrspace(1) %out, align 4\n",
