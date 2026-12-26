@@ -45,6 +45,8 @@ jobs:
           python3 -m unittest discover -s bench/mlx-muse -p 'test_*.py' -v
           python3 -m unittest discover -s bench/mlx-qmv -p 'test_*.py' -v
           python3 -m unittest discover -s bench/native-metal -p 'test_*.py' -v
+      - name: Validate subgroup count-to-vote SPIR-V rewrites
+        run: python3 -m unittest discover -s tools/tests -p test_spv_subgroup_vote.py -v
       - name: Host-joined source tests (the inventory layer skips without a clang)
         run: python3 -m unittest discover -s sweep/tests -p test_host_join.py -v
       - name: Pointer-phi pass tests (the verifier check skips without opt)
@@ -205,6 +207,12 @@ jobs:
           SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
           SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
         run: python3 -m unittest discover -s tools/tests -p test_barrier_flags.py -v
+      - name: Packed Q4/Q8 GEMV IR, memory instruction counts and lavapipe parity
+        env:
+          M2V_REQUIRE_E2E: 1
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+        run: python3 -m unittest discover -s sweep/tests -p test_packed_gemv_memory.py -v
       - name: Compile the matmul2d and convolution2d cooperative-matrix paths, h1_scan and the SIMD-group votes
         env:
           M2V_REQUIRE_E2E: 1  # a missing tool fails here instead of skipping
@@ -235,6 +243,23 @@ jobs:
         run: |
           sudo apt-get install -y -qq libvulkan-dev mesa-vulkan-drivers
           python3 -m unittest discover -s tools/tests -p test_relative_shuffle.py -v
+      - name: Matched subgroup vote instruction counts, parity and timing on lavapipe
+        env:
+          LP_NUM_THREADS: 2
+        run: |
+          set -euo pipefail
+          cc -O2 m2v-run.c -lvulkan -o "$RUNNER_TEMP/m2v-vote-run"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          python3 bench/subgroup_vote_abba.py --runner "$RUNNER_TEMP/m2v-vote-run" \
+            --out "$RUNNER_TEMP/subgroup-vote" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: subgroup-vote-abba
+          path: |
+            ${{ runner.temp }}/subgroup-vote/receipt.json
+            ${{ runner.temp }}/subgroup-vote/*.spvasm
+          if-no-files-found: error
       - name: Packed field join instruction counts and matched Phonon dispatches
         env:
           M2V_REQUIRE_E2E: 1
