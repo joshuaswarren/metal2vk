@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -104,11 +105,29 @@ class CompileScript(unittest.TestCase):
         for rc in (0, 1):
             with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp:
                 stub = 'while [ $# -gt 1 ]; do [ "$1" = -o ] && echo x > "$2"; shift; done\n'
-                for name, body in (("clang", stub), ("opt", stub), ("clspv", stub), ("spirv-val", f"exit {rc}\n")):
+                # clspv must emit a real binary: the peephole pass reads it before
+                # spirv-val. This is an empty Vulkan compute shader, with no folds.
+                words = (
+                    0x07230203, 0x00010000, 0, 5, 0,       # SPIR-V 1.0 header
+                    0x00020011, 1,                          # OpCapability Shader
+                    0x0003000E, 0, 1,                       # OpMemoryModel Logical GLSL450
+                    0x0004000F, 5, 3, 0x6B,                # OpEntryPoint GLCompute %3 "k"
+                    0x00060010, 3, 17, 1, 1, 1,            # OpExecutionMode %3 LocalSize
+                    0x00020013, 1,                          # %1 = OpTypeVoid
+                    0x00030021, 2, 1,                       # %2 = OpTypeFunction %1
+                    0x00050036, 1, 3, 0, 2,                # %3 = OpFunction %1 None %2
+                    0x000200F8, 4,                          # %4 = OpLabel
+                    0x000100FD, 0x00010038,                 # OpReturn; OpFunctionEnd
+                )
+                spv = Path(tmp) / "shader.spv"
+                spv.write_bytes(struct.pack(f"<{len(words)}I", *words))
+                clspv = 'while [ $# -gt 1 ]; do [ "$1" = -o ] && cat "$TEST_SPIRV" > "$2"; shift; done\n'
+                for name, body in (("clang", stub), ("opt", stub), ("clspv", clspv), ("spirv-val", f"exit {rc}\n")):
                     tool = Path(tmp) / name
                     tool.write_text("#!/bin/bash\n" + body)
                     tool.chmod(0o755)
-                env = {"PATH": f"{tmp}:/usr/bin:/bin", "HOME": tmp, "UZU_ROOT": tmp, "CLSPV": f"{tmp}/clspv"}
+                env = {"PATH": f"{tmp}:/usr/bin:/bin", "HOME": tmp, "UZU_ROOT": tmp,
+                       "CLSPV": f"{tmp}/clspv", "TEST_SPIRV": str(spv)}
                 r = subprocess.run(["bash", str(ROOT / "compile.sh"), f"{tmp}/out", "softmax"], env=env,
                                    capture_output=True, text=True, timeout=60)
                 self.assertIn(f"spirv-val rc={rc} ", r.stdout, r.stderr)
