@@ -52,6 +52,9 @@ for c in $CASES; do
   # scoped-alias metadata (and the noalias.scope.decl calls that carry its domains) is in a form the LLVM inside clspv rejects; it is
   # only an optimisation hint
   sed -i -E 's/, !(alias\.scope|noalias) ![0-9]+//g; /llvm\.experimental\.noalias\.scope\.decl/d' "$OUT/$c.ll"
+  if [ -z "${M2V_KEEP_BARRIERS:-}" ]; then
+    python3 "$H/sweep/coalesce_barriers.py" "$OUT/$c.ll" || exit 1
+  fi
   # the shim's bfloat is a real __bf16 on clang 20+; clspv rejects that LLVM type, so retype it to i16 first (no-op otherwise)
   grep -qE '(^|[^A-Za-z0-9_.])bfloat\b' "$OUT/$c.ll" && python3 "$H/sweep/bfloat_to_i16.py" "$OUT/$c.ll"
   # an overflow check on a widened product, and a threadgroup array of bfloat vectors addressed by element (no-ops otherwise)
@@ -85,6 +88,13 @@ for c in $CASES; do
       *" -DM2V_SUBGROUP_VOTE_FOLD "*) python3 "$H/sweep/spv_subgroup_vote.py" "$OUT/$c.spv" ;;
     esac
   fi
+  case " ${M2V_DEFS:-} " in
+    *" -DM2V_PACKED_FIELD_INSERT "*)
+      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_insert.py" "$OUT/$c.spv"; then
+        rm -f "$OUT/$c.spv"
+        continue
+      fi ;;
+  esac
   [ -s "$OUT/$c.spv" ] && { spirv-val --target-env vulkan1.3 "$OUT/$c.spv" 2>&1 | head -5; echo "spirv-val rc=${PIPESTATUS[0]} size=$(stat -c %s "$OUT/$c.spv")"; }
   # clspv drops unused arguments, so bindings and push offsets differ per module: write the reflection next to the module
   [ -s "$OUT/$c.spv" ] && python3 "$H/m2v-reflect.py" "$OUT/$c.spv" > "$OUT/$c.json" 2> /dev/null
