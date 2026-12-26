@@ -20,7 +20,10 @@ pass can rewrite without reassembling a pointer from bytes. Requires a 64-bit mo
 (pointer size read from the datalayout); a mixed-size copy still falls back to bytes.
 
 Runs as a text pass between the clang/opt front end and clspv; a module without a
-mixed-address-space memcpy is a no-op.
+mixed-address-space memcpy is a no-op. A copy is expanded one byte (or one pointer) per
+instruction, so a copy bigger than MAX_BYTES is left for clspv rather than spelled out a
+byte at a time: the sweep's copies are struct and record moves, and a giant copy is the
+driver's "Unexpected instruction" report either way, not a billion-line file.
 
 Usage: memcpy_mixed_as.py [--ptr-copies] FILE.ll
 """
@@ -34,6 +37,9 @@ CALL = re.compile(
     r"(?P<md>, ![\w. !<>{}]+)?$"
 )
 PTR = re.compile(r"^ptr(?: addrspace\((\d+)\))?(?: align (\d+))?(?: (?P<val>%[\w.]+|null))?$")
+# the expansion is one instruction per copied byte; the sweep's struct copies are well under this
+MAX_BYTES = 1 << 16
+MCP_NAME = re.compile(r"%mcp(\d+)")
 
 
 def die(msg):
@@ -80,7 +86,9 @@ def expand(txt, ptr_mode):
 
     out = []
     changed = False
-    seq = 0
+    # a module can already carry %mcpN names (an earlier pass or a hand-edited file):
+    # reusing one would define it twice
+    seq = max((int(n) for n in MCP_NAME.findall(txt)), default=0)
     for line in lines:
         m = CALL.match(line)
         if not m:
@@ -104,6 +112,9 @@ def expand(txt, ptr_mode):
             continue
         size = int(size_m.group(1))
         indent = m.group(1)
+        if size > MAX_BYTES:
+            out.append(line)
+            continue
         changed = True
         if size == 0:
             continue  # drop the no-op copy

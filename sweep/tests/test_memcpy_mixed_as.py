@@ -132,5 +132,34 @@ class ByteCopies(unittest.TestCase):
         self.assertEqual(out, HEAD + TAIL)
 
 
+class Bounds(unittest.TestCase):
+    def test_a_copy_bigger_than_the_cap_is_left_for_clspv(self):
+        # the expansion writes one instruction per byte; a giant copy would be a
+        # billion-line file, so the pass leaves it for clspv to report
+        call = ("  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
+                f"ptr addrspace(1) align 4 %g, i64 {pass_.MAX_BYTES + 8}, i1 false)\n")
+        for ptr_mode in (False, True):
+            with self.subTest(ptr_mode=ptr_mode):
+                out, changed = pass_.expand(module(call), ptr_mode)
+                self.assertFalse(changed)
+                self.assertIn(call, out)
+
+    def test_the_cap_itself_still_expands(self):
+        call = ("  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) align 4 %t, "
+                f"ptr addrspace(1) align 4 %g, i64 {pass_.MAX_BYTES}, i1 false)\n")
+        out, changed = pass_.expand(module(call), True)
+        self.assertTrue(changed)
+        self.assertEqual(out.count("load ptr addrspace(1)"), pass_.MAX_BYTES // 8)
+
+    def test_names_skip_the_ones_the_module_already_has(self):
+        # a second run, or a file that already carries %mcpN, must not define a name twice
+        text = HEAD + "  %mcp7 = add i32 4, 4\n" + "  call void @llvm.memcpy.p3.p1.i64(" \
+            "ptr addrspace(3) align 4 %t, ptr addrspace(1) align 4 %g, i64 4, i1 false)\n" + TAIL
+        out, changed = pass_.expand(text, True)
+        self.assertTrue(changed)
+        self.assertIn("%mcp8 = load i8", out)
+        self.assertNotRegex(out, r"%mcp[1-6][^0-9]")
+
+
 if __name__ == "__main__":
     unittest.main()
