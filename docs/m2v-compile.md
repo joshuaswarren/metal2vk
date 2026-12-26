@@ -86,6 +86,17 @@ other lanes undefined; unlike the portable shim, the opt-in path does not substi
 value. Descending-offset GEMV reductions that only store lane zero's result meet this condition for
 full subgroups. The recipe does not change the kernel's required subgroup size.
 
+### Dependent vector shuffle composition (opt-in)
+
+`M2V_DEFS=-DM2V_COMPOSE_VECTOR_SHUFFLES` coalesces dependent
+`OpVectorShuffle` lane maps after clspv and before validation. It removes
+single-use intermediates in one basic block when the combined mask can
+select from at most two original vectors. It preserves the final result
+ID, leaves shared or decorated intermediates alone, and does not inline
+through a selected undefined lane. LLVM IR, buffer layouts, subgroup
+instructions and device requirements are unchanged. The option separates
+compiler-cache entries.
+
 ## Outputs
 
 A successful invocation writes two files. It does not clear previous outputs or unrelated files from DIR:

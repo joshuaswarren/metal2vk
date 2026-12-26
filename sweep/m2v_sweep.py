@@ -64,6 +64,7 @@ if str(HERE) not in sys.path:
 import constant_copy
 import host_join
 import spv_coherent
+import spv_compose_shuffles
 
 INC = pathlib.Path(os.environ.get("M2V_INCLUDE", HERE.parent / "include"))  # another shim, to measure a baseline
 CLANG = os.environ.get("CLANG", "clang-19")
@@ -2147,6 +2148,11 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["detail"] = "\n".join(lines[:6])[:600]
         return row, {}, [], m4
     row["spv"] = "ok"
+    if "-DM2V_COMPOSE_VECTOR_SHUFFLES" in M2V_DEFS:
+        rewritten, count = spv_compose_shuffles.fold(spv.read_bytes())
+        if count:
+            spv.write_bytes(rewritten)
+        row["removed_vector_shuffles"] = count
     kernel_args = [p for p in params if p.kernel_decl]
     device_coherent = [n for n, p in enumerate(kernel_args) if p.tags.get("coherent") == ["device"]]
     system_coherent = [p.name for p in kernel_args if p.tags.get("coherent") == ["system"]]
