@@ -162,6 +162,15 @@ leaves isolated counts unchanged and does not cross a barrier, call, or block.
 The recipe is off by default. See the [matched Vulkan software receipt](../bench/subgroup-vote-lavapipe-abba.json)
 for the integer oracle, instruction counts and lavapipe ABBA; physical GPU timing
 is not covered by that receipt.
+### Dynamically indexed private scratch (opt-in)
+
+`M2V_DEFS=-DM2V_PRIVATE_SCRATCH_SSA` promotes nonescaping two- and four-element
+private arrays (`float`, `half`, `i32`) with dynamic element accesses. The
+lowering puts the elements in an SSA vector, uses lane extract/update
+instructions, and lets LLVM `mem2reg` build any loop-carried vector PHIs.
+Global and threadgroup storage, arithmetic order, and buffer layouts do not
+change. Fixed-index arrays stay with LLVM's usual SROA pass. The choice
+separates compiler-cache entries.
 
 ## Mixed-radix shader addressing (opt-in)
 

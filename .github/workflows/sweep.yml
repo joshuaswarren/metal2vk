@@ -34,12 +34,16 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Python deps
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy spirv-tools glslang-tools libvulkan-dev mesa-vulkan-drivers
+      - name: Python deps and LLVM verifier
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy spirv-tools glslang-tools llvm libvulkan-dev mesa-vulkan-drivers
       - name: Measure packed INT4 SPIR-V counts and Vulkan parity without clspv
         env:
           M2V_REQUIRE_E2E: 1
         run: python3 -m unittest discover -s tools/tests -p test_packed_bitfields.py -k Rewrite -k spirv_counts_on_int4 -k vulkan_bit_parity -v
+      - name: Private scratch LLVM counts and verifier
+        env:
+          M2V_REQUIRE_E2E: 1
+        run: python3 -m unittest discover -s tools/tests -p test_private_scratch_ssa.py -k LLVMVerifier -v
       - name: Coverage gate CPU-only tests
         run: python3 -m unittest discover -s sweep/tests -p test_coverage.py -v
       - name: Every tracked test file is run by a workflow
@@ -255,6 +259,12 @@ jobs:
           SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
           SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
         run: python3 -m unittest discover -s tools/tests -p test_packed_bitfields.py -k captured_mlx -v
+      - name: Private scratch MLX instruction counts and Vulkan bit parity
+        env:
+          M2V_REQUIRE_E2E: 1
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+        run: python3 -m unittest discover -s tools/tests -p test_private_scratch_ssa.py -v
       - name: Matched subgroup vote instruction counts, parity and timing on lavapipe
         env:
           LP_NUM_THREADS: 2
