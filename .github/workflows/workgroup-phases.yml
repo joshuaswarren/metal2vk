@@ -1,0 +1,52 @@
+name: Independent Workgroup phases
+
+on:
+  pull_request:
+    paths: &phase-paths
+      - '.github/workflows/workgroup-phases.yml'
+      - 'sweep/spv_workgroup_phases.py'
+      - 'sweep/spv_coherent.py'
+      - 'sweep/m2v_sweep.py'
+      - 'compile.sh'
+      - 'bench/workgroup_phases_abba.py'
+      - 'tools/tests/test_spv_workgroup_phases.py'
+      - 'm2v-run.c'
+  push:
+    branches: [main]
+    paths: *phase-paths
+
+permissions:
+  contents: read
+
+jobs:
+  workgroup-phase-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SPIR-V tools and lavapipe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq spirv-tools libvulkan-dev mesa-vulkan-drivers
+      - name: Check fence scheduling and rejected dependencies
+        run: python3 -m unittest discover -s tools/tests -p test_spv_workgroup_phases.py -v
+      - name: Verify tile outputs and measure Vulkan ABBA
+        env:
+          LP_NUM_THREADS: 1
+        run: |
+          set -euo pipefail
+          cc -O2 m2v-run.c -lvulkan -o "$RUNNER_TEMP/m2v-phase-run"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          for tiles in 4 6; do
+            python3 bench/workgroup_phases_abba.py --runner "$RUNNER_TEMP/m2v-phase-run" \
+              --out "$RUNNER_TEMP/workgroup-phases/$tiles" --tiles "$tiles" \
+              --groups 128 --iters 25 --cycles 9 | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workgroup-phases-abba
+          path: |
+            ${{ runner.temp }}/workgroup-phases/*/receipt.json
+            ${{ runner.temp }}/workgroup-phases/*/*.spvasm
+          if-no-files-found: error
