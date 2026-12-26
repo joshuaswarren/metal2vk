@@ -126,32 +126,28 @@ SCALAR_ATTRS = {
 }
 
 
+# Scan ordinary source in the regex engine instead of visiting each character
+# in Python. A quote consumes its entire literal (including escaped quotes),
+# preventing comment delimiters inside it from matching. Unterminated comments
+# and literals consume through EOF just as the original scanner did.
+_COMMENT_OR_LITERAL = re.compile(
+    r"""//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z)""",
+    re.DOTALL,
+)
+
+
+def _blank_comment_or_keep_literal(match):
+    token = match[0]
+    if token.startswith("//"):
+        return " " * len(token)
+    if token.startswith("/*"):
+        return "\n".join(" " * len(line) for line in token.split("\n"))
+    return token
+
+
 def blank_comments(src):
-    """Replace comments with spaces of equal length (offsets and line numbers stay valid); string literals are skipped."""
-    out = []
-    i, n = 0, len(src)
-    while i < n:
-        c = src[i]
-        if c == '"' or c == "'":
-            j = i + 1
-            while j < n and src[j] != c:
-                j += 2 if src[j] == "\\" else 1
-            out.append(src[i:j + 1])
-            i = j + 1
-        elif src.startswith("//", i):
-            j = src.find("\n", i)
-            j = n if j < 0 else j
-            out.append(" " * (j - i))
-            i = j
-        elif src.startswith("/*", i):
-            j = src.find("*/", i + 2)
-            j = n if j < 0 else j + 2
-            out.append("".join(ch if ch == "\n" else " " for ch in src[i:j]))
-            i = j
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
+    """Blank comments without changing character offsets or line boundaries."""
+    return _COMMENT_OR_LITERAL.sub(_blank_comment_or_keep_literal, src)
 
 
 def balanced(s, i, open_c="(", close_c=")"):
