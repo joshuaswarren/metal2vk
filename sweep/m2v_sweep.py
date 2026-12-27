@@ -65,6 +65,7 @@ if str(HERE) not in sys.path:
 import constant_copy
 import host_join
 import packed_gemv_memory
+import spv_bitfields
 import spv_coherent
 import spv_subgroup_vote
 
@@ -2185,6 +2186,11 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         row["detail"] = "\n".join(lines[:6])[:600]
         return row, {}, [], m4
     row["spv"] = "ok"
+    if "-DM2V_BITFIELD_EXTRACT" in M2V_DEFS:
+        data, combined = spv_bitfields.fold(spv.read_bytes())
+        if combined:
+            spv.write_bytes(data)
+        row["bitfield_extracts"] = combined
     if "-DM2V_PACKED_SUBGROUP_RELAY" in M2V_DEFS:
         from spv_packed_relay import rewrite_file
 
