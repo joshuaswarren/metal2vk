@@ -129,6 +129,13 @@ class SameWidthBitcast(unittest.TestCase):
 
 
 class BareIntegerConstants(unittest.TestCase):
+    def test_reduce_min_identity_and_nan_keep_their_bits(self):
+        # LLVM 22 prints these constants as 0xR in the small-row reduction loop.
+        out = rewrite("  %p = phi bfloat [ 0xR7F80, %a ], [ 0xR7FFF, %b ]\n"
+                      "  %s = select i1 %c, bfloat %p, bfloat 0xRFF80\n")
+        self.assertIn("phi i16 [ 32640, %a ], [ 32767, %b ]", out)
+        self.assertIn("select i1 %c, i16 %p, i16 65408", out)
+
     def test_a_phi_incoming_integer_spelling_keeps_the_float_value(self):
         # clang 23 spells a float constant as a bare integer in the type-less
         # phi incoming position: `[ 1, %a ]` is the float 1.0 (bf16 0x3F80),
