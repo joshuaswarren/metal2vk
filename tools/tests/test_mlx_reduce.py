@@ -3,7 +3,7 @@
 
 The runtime is the one of test_mlx_nax.py. The buffers and threadgroup sizes are those of MLX's dispatch code
 (mlx/backend/metal/reduce.cpp). The inputs are small whole numbers, so every partial result is exact in every type and the order
-in which the lanes combine them cannot matter: a difference means a wrong element. NaN, infinity and rounding are not covered.
+in which the lanes combine them cannot matter: a difference means a wrong element. A separate half-column case checks NaNs.
 
 Tools and MLX_SRC as in test_mlx_elementwise.py; a missing one skips, or fails when M2V_REQUIRE_E2E is set.
 """
@@ -65,6 +65,13 @@ def i32(*x):
     return np.array(x or (0,), np.int32)
 
 
+def small_row_grid(reductions, width, outputs, size):
+    """Mirror row_reduce_small in MLX's reduce.cpp, rounding each-lane dispatch to whole groups."""
+    if reductions <= 8 or (reductions < 32 and width <= 8):
+        return (ceil(outputs, size), 1, 1)
+    return (1, outputs, 1)
+
+
 class Rewrites(unittest.TestCase):
     """The source and IR rewrites of sweep/m2v_sweep.py that these kernels need, on text. Needs no tools."""
 
@@ -87,6 +94,39 @@ class Rewrites(unittest.TestCase):
         self.assertEqual(resolve("[b]", "constexpr int a = 2; constexpr short b = a * 8;"), "[((2) * 8)]")
         self.assertEqual(resolve("[N]", "int N = 4;"), "[N]")
 
+    def test_only_the_row_helper_indexes_from_a_shared_base(self):
+        other = "U load(const device T** inputs, int i, int j) { return cast_to<U>(inputs[j][i]); }"
+        helper = """METAL_FUNC void per_thread_row_reduce(
+    thread U totals[N_WRITES],
+    const device T* inputs[N_WRITES],
+    int blocks, int i, int j) {
+  totals[j] = cast_to<U>(inputs[j][i]);
+}"""
+        lowered = base.m2v_sweep.row_reduce_offset_arrays(helper + "\n" + other)
+        self.assertNotIn("T* inputs[N_WRITES]", lowered)
+        self.assertIn("cast_to<U>(in[inputs[j] + i])", lowered)
+        self.assertIn(other, lowered)
+
+    def test_row_offsets_have_one_entry_per_write_not_per_read(self):
+        src = """METAL_FUNC void per_thread_row_reduce(
+    thread U totals[N_WRITES],
+    const device T* in,
+    const constant size_t& reduction_size,
+    int blocks, int extra, uint lsize_x, uint lid_x) {
+  const device T* inputs[N_WRITES];
+  inputs[0] = in + lid_x * N_READS;
+  for (int i = 1; i < N_READS; i++) {
+    inputs[i] = inputs[i - 1] + reduction_size;
+  }
+  per_thread_row_reduce<T, U, Op, N_READS, N_WRITES>(
+      totals, inputs, blocks, extra, lsize_x, lid_x);
+}"""
+        lowered = base.m2v_sweep.row_reduce_offset_arrays(src)
+        self.assertIn("int64_t inputs[N_WRITES]", lowered)
+        self.assertIn("i < N_WRITES", lowered)
+        self.assertIn("totals, in, inputs, blocks", lowered)
+        self.assertEqual(base.m2v_sweep.row_reduce_offset_arrays(lowered), lowered)
+
     def test_recursion_is_seen(self):
         calls = base.m2v_sweep.calls_itself
         f = 'define spir_func void @{0}(i32 %0) {{\n  call spir_func void @{1}(i32 %0)\n  ret void\n}}\n'
@@ -96,6 +136,12 @@ class Rewrites(unittest.TestCase):
 
 
 class Reference(unittest.TestCase):
+    def test_small_row_grid_follows_both_dispatch_cutoffs(self):
+        for reductions, width in ((8, 9), (9, 8), (31, 8)):
+            self.assertEqual(small_row_grid(reductions, width, 33, 32), (2, 1, 1))
+        for reductions, width in ((9, 9), (32, 8)):
+            self.assertEqual(small_row_grid(reductions, width, 33, 32), (1, 33, 1))
+
     def test_uint64_min_and_max_across_the_high_bit(self):
         x = np.array([[0, 2**64 - 1], [2**63, 2**63 - 1]], dtype=np.uint64)
         reduce = Reduce().reduced
@@ -242,9 +288,10 @@ class Reduce(base.Kernels):
                 x = sample(op, t, shape)
                 steps = [int(np.prod(shape[i + 1:])) for i in range(len(shape))]
                 out = self.output(m, result_type(op, t))
-                each_lane = kind == "small" and int(np.prod(outer)) <= 8  # then a lane gives one output, not a simdgroup
-                kernel((ceil(m, size), 1, 1) if each_lane else (1, m, 1), size, **{
-                    "in": array(x, t), "out": out, "row_size": i64(k), "non_row_reductions": i64(int(np.prod(outer))),
+                reductions = int(np.prod(outer))
+                grid = small_row_grid(reductions, k, m, size) if kind == "small" else (1, m, 1)
+                kernel(grid, size, **{
+                    "in": array(x, t), "out": out, "row_size": i64(k), "non_row_reductions": i64(reductions),
                     "shape": i32(m), "strides": i64(steps[1]), "ndim": i32(1),
                     "reduce_shape": i32(*outer), "reduce_strides": i64(steps[0], *steps[2:-1]), "reduce_ndim": i32(len(outer))})
                 self.equal(out, self.reduced(np.moveaxis(x, 1, 0).reshape(m, -1), op, t, 1), result_type(op, t))
@@ -255,12 +302,25 @@ class Reduce(base.Kernels):
             nested("looped", "sum", "float16", 5, (3, 2, 2), 4, 90, 32), nested("small", "sum", "float32", 1, (5,), 64, 7, 32),
             nested("small", "max", "bfloat16", 2, (2, 3), 32, 9, 32), nested("small", "sum", "int32", 2, (5, 9), 7, 13, 32),
             nested("small", "or", "bool_", 5, (3, 5, 4), 6, 11, 32),
-            # the fewest output rows the simple kernel can take, the first float16 and bool simple rows, and the
-            # each_lane cutoff: 8 non-row reductions put a lane on an output, 9 do not.
-            # The simple kernel writes 4 rows at a time and backs up when fewer are left, so with fewer than 4 in all it
-            # writes before its output. MLX's dispatch never does that: it takes this kernel for 32 rows or more.
+            # MLX dispatches simple for >=32 rows, but a direct launch must also handle less than one four-row tile.
             simple("min", "float16", 33, 130, 32), simple("max", "uint8", 4, 64, 32), simple("or", "bool_", 34, 65, 64),
-            nested("small", "max", "int32", 1, (8,), 33, 5, 32), nested("small", "min", "bfloat16", 1, (9,), 33, 5, 32)])
+            simple("min", "uint8", 1, 64, 32), simple("max", "float16", 2, 257, 32), simple("sum", "int32", 3, 129, 32),
+            # Both short rows use one lane per output. At width 9 the ninth reduction switches to a simdgroup.
+            nested("small", "max", "int32", 1, (8,), 33, 5, 32), nested("small", "min", "bfloat16", 1, (9,), 33, 5, 32),
+            nested("small", "min", "int32", 1, (8,), 1, 9, 32), nested("small", "max", "float16", 1, (9,), 1, 9, 32)])
+
+    def test_half_column_nan(self):
+        # The _1 specialization needs one reduction dimension. Three columns also exercise the masked load/store.
+        def body(kernel):
+            x = np.array([[np.nan, 1, -2], [2, np.nan, 3]], np.float16)
+            out = self.output(3, "float16")
+            kernel((1, 1, 1), (1, 2), **{
+                "in": x, "out": out, "reduction_size": i64(2), "reduction_stride": i64(3),
+                "shape": i32(1), "strides": i64(6), "ndim": i32(1),
+                "reduce_shape": i32(2), "reduce_strides": i64(3), "reduce_ndim": i32(1), "non_col_reductions": i64(1)})
+            self.check_guard(out, 3, "float16")
+            self.same_bits(out[:3], x.max(axis=0), "float16")
+        self.check("reduce", [("col_reduce_small_1_reduce_maxfloat16", body)])
 
     def test_columns(self):
         def case(kind, op, t, ndims, outer, m, r, s):
