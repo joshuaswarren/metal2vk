@@ -1,0 +1,87 @@
+name: Constant-buffer GEP optimization
+
+on:
+  pull_request:
+    paths:
+      - 'sweep/llvm/hoist_constant_gep.cpp'
+      - 'sweep/tests/*constant_gep*'
+      - 'sweep/m2v_sweep.py'
+      - 'compile.sh'
+      - 'tools/build-constant-gep-pass.sh'
+      - 'tools/m2v-compile'
+      - '.github/workflows/constant-gep.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: constant-gep-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  instruction-counts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CLSPV_SHA: f2b01dd6dce7058585eb4bcdb5326997cfeebfd4  # same as sweep.yml
+      LLVM_CONFIG: llvm-config-15
+      OPT: opt-15
+      LLVM_SPIRV: llvm-spirv-15
+      M2V_REQUIRE_CONSTANT_GEP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        id: clspv
+        with:
+          path: |
+            clspv/build/bin/clspv
+            clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+            clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+          key: clspv-${{ hashFiles('clspv-patches/**') }}-${{ env.CLSPV_SHA }}
+      - name: Install matching LLVM and SPIR-V tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq llvm-15-dev llvm-spirv-15 spirv-tools
+      - name: Verify and compare LLVM and SPIR-V instruction counts
+        env:
+          HAS_CLSPV: ${{ steps.clspv.outputs.cache-hit }}
+          M2V_CONSTANT_GEP_PLUGIN: ${{ runner.temp }}/m2v-constant-gep.so
+          M2V_CONSTANT_GEP_OUT: ${{ runner.temp }}/constant-gep
+        shell: bash
+        run: |
+          mkdir -p "$M2V_CONSTANT_GEP_OUT"
+          tools/build-constant-gep-pass.sh "$M2V_CONSTANT_GEP_PLUGIN"
+          if [ "$HAS_CLSPV" = true ]; then
+            export CLSPV="$GITHUB_WORKSPACE/clspv/build/bin/clspv"
+            export CLSPV_SPIRV_VAL="$GITHUB_WORKSPACE/clspv/build/third_party/SPIRV-Tools/tools/spirv-val"
+            export CLSPV_SPIRV_DIS="$GITHUB_WORKSPACE/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis"
+          fi
+          python3 -m unittest discover -s sweep/tests -p test_constant_gep_hoist.py -v 2>&1 | tee "$M2V_CONSTANT_GEP_OUT/test.log"
+          # Verbose unittest writes the test name and " ... " before each count.
+          grep -Eo '(LLVM|Validated (OpenCL|Vulkan) SPIR-V) \{.*\}$' \
+            "$M2V_CONSTANT_GEP_OUT/test.log" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: constant-gep-instruction-counts
+          path: ${{ runner.temp }}/constant-gep/
+
+  llvm23:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      LLVM_CONFIG: llvm-config-23
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the sweep's LLVM toolchain
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo 'deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' | sudo tee /etc/apt/sources.list.d/llvm23.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq llvm-23-dev
+      - name: Load the plugin and verify rewritten LLVM 23 IR
+        run: |
+          tools/build-constant-gep-pass.sh "$RUNNER_TEMP/m2v-constant-gep.so"
+          for fixture in sweep/tests/constant_gep_{tile,boundaries}.ll; do
+            opt-23 -load-pass-plugin "$RUNNER_TEMP/m2v-constant-gep.so" \
+              -passes='function(m2v-hoist-constant-gep),verify' -disable-output "$fixture"
+          done

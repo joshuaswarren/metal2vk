@@ -3,6 +3,7 @@
 # Usage: compile.sh OUTDIR [case ...]
 # env: UZU_ROOT (uzu checkout), CLSPV (patched clspv binary), CLANG, OPT (LLVM opt of the same version as clang),
 #      M2V_DEFS (extra clang flags, e.g. -DM2V_NO_COOPMAT, and -DM2V_BITFIELD_EXTRACT for packed SPIR-V arithmetic),
+#      M2V_CONSTANT_GEP_PLUGIN (optional LLVM pass plugin for invariant constant-buffer addresses),
 #      M2V_OPT (clang optimisation flags; default is the typed-GEP route below; the old route is
 #      M2V_OPT="-O2 -fno-slp-vectorize -fno-vectorize -mllvm -inline-threshold=100000")
 # clang is the front end because it accepts the generic-address-space-free C++ for OpenCL dialect that makes Metal's `thread`
@@ -49,6 +50,11 @@ for c in $CASES; do
       [ -s "$OUT/$c.opt.ll" ] && mv "$OUT/$c.opt.ll" "$OUT/$c.ll"
       ;;
   esac
+  if [ -n "${M2V_CONSTANT_GEP_PLUGIN:-}" ]; then
+    "$OPT" -load-pass-plugin "$M2V_CONSTANT_GEP_PLUGIN" -passes='function(m2v-hoist-constant-gep),verify' \
+      -S "$OUT/$c.ll" -o "$OUT/$c.gep.ll" || exit 1
+    mv "$OUT/$c.gep.ll" "$OUT/$c.ll"
+  fi
   # scoped-alias metadata (and the noalias.scope.decl calls that carry its domains) is in a form the LLVM inside clspv rejects; it is
   # only an optimisation hint
   sed -i -E 's/, !(alias\.scope|noalias) ![0-9]+//g; /llvm\.experimental\.noalias\.scope\.decl/d' "$OUT/$c.ll"
@@ -120,6 +126,13 @@ for c in $CASES; do
   case " ${M2V_DEFS:-} " in
     *" -DM2V_BATCH_WORKGROUP_ATOMICS "*)
       if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_workgroup_atomics.py" "$OUT/$c.spv"; then
+        rm -f "$OUT/$c.spv"
+        continue
+      fi ;;
+  esac
+  case " ${M2V_DEFS:-} " in
+    *" -DM2V_SUBGROUP_ATOMIC_COALESCE "*)
+      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_subgroup_atomic_coalesce.py" "$OUT/$c.spv"; then
         rm -f "$OUT/$c.spv"
         continue
       fi ;;
