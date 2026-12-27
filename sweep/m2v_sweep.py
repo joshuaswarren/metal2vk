@@ -2242,6 +2242,10 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_workgroup_atomics import rewrite_file
 
         row["workgroup_atomic_adds_removed"] = rewrite_file(spv)
+    if "-DM2V_PAD_STRIDED_TILE" in M2V_DEFS:
+        from spv_strided_tile import rewrite_file
+
+        row["workgroup_tiles_padded"] = rewrite_file(spv)
     if "-DM2V_SUBGROUP_ATOMIC_COALESCE" in M2V_DEFS:
         from spv_subgroup_atomic_coalesce import rewrite_file
 

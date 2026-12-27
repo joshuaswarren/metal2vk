@@ -124,6 +124,13 @@ for c in $CASES; do
       fi ;;
   esac
   case " ${M2V_DEFS:-} " in
+    *" -DM2V_PAD_STRIDED_TILE "*)
+      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_strided_tile.py" "$OUT/$c.spv"; then
+        rm -f "$OUT/$c.spv"
+        continue
+      fi ;;
+  esac
+  case " ${M2V_DEFS:-} " in
     *" -DM2V_SUBGROUP_ATOMIC_COALESCE "*)
       if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_subgroup_atomic_coalesce.py" "$OUT/$c.spv"; then
         rm -f "$OUT/$c.spv"
