@@ -1884,7 +1884,7 @@ def row_reduce_offset_arrays(text):
         "    for (int i = 0; i < REDUCE_N_WRITES; i++) {\n      out[i] = totals[i];",
         "    for (int i = 0; i < REDUCE_N_WRITES && out_idx + i < out_size; i++) {\n      out[i] = totals[i];")
     return re.sub(
-        r"    per_thread_row_reduce<([^\n]+)>\(\n        &row_total, &row, blocks, extra, lsize\.x, lid\.x\);",
+        r"    per_thread_row_reduce<([^\n]+, 1)>\(\n        &row_total, &row, blocks, extra, lsize\.x, lid\.x\);",
         r"    int64_t m2v_row_off[1] = {0};\n    per_thread_row_reduce<\1>(\n        &row_total, row, m2v_row_off, blocks, extra, lsize.x, lid.x);",
         text)
 

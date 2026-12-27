@@ -124,8 +124,18 @@ class Rewrites(unittest.TestCase):
         lowered = base.m2v_sweep.row_reduce_offset_arrays(src)
         self.assertIn("int64_t inputs[N_WRITES]", lowered)
         self.assertIn("i < N_WRITES", lowered)
+        self.assertIn("i < rows ? inputs[i - 1] + int64_t(reduction_size) : inputs[0]", lowered)
         self.assertIn("totals, in, inputs, blocks", lowered)
         self.assertEqual(base.m2v_sweep.row_reduce_offset_arrays(lowered), lowered)
+
+    def test_only_a_single_write_can_use_one_row_offset(self):
+        call = """    per_thread_row_reduce<T, U, Op, N_READS, 1>(
+        &row_total, &row, blocks, extra, lsize.x, lid.x);"""
+        src = "const device T* inputs[N_WRITES];\n" + call
+        rewrite = base.m2v_sweep.row_reduce_offset_arrays
+        self.assertIn("&row_total, row, m2v_row_off,", rewrite(src))
+        wider = src.replace("N_READS, 1>", "N_READS, 4>")
+        self.assertEqual(rewrite(wider), wider)
 
     def test_recursion_is_seen(self):
         calls = base.m2v_sweep.calls_itself
@@ -304,7 +314,7 @@ class Reduce(base.Kernels):
             nested("small", "or", "bool_", 5, (3, 5, 4), 6, 11, 32),
             # MLX dispatches simple for >=32 rows, but a direct launch must also handle less than one four-row tile.
             simple("min", "float16", 33, 130, 32), simple("max", "uint8", 4, 64, 32), simple("or", "bool_", 34, 65, 64),
-            simple("min", "uint8", 1, 64, 32), simple("max", "float16", 2, 257, 32), simple("sum", "int32", 3, 129, 32),
+            simple("min", "uint8", 1, 64, 32), simple("max", "float16", 2, 257, 32), simple("sum", "int32", 3, 257, 32),
             # Both short rows use one lane per output. At width 9 the ninth reduction switches to a simdgroup.
             nested("small", "max", "int32", 1, (8,), 33, 5, 32), nested("small", "min", "bfloat16", 1, (9,), 33, 5, 32),
             nested("small", "min", "int32", 1, (8,), 1, 9, 32), nested("small", "max", "float16", 1, (9,), 1, 9, 32)])
