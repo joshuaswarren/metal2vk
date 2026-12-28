@@ -16,7 +16,10 @@ PARAMETER, FUNCTION_CALL, LOAD, PHI, SELECT = 55, 57, 61, 245, 169
 VARIABLE, STORE, ACCESS_CHAIN, IN_BOUNDS_ACCESS_CHAIN = 59, 62, 65, 66
 MATRIX_LOAD, MMA = 4457, 4459
 SHUFFLE, CONSTRUCT, EXTRACT, INSERT, COPY, BITCAST = 79, 80, 81, 82, 83, 124
-TYPED = {UNDEF, EXT_INST, CONSTANT, CONSTANT_COMPOSITE, CONSTANT_NULL, SPEC_CONSTANT_COMPOSITE,
+# OpGroupNonUniform{Broadcast, BroadcastFirst, Shuffle, ShuffleXor}.
+TRANSFERS = {337, 338, 345, 346}
+REMOVABLE = TRANSFERS | {EXTRACT, INSERT, BITCAST}
+TYPED = TRANSFERS | {UNDEF, EXT_INST, CONSTANT, CONSTANT_COMPOSITE, CONSTANT_NULL, SPEC_CONSTANT_COMPOSITE,
          PARAMETER, FUNCTION_CALL, LOAD, PHI, SELECT, SHUFFLE, CONSTRUCT, EXTRACT, INSERT, COPY, BITCAST,
          # Numeric conversions and arithmetic; other producers are not inferred.
          109, 110, 111, 112, 113, 114, 115, 116, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136}
@@ -46,7 +49,7 @@ class Module:
 
     def _index_references(self):
         # Build the operand census lazily, after any matrix forwarding.
-        self.removable = {a[1] for op, a in filter(None, self.code) if op in (EXTRACT, INSERT, BITCAST)}
+        self.removable = {a[1] for op, a in filter(None, self.code) if op in REMOVABLE}
         # Count literal collisions too: unknown operands, annotations, and
         # non-local uses all prevent deletion without needing an opcode grammar.
         self.refs = Counter(w for _, args in filter(None, self.code) for w in args if w in self.removable)
@@ -88,6 +91,24 @@ class Module:
         width = self.vectors[self.value_type(a)][1]
         return SHUFFLE, [typ, result, a, b, *(i if v == a else width + i for v, i in lanes)]
 
+    def subgroup_rebuild(self, at, args, elem):
+        typ, result = args[:2]
+        dead = set()
+        transfers = set()
+        for lane, value in enumerate(args[2:]):
+            i, op, a = self.definition(value)
+            if op not in TRANSFERS or len(a) < 4 or a[0] != elem:
+                return None
+            part = self.extract(a[3], elem)
+            if not part or (part[2], self.value_type(part[1])) != (lane, typ):
+                return None
+            ix, vector, _ = part
+            transfers.add((op, (typ, result, a[2], vector, *a[4:])))
+            dead.update((i, ix))
+        # Never move a collective across a branch, call or change in active lanes.
+        if len(transfers) == 1 and dead == set(range(at - len(dead), at)):
+            return transfers.pop(), dead
+
     def rebuild(self, at, op, args):
         typ, result = args[:2]
         if typ not in self.vectors:
@@ -96,6 +117,8 @@ class Module:
         if op == CONSTRUCT:
             if len(args) != 2 + width:
                 return None
+            if self.definition(args[2])[1] in TRANSFERS:
+                return self.subgroup_rebuild(at, args, elem)
             extracts = [self.extract(value, elem) for value in args[2:]]
             if any(x is None for x in extracts):
                 return None
@@ -165,20 +188,19 @@ class Module:
             self.counts.rebuilds += 1
 
     def tile_spill(self, i, mma, tiles):
-        # m2v_cm16_mma reloads the Function tile just before overwriting it.
-        op, store = self.code[i + 1]
-        if op != STORE or len(store) != 2 or store[1] != mma[1] or store[0] not in tiles:
+        # KHR matrix loads can only read Workgroup or buffer memory, never the Function tile.
+        for j in range(i - 2, -1, -1):
+            op, args = self.code[j]
+            if op in (ACCESS_CHAIN, IN_BOUNDS_ACCESS_CHAIN, MATRIX_LOAD):
+                continue
+            if op != STORE or len(args) != 2 or args[0] not in tiles:
+                return None
+            tile, value = args
+            # m2v_cm16_mma reloads the tile just before overwriting it.
+            if (self.code[i - 1] == (LOAD, (mma[0], mma[4], tile))
+                    and self.code[i + 1] == (STORE, (tile, mma[1]))):
+                return j, value
             return None
-        tile = store[0]
-        if self.code[i - 1] != (LOAD, (mma[0], mma[4], tile)):
-            return None
-        # KHR matrix loads can only read Workgroup or buffer memory, never that tile.
-        j = i - 2
-        while j >= 0 and self.code[j][0] in (ACCESS_CHAIN, IN_BOUNDS_ACCESS_CHAIN, MATRIX_LOAD):
-            j -= 1
-        op, prev = self.code[j]
-        if op == STORE and len(prev) == 2 and prev[0] == tile:
-            return j
 
     def forward_accumulators(self):
         tiles = {a[1] for op, a in self.code if op == VARIABLE and a[2] == 7} - self.decorated
@@ -187,9 +209,10 @@ class Module:
             op, mma = self.code[i]
             if op != MMA or len(mma) < 5 or refs[mma[4]] != 2:
                 continue
-            j = self.tile_spill(i, mma, tiles)
-            if j is not None:
-                self.code[i] = MMA, (*mma[:4], self.code[j][1][1], *mma[5:])
+            spill = self.tile_spill(i, mma, tiles)
+            if spill:
+                j, value = spill
+                self.code[i] = MMA, (*mma[:4], value, *mma[5:])
                 self.code[j] = self.code[i - 1] = None
                 self.counts.instructions_removed += 2
 

@@ -1,0 +1,51 @@
+; M2V_SHUF expands a vector transfer into one operation per component.
+OpCapability Shader
+OpCapability GroupNonUniform
+OpCapability GroupNonUniformShuffle
+OpCapability GroupNonUniformBallot
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %buf %index
+OpExecutionModeId %main LocalSizeId %x %y %z
+OpDecorate %x SpecId 0
+OpDecorate %y SpecId 1
+OpDecorate %z SpecId 2
+OpDecorate %index BuiltIn LocalInvocationIndex
+OpDecorate %arr ArrayStride 16
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %block Block
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u = OpTypeInt 32 0
+%x = OpSpecConstant %u 2
+%y = OpSpecConstant %u 1
+%z = OpSpecConstant %u 1
+%zero = OpConstant %u 0
+%mask = OpConstant %u 1
+%sg = OpConstant %u 3
+%v = OpTypeVector %u 4
+%arr = OpTypeRuntimeArray %v
+%block = OpTypeStruct %arr
+%pb = OpTypePointer StorageBuffer %block
+%pv = OpTypePointer StorageBuffer %v
+%pi = OpTypePointer Input %u
+%buf = OpVariable %pb StorageBuffer
+%index = OpVariable %pi Input
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id = OpLoad %u %index
+%p = OpAccessChain %pv %buf %zero %id
+%100 = OpLoad %v %p
+%110 = OpCompositeExtract %u %100 0
+%111 = OpGroupNonUniformShuffleXor %u %sg %110 %mask
+%112 = OpCompositeExtract %u %100 1
+%113 = OpGroupNonUniformShuffleXor %u %sg %112 %mask
+%114 = OpCompositeExtract %u %100 2
+%115 = OpGroupNonUniformShuffleXor %u %sg %114 %mask
+%116 = OpCompositeExtract %u %100 3
+%117 = OpGroupNonUniformShuffleXor %u %sg %116 %mask
+%101 = OpCompositeConstruct %v %111 %113 %115 %117
+OpStore %p %101
+OpReturn
+OpFunctionEnd
