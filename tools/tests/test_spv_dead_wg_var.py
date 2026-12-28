@@ -70,6 +70,14 @@ class TestDeadWorkgroupVars(unittest.TestCase):
         _, _, variables, _, _ = self._rewrite(source)
         self.assertEqual(variables, DEAD - 1)
 
+    def test_write_through_copy_removes_variable_and_copy(self):
+        source = assembly().replace(
+            "OpStore %dead0 %carry0",
+            "%slot = OpCopyObject %wgword %dead0\nOpStore %slot %carry0")
+        _, _, variables, stores, text = self._rewrite(source)
+        self.assertEqual((variables, stores), (DEAD, DEAD))
+        self.assertNotIn("OpCopyObject", text)
+
     def test_derived_pointer_read_keeps_variable(self):
         source = assembly().replace(
             "OpStore %dead0 %carry0",
@@ -102,17 +110,30 @@ class TestDeadWorkgroupVars(unittest.TestCase):
         self.assertEqual(variables, DEAD)
         self.assertIn("Private", text)
 
-    def test_types_pruned_with_the_variable(self):
+    @staticmethod
+    def _array_fixture():
+        # Only %dead0 needs the array and its pointer type.
         source = assembly().replace(
-            "%acc = OpVariable %wgword Workgroup",
-            "%unusedptr = OpTypePointer Workgroup %bool\n"
-            "%acc = OpVariable %wgword Workgroup")
-        source = source.replace(
+            "%dead0 = OpVariable %wgword Workgroup",
+            "%array = OpTypeArray %uint %one\n"
+            "%wgarray = OpTypePointer Workgroup %array\n"
+            "%dead0 = OpVariable %wgarray Workgroup")
+        return source.replace(
             "OpStore %dead0 %carry0",
-            "%sinking = OpBitcast %unusedptr %dead0\nOpStore %dead0 %carry0")
-        _, _, variables, _, text = self._rewrite(source)
-        self.assertEqual(variables, DEAD)
-        self.assertNotIn("OpTypePointer Workgroup %bool", text)
+            "%slot = OpAccessChain %wgword %dead0 %zero\nOpStore %slot %carry0")
+
+    def test_access_chain_read_keeps_variable(self):
+        source = self._array_fixture().replace(
+            "OpStore %slot %carry0",
+            "OpStore %slot %carry0\n%peek = OpLoad %uint %slot")
+        _, _, variables, stores, text = self._rewrite(source)
+        self.assertEqual((variables, stores), (DEAD - 1, DEAD - 1))
+        self.assertIn("OpTypeArray", text)
+
+    def test_types_pruned_with_the_variable(self):
+        _, _, variables, stores, text = self._rewrite(self._array_fixture())
+        self.assertEqual((variables, stores), (DEAD, DEAD))
+        self.assertNotIn("OpTypeArray", text)
 
 
 if __name__ == "__main__":

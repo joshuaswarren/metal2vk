@@ -26,7 +26,7 @@ VARIABLE, LOAD, STORE = 59, 61, 62
 COPY_MEMORY, COPY_MEMORY_SIZED = 63, 64
 LIFETIME_START, LIFETIME_STOP = 256, 257
 # result ids of these feed pointers the variable gives them
-DERIVE = {65, 66, 67, 70, 79, 121, 122, 124}  # *AccessChain, CopyObject,
+DERIVE = {65, 66, 67, 70, 83, 121, 122, 124}  # *AccessChain, CopyObject,
 # PtrCastToGeneric, GenericCastToPtr, Bitcast
 WORKGROUP_STORAGE = 4
 # a definition is dead once its own record is its only mention. The
