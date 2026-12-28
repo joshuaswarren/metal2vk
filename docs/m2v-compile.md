@@ -163,6 +163,17 @@ The recipe is off by default. See the [matched Vulkan software receipt](../bench
 for the integer oracle, instruction counts and lavapipe ABBA; physical GPU timing
 is not covered by that receipt.
 
+
+## Dependent vector shuffle composition (opt-in)
+
+`M2V_DEFS=-DM2V_COMPOSE_VECTOR_SHUFFLES` coalesces dependent
+`OpVectorShuffle` lane maps after clspv and before validation. It removes
+single-use intermediates in one basic block when the combined mask can
+select from at most two original vectors. It preserves the final result
+ID, leaves shared or decorated intermediates alone, and does not inline
+through a selected undefined lane. LLVM IR, buffer layouts, subgroup
+instructions and device requirements are unchanged. The option separates
+compiler-cache entries.
 ## Mixed-radix shader addressing (opt-in)
 
 Set `M2V_DEFS=-DM2V_FOLD_RADIX_ADDRESSES` to fold unsigned 32-bit address calculations
@@ -175,6 +186,7 @@ recipe is unchanged.
 The [ABBA receipt](../bench/spv-radix-lavapipe-abba.json) compares both SPIR-V variants
 with Vulkan timestamps and an independent CPU reference for the shader fixture.
 It measures Mesa lavapipe, not a physical GPU or end-to-end attention.
+
 
 ## Outputs
 
