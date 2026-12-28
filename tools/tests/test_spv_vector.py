@@ -11,12 +11,19 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
+import test_coopmat_epilogue as gemm
 import test_m2v_run as runner
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).with_name("fixtures")
 SPV = FIXTURES / "vector_peepholes.spvasm"
+FRAGMENT = FIXTURES / "subgroup_fragment.spvasm"
 TARGET = ("--target-env", "vulkan1.3")
+sys.path.insert(0, str(ROOT / "sweep"))
+try:
+    from spv_vector import rewrite
+finally:
+    sys.path.pop(0)
 
 
 class VectorPeepholeTests(unittest.TestCase):
@@ -36,17 +43,83 @@ class VectorPeepholeTests(unittest.TestCase):
         asm.write_text(SPV.read_text() if source is None else source)
         subprocess.run([assembler, *TARGET, "--preserve-numeric-ids", asm, "-o", before], check=True, timeout=30)
         subprocess.run([validator, *TARGET, before], check=True, timeout=30)
-        sys.path.insert(0, str(ROOT / "sweep"))
-        try:
-            from spv_vector import rewrite
-        finally:
-            sys.path.pop(0)
         data, counts = rewrite(before.read_bytes())
         after = directory / "after.spv"
         after.write_bytes(data)
         subprocess.run([validator, *TARGET, after], check=True, timeout=30)
         self.assertEqual(rewrite(data)[0], data)
         return before, after, counts
+
+    def test_prefill_already_in_ssa_is_byte_identical(self):
+        for blob in (gemm.mc.emit(n=32), gemm.mc.emit_int8(n=32, k=128)):
+            data, counts = rewrite(blob)
+            self.assertEqual(data, blob)
+            self.assertEqual(counts.instructions_removed, 0)
+
+    def test_prefill_accumulator_stays_in_ssa(self):
+        source = (FIXTURES / "prefill_gemm.spvasm").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            before, after, counts = self.module(Path(tmp), source)
+            a, b, d = (gemm.values(size, seed) for seed, size in enumerate((512, 512, 256)))
+            expected = gemm.expected(a, b, d, None, None, 16, 16, 32, acc=True)
+            for module in (before, after):
+                out = d.copy()
+                gemm.execute(module.read_bytes(), [a, b, out])
+                self.assertEqual(out, expected)
+            self.assertEqual(counts.instructions_removed, 4)
+            dis = self.tool("SPIRV_DIS", "spirv-dis")
+            text = subprocess.check_output([dis, "--raw-id", after], text=True)
+            self.assertEqual([s.split()[-1] for s in text.splitlines() if "OpCooperativeMatrixMulAddKHR" in s],
+                             ["%100", "%102"])
+
+    def test_prefill_preserves_observable_tile_accesses(self):
+        asm = (FIXTURES / "prefill_gemm.spvasm").read_text()
+        variants = {
+            "volatile": asm.replace("OpLoad %C %tile", "OpLoad %C %tile Volatile"),
+            "volatile store": asm.replace("OpStore %tile %100", "OpStore %tile %100 Volatile"),
+            "shared": asm.replace("OpReturn", "%106 = OpCopyObject %C %101\nOpReturn"),
+            "other read": asm.replace("%103 =", "%107 = OpLoad %C %tile\n%103 ="),
+            "block": asm.replace("%103 =", "OpBranch %next\n%next = OpLabel\n%103 ="),
+            "other tile": asm.replace("%pd =", "%other = OpVariable %ptr Function\n%pd =").replace(
+                "OpStore %tile %104", "OpStore %other %104"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, source in variants.items():
+                with self.subTest(name=name):
+                    _, _, counts = self.module(Path(tmp), source)
+                    self.assertEqual(counts.instructions_removed, 0 if name == "volatile" else 2)
+
+    def test_subgroup_fragment_rebuild(self):
+        dis = self.tool("SPIRV_DIS", "spirv-dis")
+        with tempfile.TemporaryDirectory() as tmp:
+            for op in ("Shuffle", "ShuffleXor", "Broadcast", "BroadcastFirst"):
+                with self.subTest(op=op):
+                    source = FRAGMENT.read_text().replace("ShuffleXor", op)
+                    if op == "BroadcastFirst":
+                        source = source.replace(" %mask\n", "\n")
+                    _, after, counts = self.module(Path(tmp), source)
+                    self.assertEqual(counts.instructions_removed, 8)
+                    text = subprocess.check_output([dis, "--raw-id", after], text=True)
+                    self.assertEqual(text.count("OpGroupNonUniform"), 1)
+                    self.assertRegex(text, rf"%101 = OpGroupNonUniform{op} %\d+ %\d+ %100\b")
+
+    def test_subgroup_fragment_requires_matching_transfers(self):
+        asm = FRAGMENT.read_text()
+        variants = {
+            "scalar": asm.replace("%113 = OpGroupNonUniformShuffleXor %u %sg %112 %mask", "%113 = OpCopyObject %u %112"),
+            "different source": asm.replace("%100 =", "%other = OpLoad %v %p\n%100 =").replace("%100 1", "%other 1"),
+            "selector": asm.replace("%112 %mask", "%112 %zero"),
+            "opcode": asm.replace("ShuffleXor", "Shuffle", 1),
+            "order": asm.replace("%111 %113", "%113 %111"),
+            "shared": asm.replace("OpReturn", "%extra = OpCopyObject %u %111\nOpReturn"),
+            "precision": asm.replace("OpDecorate %x", "OpDecorate %111 RelaxedPrecision\nOpDecorate %x"),
+            "block": asm.replace("%114 =", "OpBranch %next\n%next = OpLabel\n%114 ="),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, source in variants.items():
+                with self.subTest(name=name):
+                    before, after, _ = self.module(Path(tmp), source)
+                    self.assertEqual(before.read_bytes(), after.read_bytes())
 
     def test_spirv_instruction_counts_and_shuffle_masks(self):
         dis = self.tool("SPIRV_DIS", "spirv-dis")
@@ -107,14 +180,14 @@ class VectorPeepholeTests(unittest.TestCase):
         self.assertEqual(Counter(pattern.findall(before)), {"extractelement": 4, "insertelement": 4, "bitcast": 2})
         self.assertEqual(pattern.findall(after), ["shufflevector"])
 
-    def test_vulkan_bits_are_identical(self):
+    def check_vulkan_bits(self, source, local, expected):
         if not runner.LVP:
             if os.environ.get("M2V_REQUIRE_E2E"):
                 self.fail("lavapipe is required (install mesa-vulkan-drivers)")
             self.skipTest("lavapipe ICD not installed")
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            before, after, _ = self.module(work)
+            before, after, _ = self.module(work, source)
             exe = runner.build(tmp)
             self.assertIsNotNone(exe, "could not build m2v-run (install libvulkan-dev)")
             # Signed zero, subnormals, infinity and NaN payloads must survive as bits.
@@ -122,15 +195,21 @@ class VectorPeepholeTests(unittest.TestCase):
             b = (0xFFFFFFFF, 0xB2, 0x7F800000, 0x01)
             initial = work / "input.bin"
             initial.write_bytes(struct.pack("<8I", *a, *b))
-            expected = struct.pack("<8I", b[3], b[0], a[2], a[3], a[3], b[0], a[1], b[2])
+            want = struct.pack("<8I", *expected(a, b))
             env = {**os.environ, "VK_ICD_FILENAMES": str(runner.LVP), "M2V_DEV": "0"}
             for module in (before, after):
                 out = work / f"{module.stem}.bin"
-                result = subprocess.run([exe, module, "main", "1", "1", "1", "--local", "1", "1", "1",
+                result = subprocess.run([exe, module, "main", "1", "1", "1", "--local", str(local), "1", "1",
                                          "--no-timestamps", "--buf", initial, "--dump", f"0:{out}"],
                                         env=env, capture_output=True, text=True, timeout=30, check=False)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(out.read_bytes(), expected)
+                self.assertEqual(out.read_bytes(), want)
+
+    def test_vulkan_bits_are_identical(self):
+        self.check_vulkan_bits(SPV.read_text(), 1, lambda a, b: (b[3], b[0], a[2], a[3], a[3], b[0], a[1], b[2]))
+
+    def test_subgroup_xor_swaps_whole_fragments(self):
+        self.check_vulkan_bits(FRAGMENT.read_text(), 2, lambda a, b: b + a)
 
     def test_cli_keeps_candidate_free_module_byte_identical(self):
         script = ROOT / "sweep" / "spv_vector.py"

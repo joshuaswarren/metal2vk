@@ -1,0 +1,63 @@
+; m2v_cm16_load, two unrolled m2v_cm16_mma steps and m2v_cm16_store (M=N=16, K=32).
+OpCapability Shader
+OpCapability CooperativeMatrixKHR
+OpCapability VulkanMemoryModel
+OpExtension "SPV_KHR_cooperative_matrix"
+OpMemoryModel Logical Vulkan
+OpEntryPoint GLCompute %main "main" %a %b %d
+OpExecutionMode %main LocalSize 32 1 1
+OpDecorate %arr ArrayStride 4
+OpMemberDecorate %buf 0 Offset 0
+OpDecorate %buf Block
+OpDecorate %a DescriptorSet 0
+OpDecorate %a Binding 0
+OpDecorate %b DescriptorSet 0
+OpDecorate %b Binding 1
+OpDecorate %d DescriptorSet 0
+OpDecorate %d Binding 2
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f = OpTypeFloat 32
+%u = OpTypeInt 32 0
+%arr = OpTypeRuntimeArray %f
+%buf = OpTypeStruct %arr
+%pb = OpTypePointer StorageBuffer %buf
+%pf = OpTypePointer StorageBuffer %f
+%a = OpVariable %pb StorageBuffer
+%b = OpVariable %pb StorageBuffer
+%d = OpVariable %pb StorageBuffer
+%zero = OpConstant %u 0
+%one = OpConstant %u 1
+%two = OpConstant %u 2
+%sg = OpConstant %u 3
+%n = OpConstant %u 16
+%k = OpConstant %u 32
+%bn = OpConstant %u 256
+%A = OpTypeCooperativeMatrixKHR %f %sg %n %n %zero
+%B = OpTypeCooperativeMatrixKHR %f %sg %n %n %one
+%C = OpTypeCooperativeMatrixKHR %f %sg %n %n %two
+%ptr = OpTypePointer Function %C
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%tile = OpVariable %ptr Function
+%pd = OpAccessChain %pf %d %zero %zero
+%100 = OpCooperativeMatrixLoadKHR %C %pd %zero %n
+OpStore %tile %100
+%pa = OpAccessChain %pf %a %zero %zero
+%pb0 = OpAccessChain %pf %b %zero %zero
+%a0 = OpCooperativeMatrixLoadKHR %A %pa %zero %k
+%b0 = OpCooperativeMatrixLoadKHR %B %pb0 %zero %n
+%101 = OpLoad %C %tile
+%102 = OpCooperativeMatrixMulAddKHR %C %a0 %b0 %101
+OpStore %tile %102
+%pa1 = OpAccessChain %pf %a %zero %n
+%pb1 = OpAccessChain %pf %b %zero %bn
+%a1 = OpCooperativeMatrixLoadKHR %A %pa1 %zero %k
+%b1 = OpCooperativeMatrixLoadKHR %B %pb1 %zero %n
+%103 = OpLoad %C %tile
+%104 = OpCooperativeMatrixMulAddKHR %C %a1 %b1 %103
+OpStore %tile %104
+%105 = OpLoad %C %tile
+OpCooperativeMatrixStoreKHR %pd %105 %zero %n
+OpReturn
+OpFunctionEnd
