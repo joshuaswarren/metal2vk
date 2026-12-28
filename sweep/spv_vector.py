@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fold clspv's scalar lane rebuilds and numeric bitcast round trips before Vulkan validation."""
+"""Fold clspv's cooperative matrix spills, scalar lane rebuilds and bitcast round trips before validation."""
 import json
 import struct
 import sys
@@ -13,6 +13,8 @@ from spv_coherent import MAGIC, NotCoherent, instructions
 TYPE_INT, TYPE_FLOAT, TYPE_VECTOR = 21, 22, 23
 UNDEF, EXT_INST, CONSTANT, CONSTANT_COMPOSITE, CONSTANT_NULL, SPEC_CONSTANT_COMPOSITE = 1, 12, 43, 44, 46, 51
 PARAMETER, FUNCTION_CALL, LOAD, PHI, SELECT = 55, 57, 61, 245, 169
+VARIABLE, STORE, ACCESS_CHAIN, IN_BOUNDS_ACCESS_CHAIN = 59, 62, 65, 66
+MATRIX_LOAD, MMA = 4457, 4459
 SHUFFLE, CONSTRUCT, EXTRACT, INSERT, COPY, BITCAST = 79, 80, 81, 82, 83, 124
 TYPED = {UNDEF, EXT_INST, CONSTANT, CONSTANT_COMPOSITE, CONSTANT_NULL, SPEC_CONSTANT_COMPOSITE,
          PARAMETER, FUNCTION_CALL, LOAD, PHI, SELECT, SHUFFLE, CONSTRUCT, EXTRACT, INSERT, COPY, BITCAST,
@@ -43,12 +45,11 @@ class Module:
         self.counts = Counts()
 
     def _index_references(self):
-        # Build the full operand census only once a structurally valid rewrite
-        # needs it. No instruction has changed on the first call.
-        self.removable = {a[1] for op, a in self.code if op in (EXTRACT, INSERT, BITCAST)}
+        # Build the operand census lazily, after any matrix forwarding.
+        self.removable = {a[1] for op, a in filter(None, self.code) if op in (EXTRACT, INSERT, BITCAST)}
         # Count literal collisions too: unknown operands, annotations, and
         # non-local uses all prevent deletion without needing an opcode grammar.
-        self.refs = Counter(w for _, args in self.code for w in args if w in self.removable)
+        self.refs = Counter(w for _, args in filter(None, self.code) for w in args if w in self.removable)
 
     def definition(self, value):
         i = self.defs.get(value)
@@ -163,7 +164,38 @@ class Module:
         else:
             self.counts.rebuilds += 1
 
+    def tile_spill(self, i, mma, tiles):
+        # m2v_cm16_mma reloads the Function tile just before overwriting it.
+        op, store = self.code[i + 1]
+        if op != STORE or len(store) != 2 or store[1] != mma[1] or store[0] not in tiles:
+            return None
+        tile = store[0]
+        if self.code[i - 1] != (LOAD, (mma[0], mma[4], tile)):
+            return None
+        # KHR matrix loads can only read Workgroup or buffer memory, never that tile.
+        j = i - 2
+        while j >= 0 and self.code[j][0] in (ACCESS_CHAIN, IN_BOUNDS_ACCESS_CHAIN, MATRIX_LOAD):
+            j -= 1
+        op, prev = self.code[j]
+        if op == STORE and len(prev) == 2 and prev[0] == tile:
+            return j
+
+    def forward_accumulators(self):
+        tiles = {a[1] for op, a in self.code if op == VARIABLE and a[2] == 7} - self.decorated
+        refs = Counter(w for _, args in self.code for w in args)
+        for i in range(2, len(self.code) - 1):
+            op, mma = self.code[i]
+            if op != MMA or len(mma) < 5 or refs[mma[4]] != 2:
+                continue
+            j = self.tile_spill(i, mma, tiles)
+            if j is not None:
+                self.code[i] = MMA, (*mma[:4], self.code[j][1][1], *mma[5:])
+                self.code[j] = self.code[i - 1] = None
+                self.counts.instructions_removed += 2
+
     def optimize(self):
+        if any(op == MMA for op, _ in self.code):
+            self.forward_accumulators()
         for i in range(len(self.code) - 1, -1, -1):
             item = self.code[i]
             if item is None:
@@ -196,6 +228,8 @@ def _has_candidates(words):
         if not count or next_at > end:
             raise NotCoherent(f"malformed instruction at word {at}")
         op = header & 0xFFFF
+        if op == MMA:
+            return True
         if op == EXTRACT:
             if rebuild:
                 return True

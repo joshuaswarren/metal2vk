@@ -48,6 +48,40 @@ class VectorPeepholeTests(unittest.TestCase):
         self.assertEqual(rewrite(data)[0], data)
         return before, after, counts
 
+    def test_prefill_accumulator_stays_in_ssa(self):
+        import test_coopmat_epilogue as gemm
+
+        source = (FIXTURES / "prefill_gemm.spvasm").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            before, after, counts = self.module(Path(tmp), source)
+            a, b, d = (gemm.values(size, seed) for seed, size in enumerate((512, 512, 256)))
+            expected = gemm.expected(a, b, d, None, None, 16, 16, 32, acc=True)
+            for module in (before, after):
+                out = d.copy()
+                gemm.execute(module.read_bytes(), [a, b, out])
+                self.assertEqual(out, expected)
+            self.assertEqual(counts.instructions_removed, 4)
+            dis = self.tool("SPIRV_DIS", "spirv-dis")
+            text = subprocess.check_output([dis, "--raw-id", after], text=True)
+            self.assertEqual([s.split()[-1] for s in text.splitlines() if "OpCooperativeMatrixMulAddKHR" in s],
+                             ["%100", "%102"])
+
+    def test_prefill_preserves_observable_tile_accesses(self):
+        asm = (FIXTURES / "prefill_gemm.spvasm").read_text()
+        variants = {
+            "volatile": asm.replace("OpLoad %C %tile", "OpLoad %C %tile Volatile"),
+            "shared": asm.replace("OpReturn", "%106 = OpCopyObject %C %101\nOpReturn"),
+            "other read": asm.replace("%103 =", "%107 = OpLoad %C %tile\n%103 ="),
+            "block": asm.replace("%103 =", "OpBranch %next\n%next = OpLabel\n%103 ="),
+            "other tile": asm.replace("%pd =", "%other = OpVariable %ptr Function\n%pd =").replace(
+                "OpStore %tile %104", "OpStore %other %104"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, source in variants.items():
+                with self.subTest(name=name):
+                    _, _, counts = self.module(Path(tmp), source)
+                    self.assertEqual(counts.instructions_removed, 0 if name == "volatile" else 2)
+
     def test_spirv_instruction_counts_and_shuffle_masks(self):
         dis = self.tool("SPIRV_DIS", "spirv-dis")
         with tempfile.TemporaryDirectory() as tmp:
