@@ -105,6 +105,20 @@ class LiveSlots(unittest.TestCase):
             "  store ptr addrspace(4) %generic, ptr addrspace(1) %buf, align 8\n")
         self.assertEqual(process(src), (src, False))
 
+    def test_store_checks_adapter_value_even_when_slot_is_destination(self):
+        src = module(
+            "  %slot = alloca ptr, align 8\n"
+            "  %alias = freeze ptr %slot\n"
+            "  store ptr %alias, ptr %slot, align 8\n")
+        self.assertEqual(process(src), (src, False))
+
+    def test_memmove_checks_adapter_source_even_when_slot_is_destination(self):
+        src = module(
+            "  %slot = alloca [8 x i8], align 8\n"
+            "  %src = getelementptr [8 x i8], ptr %slot, i64 0, i64 4\n"
+            "  call void @llvm.memmove.p0.p0.i64(ptr %slot, ptr %src, i64 4, i1 false)\n")
+        self.assertEqual(process(src), (src, False))
+
     def test_an_opaque_call_keeps_the_slot(self):
         src = module(
             "  %a = alloca i32, align 4\n"

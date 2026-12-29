@@ -239,8 +239,7 @@ def dead_cone(root, defs, name_at, op, rhs, refs, generic):
             continue
         seen.add(name)
         for i in refs.get(name, ()):
-            if i in cone:
-                continue
+            # A write already seen through its destination can also use a derived name as input.
             o = op.get(i, '')
             if o in ADAPTER:
                 cone.add(i)
