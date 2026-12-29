@@ -40,11 +40,6 @@ jobs:
         env:
           M2V_REQUIRE_E2E: 1
         run: python3 -m unittest discover -s tools/tests -p test_packed_bitfields.py -k Rewrite -k spirv_counts_on_int4 -k vulkan_bit_parity -v
-      - name: Private scratch LLVM counts and verifier
-        env:
-          OPT: opt-19
-          M2V_REQUIRE_E2E: 1
-        run: python3 -m unittest discover -s tools/tests -p test_private_scratch_ssa.py -k LLVMVerifier -v
       - name: Coverage gate CPU-only tests
         run: python3 -m unittest discover -s sweep/tests -p test_coverage.py -v
       - name: Every tracked test file is run by a workflow
@@ -63,6 +58,11 @@ jobs:
           OPT: opt-19  # getelementptr nuw needs LLVM 19 or newer
           M2V_REQUIRE_E2E: 1
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_incomings.py -v
+      - name: Private scratch LLVM counts and verifier
+        env:
+          OPT: opt-19
+          M2V_REQUIRE_E2E: 1
+        run: python3 -m unittest discover -s tools/tests -p test_private_scratch_ssa.py -k LLVMVerifier -v
       - name: psb pointer-to-int GEP offset tests
         run: python3 -m unittest discover -s sweep/tests -p test_psb_ptr_to_int.py -v
       - name: Overflow-check and parity-judge pass tests
@@ -263,12 +263,6 @@ jobs:
           SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
           SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
         run: python3 -m unittest discover -s tools/tests -p test_packed_bitfields.py -k captured_mlx -v
-      - name: Private scratch MLX instruction counts and Vulkan bit parity
-        env:
-          M2V_REQUIRE_E2E: 1
-          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
-          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
-        run: python3 -m unittest discover -s tools/tests -p test_private_scratch_ssa.py -v
       - name: Matched subgroup vote instruction counts, parity and timing on lavapipe
         env:
           LP_NUM_THREADS: 2
@@ -286,6 +280,12 @@ jobs:
             ${{ runner.temp }}/subgroup-vote/receipt.json
             ${{ runner.temp }}/subgroup-vote/*.spvasm
           if-no-files-found: error
+      - name: Private scratch MLX instruction counts and Vulkan bit parity
+        env:
+          M2V_REQUIRE_E2E: 1
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+        run: python3 -m unittest discover -s tools/tests -p test_private_scratch_ssa.py -v
       - name: Packed field join instruction counts and matched Phonon dispatches
         env:
           M2V_REQUIRE_E2E: 1

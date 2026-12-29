@@ -1995,18 +1995,6 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             return row, {}, [], m4
         pathlib.Path(str(ll) + ".opt").replace(ll)
         txt = ll.read_text()
-    if plugin := os.environ.get("M2V_CONSTANT_GEP_PLUGIN"):
-        optimized = ll.with_suffix(".gep.ll")
-        rc, out, _ = sh([OPT, "-load-pass-plugin", plugin, "-passes=function(m2v-hoist-constant-gep),verify",
-                         "-S", str(ll), "-o", str(optimized)])
-        if rc != 0 or not optimized.is_file():
-            row["ir"] = "FAIL"
-            row["error"] = (out.strip().splitlines() or ["constant GEP optimization failed"])[0][:140]
-            row["features"] = ["cgep:" + norm_msg(row["error"])]
-            row["primary"] = row["features"][0]
-            return row, {}, [], m4
-        optimized.replace(ll)
-        txt = ll.read_text()
     if "-DM2V_PRIVATE_SCRATCH_SSA" in M2V_DEFS:
         rewritten, count = private_scratch_ssa.promote(txt)
         if count:
@@ -2020,6 +2008,18 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
                 return row, {}, [], m4
             txt = ll.read_text()
         row["private_scratch_arrays"] = count
+    if plugin := os.environ.get("M2V_CONSTANT_GEP_PLUGIN"):
+        optimized = ll.with_suffix(".gep.ll")
+        rc, out, _ = sh([OPT, "-load-pass-plugin", plugin, "-passes=function(m2v-hoist-constant-gep),verify",
+                         "-S", str(ll), "-o", str(optimized)])
+        if rc != 0 or not optimized.is_file():
+            row["ir"] = "FAIL"
+            row["error"] = (out.strip().splitlines() or ["constant GEP optimization failed"])[0][:140]
+            row["features"] = ["cgep:" + norm_msg(row["error"])]
+            row["primary"] = row["features"][0]
+            return row, {}, [], m4
+        optimized.replace(ll)
+        txt = ll.read_text()
     row["ir"] = "ok"
     if not use_spv:
         return row, {}, [], m4
