@@ -86,6 +86,20 @@ argument beats an inherited `M2V_NATIVE_BUILTINS`; with no argument the variable
 An empty argument is rejected; only an unset or empty variable means `none`. Adding the field changed every cache key
 once, including the default recipe's: entries from an older `m2v-compile` are misses, not wrong hits.
 
+### Widened FP16 accumulation (opt-in)
+
+`M2V_DEFS=-DM2V_WIDENED_FP16_FMA` combines a single-use FP32 multiply and its
+accumulating add into one `llvm.fmuladd` (GLSL `Fma` on Vulkan) when both
+multiplicands are widened FP16 and the accumulator starts at zero or a
+widened FP16 value. This serves finite FP16 GEMV and RMS inputs, including
+vector accumulators. The product is exactly representable in FP32; the
+accumulation order is unchanged. An arbitrary FP32 accumulator, strict
+floating-point function, or BF16 product is not eligible.
+
+This flag does not enable the `--native-builtins fma` recipe, and does not
+change the lowering of calls in the compensated `precise::rsqrt` path.
+The option separates compiler-cache entries.
+
 ### Packed subgroup relay (opt-in)
 
 Use `M2V_DEFS=-DM2V_PACKED_SUBGROUP_RELAY` when a shader shuffles both 16-bit
@@ -162,19 +176,6 @@ leaves isolated counts unchanged and does not cross a barrier, call, or block.
 The recipe is off by default. See the [matched Vulkan software receipt](../bench/subgroup-vote-lavapipe-abba.json)
 for the integer oracle, instruction counts and lavapipe ABBA; physical GPU timing
 is not covered by that receipt.
-### Widened FP16 accumulation (opt-in)
-
-`M2V_DEFS=-DM2V_WIDENED_FP16_FMA` combines a single-use FP32 multiply and its
-accumulating add into one `llvm.fmuladd` (GLSL `Fma` on Vulkan) when both
-multiplicands are widened FP16 and the accumulator starts at zero or a
-widened FP16 value. This serves finite FP16 GEMV and RMS inputs, including
-vector accumulators. The product is exactly representable in FP32; the
-accumulation order is unchanged. An arbitrary FP32 accumulator, strict
-floating-point function, or BF16 product is not eligible.
-
-This flag does not enable the `--native-builtins fma` recipe, and does not
-change the lowering of calls in the compensated `precise::rsqrt` path.
-The option separates compiler-cache entries.
 
 ## Mixed-radix shader addressing (opt-in)
 

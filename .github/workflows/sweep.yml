@@ -257,18 +257,18 @@ jobs:
         run: |
           sudo apt-get install -y -qq libvulkan-dev mesa-vulkan-drivers
           python3 -m unittest discover -s tools/tests -p test_relative_shuffle.py -v
-      - name: Captured MLX Q4 GEMV LLVM verifier and SPIR-V counts
-        env:
-          M2V_REQUIRE_E2E: 1
-          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
-          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
-        run: python3 -m unittest discover -s tools/tests -p test_packed_bitfields.py -k captured_mlx -v
       - name: Widened FP16 FMA captured MLX counts and Vulkan bit parity
         env:
           M2V_REQUIRE_E2E: 1
           SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
           SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
         run: python3 -m unittest discover -s tools/tests -p test_widened_fp16_fma.py -v
+      - name: Captured MLX Q4 GEMV LLVM verifier and SPIR-V counts
+        env:
+          M2V_REQUIRE_E2E: 1
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+        run: python3 -m unittest discover -s tools/tests -p test_packed_bitfields.py -k captured_mlx -v
       - name: Matched subgroup vote instruction counts, parity and timing on lavapipe
         env:
           LP_NUM_THREADS: 2
