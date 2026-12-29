@@ -34,19 +34,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Python and independent compiler test tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends python3-numpy spirv-tools glslang-tools llvm-19 libvulkan-dev mesa-vulkan-drivers
+      - name: Python deps and LLVM verifier
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy spirv-tools glslang-tools llvm-19 libvulkan-dev mesa-vulkan-drivers
       - name: Measure packed INT4 SPIR-V counts and Vulkan parity without clspv
         env:
           M2V_REQUIRE_E2E: 1
         run: python3 -m unittest discover -s tools/tests -p test_packed_bitfields.py -k Rewrite -k spirv_counts_on_int4 -k vulkan_bit_parity -v
-      # Scope the standalone verifier to IR tests. The shim tests need the matched
-      # clang/opt pair in the production compiler job, not the runner's default clang.
-      - name: Verify and measure packed-vector shuffle composition
-        env:
-          OPT: opt-19
-          M2V_REQUIRE_E2E: 1
-        run: python3 -m unittest discover -s tools/tests -p test_spv_compose_shuffles.py -k Masks -k IndependentGate -v
       - name: Coverage gate CPU-only tests
         run: python3 -m unittest discover -s sweep/tests -p test_coverage.py -v
       - name: Every tracked test file is run by a workflow
@@ -56,6 +49,13 @@ jobs:
           python3 -m unittest discover -s bench/mlx-muse -p 'test_*.py' -v
           python3 -m unittest discover -s bench/mlx-qmv -p 'test_*.py' -v
           python3 -m unittest discover -s bench/native-metal -p 'test_*.py' -v
+      # Scope the standalone verifier to IR tests. The shim tests need the matched
+      # clang/opt pair in the production compiler job, not the runner's default clang.
+      - name: Verify and measure packed-vector shuffle composition
+        env:
+          OPT: opt-19
+          M2V_REQUIRE_E2E: 1
+        run: python3 -m unittest discover -s tools/tests -p test_spv_compose_shuffles.py -k Masks -k IndependentGate -v
       - name: Validate subgroup count-to-vote SPIR-V rewrites
         run: python3 -m unittest discover -s tools/tests -p test_spv_subgroup_vote.py -v
       - name: Host-joined source tests (the inventory layer skips without a clang)
