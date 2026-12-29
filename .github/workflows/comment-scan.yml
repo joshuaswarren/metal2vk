@@ -30,6 +30,9 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
+          # base.sha is the recorded base, not a merge-ref parent: once main advances it
+          # falls outside the depth-2 window and git show cannot read it.
+          git fetch --depth=1 origin "$BASE_SHA"
           git show "$BASE_SHA:sweep/m2v_sweep.py" > sweep/.baseline_m2v_sweep.py
           printf 'Base: `%s` · Candidate: `%s`\n\n' "$BASE_SHA" "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
           python3 sweep/tests/test_comment_scan.py --benchmark sweep/.baseline_m2v_sweep.py \
