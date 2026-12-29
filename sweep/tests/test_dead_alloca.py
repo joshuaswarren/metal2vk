@@ -123,6 +123,27 @@ class LiveSlots(unittest.TestCase):
         out, changed = process(src)
         self.assertFalse(changed)
 
+    def test_a_dead_cone_reaching_generic_space_stays(self):
+        # uzu Gemm_v1: write-only sroa slices whose copies pass through a generic view
+        # (addrspacecast to addrspace(4), or a memcpy's generic half) look dead, but
+        # removing them let the -O2 step re-granulate the surviving byte accesses and
+        # produced a GEP(GEP) pair clspv's pointer pass cannot re-base — the sweep then
+        # drops the module on the gepfromgep-skip marker. Dead generic-space text stays.
+        out, changed = process(module(
+            "  %src = alloca [3 x i8], align 1\n"
+            "  %dst = alloca [3 x i8], align 1\n"
+            "  %gsrc = addrspacecast ptr %src to ptr addrspace(4)\n"
+            "  call void @llvm.memcpy.p0.p4.i32(ptr %dst, ptr addrspace(4) %gsrc, i32 3, i1 false)\n"))
+        self.assertIn("%dst = alloca", out)   # old pass removed %dst + the copy wholesale
+        self.assertIn("memcpy", out)
+
+    def test_a_write_only_slot_without_generic_material_still_dies(self):
+        out, changed = process(module(
+            "  %a = alloca [3 x i8], align 1\n"
+            "  call void @llvm.memset.p0.i32(ptr %a, i8 0, i32 3, i1 false)\n"))
+        self.assertTrue(changed)
+        self.assertNotIn("alloca", out)
+
     def test_a_lifetime_marker_on_a_live_slot_stays(self):
         out, changed = process(module(
             "  %a = alloca float, align 4\n"
@@ -227,6 +248,34 @@ class ScopingAndCascade(unittest.TestCase):
         out, changed = process(src)
         self.assertFalse(changed)
         self.assertEqual(out, src)
+
+
+class CostBound(unittest.TestCase):
+    def test_liveness_runs_once_per_round_not_per_line(self):
+        # the dead-code question is asked once per fixpoint round: asking it
+        # per right-hand-side line re-walks the whole graph per line (uzu's
+        # Gemm_v0 module is ~8k lines; the per-line form exceeded the 300 s
+        # sweep timeout there)
+        calls = 0
+        real = pass_.live_lines
+
+        def counted(*a):
+            nonlocal calls
+            calls += 1
+            return real(*a)
+
+        pass_.live_lines = counted
+        try:
+            body = "".join("  %%u%d = add i32 %%u%d, 1\n" % (i, i - 1) for i in range(1, 40))
+            out, changed = process(module(
+                "  %u0 = add i32 1, 2\n" + body +
+                "  %a = alloca i32, align 4\n"
+                "  store i32 %u39, ptr %a, align 4\n"
+                "  %v = load i32, ptr addrspace(1) %buf, align 4\n"
+                "  store i32 %v, ptr addrspace(1) %buf, align 4\n"))
+        finally:
+            pass_.live_lines = real
+        self.assertLessEqual(calls, 4, f"live_lines ran {calls} times; once per round is the contract")
 
 
 if __name__ == "__main__":

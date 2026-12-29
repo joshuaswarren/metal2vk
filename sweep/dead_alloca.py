@@ -23,6 +23,13 @@ Three rewrites, applied to a fixpoint inside each function:
     store's operand chain — is removed, and lifetime/dbg markers of a removed name go with it.
     Loads and calls are never removed: a dead load can still fault, a call is opaque.
 
+One carve-out: dead text that mentions the generic space stays (see GENERIC_AS). Removing
+those lines is provably safe IR-wise, but it changes the access-granule choices the -O2 step
+makes for surviving storage — on uzu's Gemm_v1 that re-granulation produced a GEP(GEP) pair
+SimplifyPointerBitcastPass cannot re-base, and the sweep drops the module on its
+gepfromgep-skip marker. clspv's own passes clean generic material they can fold; the dead
+generic text costs nothing the marker is worth.
+
 A module without the shapes is a no-op. Runs as a text pass between the front end and clspv,
 after the other rewrites so it also collects what they leave.
 
@@ -57,6 +64,15 @@ PURE = frozenset(
 # Pointer adapters a dead slot's uses may pass through; anything else that mentions the name
 # makes the slot observable and keeps it (and the cone around it) alive.
 ADAPTER = frozenset('bitcast getelementptr addrspacecast freeze'.split())
+
+# Lines that ever mention the generic space: casts into it, generic-typed memcpy halves,
+# generic views of private slots. clspv rewrites that material itself — its presence or
+# absence steers the type choices the backend makes around it (observed: removing every
+# generic-view sroa cone let the -O2 step re-granulate the surviving byte accesses to i16,
+# which left a GEP(GEP) pair SimplifyPointerBitcastPass cannot re-base; the sweep's
+# gepfromgep-skip marker then drops the module). Dead text of this class stays — except a
+# bare addrspacecast def, which is the fold's own job to remove.
+GENERIC_AS = re.compile(r'addrspace\(4\)')
 
 
 def die(msg):
@@ -211,9 +227,10 @@ def fold_roundtrips(lines, lo, hi, defs, op, rhs, protected):
     return bool(subst)
 
 
-def dead_cone(root, defs, name_at, op, rhs, refs):
+def dead_cone(root, defs, name_at, op, rhs, refs, generic):
     """The lines a dead alloca owns: its def plus adapter/store/mem-write/marker uses only.
-    None when anything else touches the slot — it is observable and stays."""
+    None when anything else touches the slot — it is observable and stays, or when the
+    cone reaches generic-space material (see GENERIC_AS)."""
     cone = {defs[root]}
     work, seen = [root], set()
     while work:
@@ -253,14 +270,18 @@ def dead_cone(root, defs, name_at, op, rhs, refs):
                     return None      # an opaque call may read or write it
             else:
                 return None          # load, atomic, icmp, phi, select, ptrtoint, ...
+    if cone & generic:
+        return None                  # generic-space material steers the backend (GENERIC_AS)
     return cone
 
 
-def live_lines(defs, op, rhs, ghost, protected):
+def live_lines(defs, op, rhs, ghost, protected, generic):
     """Lines that must stay: every instruction that is not a pure def or a marker, plus — by
     reverse reachability — whatever feeds them, plus the defs a module-scope directive (a
-    uselistorder or a blockaddress) can still name. The rest is dead text."""
-    deletable = set(ghost) | {i for n, i in defs.items() if op[i] in PURE}
+    uselistorder or a blockaddress) can still name. Generic-space material stays too
+    (GENERIC_AS): it seeds the worklist so what feeds it is counted live. The rest is dead
+    text."""
+    deletable = (set(ghost) | {i for n, i in defs.items() if op[i] in PURE}) - generic
     alive, work = set(), [i for i in rhs if i not in deletable]
     work += [defs[n] for n in protected if n in defs]
     while work:
@@ -305,13 +326,15 @@ def process(txt):
             if fold_roundtrips(lines, lo, hi, defs, op, rhs, protected):
                 changed = True
                 continue
+            generic = {i for i in rhs
+                       if GENERIC_AS.search(rhs[i]) and op[i] != 'addrspacecast'}
             rm = set()
             for name, i in defs.items():
                 if op[i] == 'alloca' and name not in protected:
-                    cone = dead_cone(name, defs, name_at, op, rhs, refs)
+                    cone = dead_cone(name, defs, name_at, op, rhs, refs, generic)
                     if cone is not None:
                         rm |= cone
-            alive = live_lines(defs, op, rhs, ghost, protected)
+            alive = live_lines(defs, op, rhs, ghost, protected, generic)
             rm |= set(rhs) - alive
             if not rm:
                 break
