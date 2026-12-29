@@ -1876,13 +1876,16 @@ def row_reduce_offset_arrays(text):
     if "const device T* inputs[N_WRITES]" not in text:
         return text
     text = re.sub(r"(?ms)^METAL_FUNC void per_thread_row_reduce\(.*?^}", row_reduce_offsets, text)
-    text = text.replace(
-        "  if (out_idx + REDUCE_N_WRITES > out_size) {\n    out_idx = out_size - REDUCE_N_WRITES;\n  }",
-        "  if (out_idx >= out_size) return;")
-    text = text.replace("totals, in, reduction_size, blocks, extra", "totals, in, reduction_size, out_size - out_idx, blocks, extra")
-    text = text.replace(
-        "    for (int i = 0; i < REDUCE_N_WRITES; i++) {\n      out[i] = totals[i];",
-        "    for (int i = 0; i < REDUCE_N_WRITES && out_idx + i < out_size; i++) {\n      out[i] = totals[i];")
+    # build_inplace binds the kernel's N_WRITES to REDUCE_N_WRITES, but the MLX header uses the parameter.
+    for width in ("N_WRITES", "REDUCE_N_WRITES"):
+        text = text.replace(
+            f"  if (out_idx + {width} > out_size) {{\n    out_idx = out_size - {width};\n  }}",
+            "  if (out_idx >= out_size) return;")
+        text = text.replace(
+            f"    for (int i = 0; i < {width}; i++) {{\n      out[i] = totals[i];",
+            f"    for (int i = 0; i < {width} && out_idx + i < out_size; i++) {{\n      out[i] = totals[i];")
+    text = text.replace("totals, in, reduction_size, blocks, extra",
+                        "totals, in, reduction_size, out_size - out_idx, blocks, extra")
     return re.sub(
         r"    per_thread_row_reduce<([^\n]+, 1)>\(\n        &row_total, &row, blocks, extra, lsize\.x, lid\.x\);",
         r"    int64_t m2v_row_off[1] = {0};\n    per_thread_row_reduce<\1>(\n        &row_total, row, m2v_row_off, blocks, extra, lsize.x, lid.x);",

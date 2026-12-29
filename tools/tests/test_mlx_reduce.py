@@ -128,6 +128,32 @@ class Rewrites(unittest.TestCase):
         self.assertIn("totals, in, inputs, blocks", lowered)
         self.assertEqual(base.m2v_sweep.row_reduce_offset_arrays(lowered), lowered)
 
+    def test_simple_row_tail_before_and_after_template_binding(self):
+        src = """template <typename T, int N_WRITES = REDUCE_N_WRITES>
+[[kernel]] void row_reduce_simple() {
+  IdxT out_idx = N_WRITES * (gid.y + gsize.y * IdxT(gid.z));
+  if (out_idx + N_WRITES > out_size) {
+    out_idx = out_size - N_WRITES;
+  }
+  per_thread_row_reduce<T, U, Op, N_READS, N_WRITES>(
+      totals, in, reduction_size, blocks, extra, lsize.x, lid.x);
+  if (lid.x == 0) {
+    for (int i = 0; i < N_WRITES; i++) {
+      out[i] = totals[i];
+    }
+  }
+}"""
+        sweep = base.m2v_sweep
+        entry, = sweep.find_entries(src)
+        bound, _, _ = sweep.build_source(src, src, entry, "row_reduce_simple_minfloat16", "half")
+        for body, width in ((src, "N_WRITES"), (bound, "REDUCE_N_WRITES")):
+            with self.subTest(width=width):
+                lowered = sweep.row_reduce_offset_arrays("const device T* inputs[N_WRITES];\n" + body)
+                self.assertNotIn("out_idx = out_size -", lowered)
+                self.assertIn("if (out_idx >= out_size) return;", lowered)
+                self.assertIn("totals, in, reduction_size, out_size - out_idx, blocks, extra", lowered)
+                self.assertIn(f"i < {width} && out_idx + i < out_size; i++) {{\n      out[i] = totals[i];", lowered)
+
     def test_only_a_single_write_can_use_one_row_offset(self):
         call = """    per_thread_row_reduce<T, U, Op, N_READS, 1>(
         &row_total, &row, blocks, extra, lsize.x, lid.x);"""
