@@ -186,10 +186,27 @@ def fold_roundtrips(lines, lo, hi, defs, op, rhs, protected):
     for q in subst:   # a folded operand can itself fold away; resolve through the chain
         while subst[q] in subst:
             subst[q] = subst[subst[q]]
-    for q, x in subst.items():
-        for i in range(lo, hi):
-            if i != defs[q] and lines[i] is not None:
-                lines[i] = subst_token(lines[i], q, x)
+    for q in list(subst):
+        x_def = defs.get(subst[q])
+        if x_def is not None and op.get(x_def) == 'getelementptr':
+            # A gep behind the folded name re-forms gep-of-gep pairs at every use the cast
+            # pair masked. clspv's gepfromgep then has to merge offsets it can find
+            # unrepresentable (M2V-GIVEUP: gepfromgep-skip on uzu's Tile128x128x256 GEMM) —
+            # keep the casts as the barrier they were.
+            del subst[q]
+    # One pass applies every rename: the chain resolution above leaves terminal names, so
+    # no replacement is itself renamed. O(lines) rather than O(subst x lines) — the uzu
+    # GEMM modules carry thousands of round trips, and the per-name scan blew the 300 s
+    # sh() budget in the sweep (dal:timeout on Gemm_v0 Tile8x32x32_Simdgroups1x).
+    for i in range(lo, hi):
+        ln = lines[i]
+        if ln is None or '%' not in ln:
+            continue
+        parts = ln.split('"')
+        for k in range(0, len(parts), 2):
+            parts[k] = TOKEN.sub(lambda t: subst.get(t.group(), t.group()), parts[k])
+        lines[i] = '"'.join(parts)
+    for q in subst:
         lines[defs[q]] = None
     return bool(subst)
 
@@ -281,7 +298,9 @@ def process(txt):
             protected.add(t.group())
     changed = False
     for lo, hi in spans:
-        for _ in range(len(lines) + 1):
+        # A round's removals are each fail-closed, so an unconverged stop still leaves
+        # valid IR — the bound just keeps a pathological module inside the sh() budget.
+        for _ in range(min(len(lines) + 1, 64)):
             defs, name_at, op, rhs, refs, ghost = analyze(lines, lo, hi)
             if fold_roundtrips(lines, lo, hi, defs, op, rhs, protected):
                 changed = True
@@ -292,7 +311,8 @@ def process(txt):
                     cone = dead_cone(name, defs, name_at, op, rhs, refs)
                     if cone is not None:
                         rm |= cone
-            rm |= {i for i in rhs if i not in live_lines(defs, op, rhs, ghost, protected)}
+            alive = live_lines(defs, op, rhs, ghost, protected)
+            rm |= set(rhs) - alive
             if not rm:
                 break
             changed = True

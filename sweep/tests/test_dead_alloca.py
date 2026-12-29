@@ -168,6 +168,20 @@ class CastFolds(unittest.TestCase):
         self.assertNotIn("addrspacecast", out)
         self.assertIn("[ %buf, %0 ]", out.replace("]", "]"))  # phi operands rewritten
 
+    def test_a_round_trip_behind_a_gep_keeps_the_cast_barrier(self):
+        # Folding %q onto %e (itself a gep) re-forms a gep-of-gep at the use that the cast
+        # pair masked; clspv's gepfromgep can find the merged offset unrepresentable
+        # (M2V-GIVEUP on uzu's Tile128x128x256 GEMM). The round trip stays.
+        src = module(
+            "  %e = getelementptr float, ptr addrspace(1) %buf, i64 4\n"
+            "  %r = addrspacecast ptr addrspace(1) %e to ptr addrspace(4)\n"
+            "  %q = addrspacecast ptr addrspace(4) %r to ptr addrspace(1)\n"
+            "  %g = getelementptr float, ptr addrspace(1) %q, i64 1\n"
+            "  store i32 1, ptr addrspace(1) %g, align 4\n")
+        out, changed = process(src)
+        self.assertFalse(changed)
+        self.assertIn("addrspacecast", out)
+
     def test_a_live_single_cast_is_not_touched(self):
         src = module(
             "  %r = addrspacecast ptr addrspace(1) %buf to ptr addrspace(4)\n"
