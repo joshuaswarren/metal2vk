@@ -2274,6 +2274,10 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
         from spv_fast_div import rewrite_file
 
         row["fast_runtime_divs"] = rewrite_file(spv)
+    if "-DM2V_DEAD_WG_VAR" in M2V_DEFS:
+        from spv_dead_wg_var import rewrite_file
+
+        row["dead_wg_vars"] = rewrite_file(spv)
     if "-DM2V_FOLD_RADIX_ADDRESSES" in M2V_DEFS:
         from spv_radix import rewrite_file
 
