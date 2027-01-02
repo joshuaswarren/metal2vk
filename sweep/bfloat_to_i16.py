@@ -18,7 +18,7 @@ plus integer bit twiddling:
                                  and a narrowed result
 
 Vector forms (<N x bfloat>) expand lane-wise. bfloat constants widen exactly: the decimal
-spelling is representable in f32, the 0xHhhhh spelling shifts left by 16. Anything unparseable
+spelling is representable in f32, the 0xRhhhh or 0xHhhhh spelling shifts left by 16. Anything unparseable
 fails loudly instead of being silently retyped. Runs as a text pass between the clang/opt front
 end and clspv; a module without a bfloat type is a no-op.
 
@@ -32,6 +32,7 @@ import sys
 
 VT = r"(?:<(\d+) x )?(bfloat|float)(?: x \d+)?>?"  # scalar or vector float type, lane count in group 1
 FMF = r"(?:(?:nnan|ninf|nsz|arcp|contract|afn|reassoc|fast)\s+)*"
+BF16_HEX = ("0xR", "0xH")
 BF16_SUFFIX = re.compile(r"\.(?:v\d+)?bf16\b")
 BF16_SIGN_INTRINSIC = re.compile(r"^@llvm\.(fabs|copysign)\.(?:v\d+)?bf16$")
 SWAP_PRED = {
@@ -62,7 +63,7 @@ def bf16_i16_tok(tok, lanes):
         return "zeroinitializer" if lanes else "0"
     if lanes:
         return None
-    if tok.startswith("0xH"):
+    if tok.startswith(BF16_HEX):
         return str(int(tok[3:], 16))
     if re.fullmatch(r"-?\d+(?:\.\d+)?(?:e[+-]\d+)?|[-+]?inf|[-+]?[qs]?nan(?:\(0x[0-9A-Fa-f]+\))?", tok):
         return str(bf16_bits(tok))
@@ -93,7 +94,7 @@ def bf16_const_bits(tok, lanes, is_float_ty=False):
     if tok == "zeroinitializer":
         return 0, "0"
     if not is_float_ty:
-        if tok.startswith("0xH"):
+        if tok.startswith(BF16_HEX):
             bits = int(tok[3:], 16)
             return None if (bits & 0x7FFF) > 0x7F80 else (bits, str(bits))
         if re.fullmatch(r"[-+]?inf", tok):
@@ -355,7 +356,7 @@ def f64_hex(bits16):
 def widen_tok(tok, name, lanes, out, typed=False):
     """Operand token for a float op: constants convert in place, registers get widened. With typed=True the
     operand carries its float type spelling (intrinsic call arguments need it)."""
-    if tok.startswith("0xH"):
+    if tok.startswith(BF16_HEX):
         const = f64_hex(int(tok[3:], 16))
         const = splat(lanes, f"float {const}") if lanes else const
         return f"float {const}" if typed else const
@@ -397,7 +398,7 @@ def arg_tokens(rest):
 
 def bitcast_tok(tok, lanes):
     """The operand of a same-width bfloat<->i16 bitcast, respelled when it carried a bfloat constant spelling."""
-    if tok.startswith("0xH"):
+    if tok.startswith(BF16_HEX):
         return str(int(tok[3:], 16))
     if re.fullmatch(r"-?\d+\.\d+e[+-]\d+|-?\d+\.\d+|[-+]?inf|[-+]?[qs]?nan(?:\(0x[0-9A-Fa-f]+\))?", tok):
         return str(bf16_bits(tok))
@@ -459,7 +460,7 @@ def main():
         rf"^\s*%([\w.$.-]+)\s*=\s*select\s+{FMF}((?:<\d+ x )?i1>?)\s+(\S+)\s*,\s*"
         rf"(?:<(\d+) x )?float>?\s+(\S+|<[^>]+>)\s*,\s*(?:<(\d+) x )?float>?\s+(\S+|<[^>]+>)\s*$"
     )
-    rx_hex = re.compile(r"\bbfloat 0xH([0-9A-Fa-f]{4})\b")
+    rx_hex = re.compile(r"\bbfloat 0x[RH]([0-9A-Fa-f]{4})\b")
     float_intrinsics = set(re.findall(r"^declare\s+\S+\s+(@llvm\.[\w.]+)\(", txt, flags=re.M))
 
     def const_hex(mm):
@@ -693,8 +694,8 @@ def main():
             ln = re.sub(r"\[ (-?\d+), ", lambda mm: f"[ {bf16_bits(mm.group(1))}, ", ln)
         ln = re.sub(r"\bbfloat\b", "i16", ln)
         # Bare constants inherit the instruction's (former bfloat, now i16) type: phi incomings and select arms
-        # spelled as decimal floats or bare 0xHhhhh. Skip literals carrying an explicit float type keyword.
-        ln = re.sub(r"(?<![\w.])(?<!float )(?<!double )(?<!half )0xH([0-9A-Fa-f]{4})\b",
+        # spelled as decimal floats or bare hex. Skip literals carrying an explicit float type keyword.
+        ln = re.sub(r"(?<![\w.])(?<!float )(?<!double )(?<!half )0x[RH]([0-9A-Fa-f]{4})\b",
                     lambda mm: str(int(mm.group(1), 16)), ln)
         # clang 23 signs its literals (`+inf`) and names NaNs `+qnan`, `+snan(0x1)` or `+nan(0x3F)`; all of it is the literal.
         ln = re.sub(r"(?<![\w.])(?<!float )(?<!double )(?<!half )"

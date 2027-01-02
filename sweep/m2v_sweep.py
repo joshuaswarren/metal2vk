@@ -1848,35 +1848,48 @@ def compile_entry(src_path, name=None, outdir=None, include_dirs=None, setname="
     return row, paths
 
 
-def row_reduce_offset_arrays(text):
-    """`const device T* inputs[N_WRITES]` in reduce_row.h's per_thread_row_reduce is a private array of pointers. A
-    loop index into it keeps opt's SROA from splitting it, and an alloca of pointers has no SPIR-V type: the
-    producer refuses the module ("no SPIR-V type for pointer-typed data"). Respell the array as element offsets
-    against one base pointer: inputs[j][i] reads in[inputs[j] + i]. Offsets accumulate exactly as the pointers
-    did (both stride the same element count); a private array of integers lowers cleanly. The loops that filled
-    the array fill the offsets with the same values minus the shared base."""
+def row_reduce_offsets(match):
+    """A dynamically indexed private array of device pointers has no Vulkan SPIR-V type. Keep one base
+    pointer and one integer offset per output row, independent of the number of reads per lane."""
+    text = match.group()
     text = text.replace(
         "    thread U totals[N_WRITES],\n    const device T* inputs[N_WRITES],\n    int blocks,",
         "    thread U totals[N_WRITES],\n    const device T* in,\n    int64_t inputs[N_WRITES],\n    int blocks,")
     text = text.replace("cast_to<U>(inputs[j][i])", "cast_to<U>(in[inputs[j] + i])")
+    text = text.replace("    const constant size_t& reduction_size,", "    const constant size_t& reduction_size, int64_t rows,")
     text = text.replace(
         "  const device T* inputs[N_WRITES];\n  inputs[0] = in + lid_x * N_READS;\n"
         "  for (int i = 1; i < N_READS; i++) {\n    inputs[i] = inputs[i - 1] + reduction_size;\n  }",
         "  int64_t inputs[N_WRITES];\n  inputs[0] = lid_x * N_READS;\n"
-        "  for (int i = 1; i < N_READS; i++) {\n    inputs[i] = inputs[i - 1] + int64_t(reduction_size);\n  }")
+        "  for (int i = 1; i < N_WRITES; i++) {\n    inputs[i] = i < rows ? inputs[i - 1] + int64_t(reduction_size) : inputs[0];\n  }")
     text = text.replace(
         "  const device T* inputs[N_WRITES];\n  in += lid_x * N_READS;\n"
         "  for (int i = 0; i < N_READS; i++) {\n    inputs[i] = in + elem_to_loc(row_idx + i, shape, strides, ndim);\n  }",
         "  int64_t inputs[N_WRITES];\n  in += lid_x * N_READS;\n"
-        "  for (int i = 0; i < N_READS; i++) {\n    inputs[i] = elem_to_loc(row_idx + i, shape, strides, ndim);\n  }")
-    text = text.replace(
-        "      totals, inputs, blocks, extra, lsize_x, lid_x);",
-        "      totals, in, inputs, blocks, extra, lsize_x, lid_x);")
-    text = re.sub(
-        r"    per_thread_row_reduce<([^\n]+)>\(\n        &row_total, &row, blocks, extra, lsize\.x, lid\.x\);",
+        "  for (int i = 0; i < N_WRITES; i++) {\n    inputs[i] = elem_to_loc(row_idx + i, shape, strides, ndim);\n  }")
+    return text.replace("totals, inputs, blocks, extra", "totals, in, inputs, blocks, extra")
+
+
+def row_reduce_offset_arrays(text):
+    """Keep a partial simple tile at its own output offset. Backing it up races the preceding tile and
+    underflows for fewer than four rows. Unused slots read the first valid row but never store it."""
+    if "const device T* inputs[N_WRITES]" not in text:
+        return text
+    text = re.sub(r"(?ms)^METAL_FUNC void per_thread_row_reduce\(.*?^}", row_reduce_offsets, text)
+    # build_inplace binds the kernel's N_WRITES to REDUCE_N_WRITES, but the MLX header uses the parameter.
+    for width in ("N_WRITES", "REDUCE_N_WRITES"):
+        text = text.replace(
+            f"  if (out_idx + {width} > out_size) {{\n    out_idx = out_size - {width};\n  }}",
+            "  if (out_idx >= out_size) return;")
+        text = text.replace(
+            f"    for (int i = 0; i < {width}; i++) {{\n      out[i] = totals[i];",
+            f"    for (int i = 0; i < {width} && out_idx + i < out_size; i++) {{\n      out[i] = totals[i];")
+    text = text.replace("totals, in, reduction_size, blocks, extra",
+                        "totals, in, reduction_size, out_size - out_idx, blocks, extra")
+    return re.sub(
+        r"    per_thread_row_reduce<([^\n]+, 1)>\(\n        &row_total, &row, blocks, extra, lsize\.x, lid\.x\);",
         r"    int64_t m2v_row_off[1] = {0};\n    per_thread_row_reduce<\1>(\n        &row_total, row, m2v_row_off, blocks, extra, lsize.x, lid.x);",
         text)
-    return text
 
 
 def row_reduce_each_lane_bound(text):
