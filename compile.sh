@@ -50,6 +50,13 @@ for c in $CASES; do
       [ -s "$OUT/$c.opt.ll" ] && mv "$OUT/$c.opt.ll" "$OUT/$c.ll"
       ;;
   esac
+  case " ${M2V_DEFS:-} " in
+    *" -DM2V_PRIVATE_SCRATCH_SSA "*)
+      promoted=$(python3 "$H/sweep/private_scratch_ssa.py" "$OUT/$c.ll") || continue
+      if [ "$promoted" != 0 ]; then
+        "$OPT" -passes='function(mem2reg,instsimplify,dce),verify' -S "$OUT/$c.ll" -o "$OUT/$c.ll" || continue
+      fi ;;
+  esac
   if [ -n "${M2V_CONSTANT_GEP_PLUGIN:-}" ]; then
     "$OPT" -load-pass-plugin "$M2V_CONSTANT_GEP_PLUGIN" -passes='function(m2v-hoist-constant-gep),verify' \
       -S "$OUT/$c.ll" -o "$OUT/$c.gep.ll" || exit 1

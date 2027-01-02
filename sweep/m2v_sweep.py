@@ -66,6 +66,7 @@ import constant_copy
 import host_join
 import packed_gemv_memory
 import spv_bitfields
+import private_scratch_ssa
 import spv_coherent
 import spv_subgroup_vote
 
@@ -1994,6 +1995,19 @@ def process_once(setname, src_path, rel, eidx, kname, targs, outdir, include_dir
             return row, {}, [], m4
         pathlib.Path(str(ll) + ".opt").replace(ll)
         txt = ll.read_text()
+    if "-DM2V_PRIVATE_SCRATCH_SSA" in M2V_DEFS:
+        rewritten, count = private_scratch_ssa.promote(txt)
+        if count:
+            ll.write_text(rewritten)
+            rc, out, _ = sh([OPT, "-passes=function(mem2reg,instsimplify,dce),verify", "-S", str(ll), "-o", str(ll)])
+            if rc != 0:
+                row["ir"] = "FAIL"
+                row["error"] = (out.strip().splitlines() or ["private scratch promotion failed"])[-1][:140]
+                row["features"] = ["scratch_ssa:" + norm_msg(row["error"])]
+                row["primary"] = row["features"][0]
+                return row, {}, [], m4
+            txt = ll.read_text()
+        row["private_scratch_arrays"] = count
     if plugin := os.environ.get("M2V_CONSTANT_GEP_PLUGIN"):
         optimized = ll.with_suffix(".gep.ll")
         rc, out, _ = sh([OPT, "-load-pass-plugin", plugin, "-passes=function(m2v-hoist-constant-gep),verify",

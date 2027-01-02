@@ -34,8 +34,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Python deps
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy spirv-tools glslang-tools libvulkan-dev mesa-vulkan-drivers
+      - name: Python deps and LLVM verifier
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy spirv-tools glslang-tools llvm-19 libvulkan-dev mesa-vulkan-drivers
       - name: Measure packed INT4 SPIR-V counts and Vulkan parity without clspv
         env:
           M2V_REQUIRE_E2E: 1
@@ -53,8 +53,16 @@ jobs:
         run: python3 -m unittest discover -s tools/tests -p test_spv_subgroup_vote.py -v
       - name: Host-joined source tests (the inventory layer skips without a clang)
         run: python3 -m unittest discover -s sweep/tests -p test_host_join.py -v
-      - name: Pointer-phi pass tests (the verifier check skips without opt)
+      - name: Pointer-phi pass tests
+        env:
+          OPT: opt-19  # getelementptr nuw needs LLVM 19 or newer
+          M2V_REQUIRE_E2E: 1
         run: python3 -m unittest discover -s sweep/tests -p test_pointer_phi_incomings.py -v
+      - name: Private scratch LLVM counts and verifier
+        env:
+          OPT: opt-19
+          M2V_REQUIRE_E2E: 1
+        run: python3 -m unittest discover -s tools/tests -p test_private_scratch_ssa.py -k LLVMVerifier -v
       - name: psb pointer-to-int GEP offset tests
         run: python3 -m unittest discover -s sweep/tests -p test_psb_ptr_to_int.py -v
       - name: Overflow-check and parity-judge pass tests
@@ -272,6 +280,12 @@ jobs:
             ${{ runner.temp }}/subgroup-vote/receipt.json
             ${{ runner.temp }}/subgroup-vote/*.spvasm
           if-no-files-found: error
+      - name: Private scratch MLX instruction counts and Vulkan bit parity
+        env:
+          M2V_REQUIRE_E2E: 1
+          SPIRV_VAL: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-val
+          SPIRV_DIS: ${{ github.workspace }}/clspv/build/third_party/SPIRV-Tools/tools/spirv-dis
+        run: python3 -m unittest discover -s tools/tests -p test_private_scratch_ssa.py -v
       - name: Packed field join instruction counts and matched Phonon dispatches
         env:
           M2V_REQUIRE_E2E: 1
