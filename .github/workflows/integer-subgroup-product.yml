@@ -1,0 +1,46 @@
+name: Integer subgroup product benchmark
+
+on:
+  pull_request:
+    paths: &product-paths
+      - '.github/workflows/integer-subgroup-product.yml'
+      - 'bench/subgroup_product_abba.py'
+      - 'clspv-patches/apply-integer-subgroup-product.py'
+      - 'include/m2v_extra.h'
+      - 'm2v-run.c'
+  push:
+    branches: [main]
+    paths: *product-paths
+
+permissions:
+  contents: read
+
+jobs:
+  subgroup-product-abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Vulkan and shader tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq glslang-tools spirv-tools libvulkan-dev mesa-vulkan-drivers
+      - name: Time dense and divergent products with parity
+        env:
+          LP_NUM_THREADS: 1
+        run: |
+          set -euo pipefail
+          cc -O2 m2v-run.c -lvulkan -o "$RUNNER_TEMP/m2v-run"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          python3 bench/subgroup_product_abba.py --runner "$RUNNER_TEMP/m2v-run" \
+            --out "$RUNNER_TEMP/subgroup-product/dense" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 bench/subgroup_product_abba.py --runner "$RUNNER_TEMP/m2v-run" \
+            --out "$RUNNER_TEMP/subgroup-product/sparse" --sparse | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: subgroup-product-abba
+          path: |
+            ${{ runner.temp }}/subgroup-product/*/receipt.json
+            ${{ runner.temp }}/subgroup-product/*/*.spvasm
+          if-no-files-found: error

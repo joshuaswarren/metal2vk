@@ -180,6 +180,19 @@ template <bool OWN, typename T> METAL_FUNC T m2v_simd_prefix_product(T x) {
   }
   return r;
 }
+#ifdef M2V_NATIVE_INTEGER_SUBGROUP_PRODUCTS
+// The patched producer consumes these convergent calls on devices with
+// VK_SUBGROUP_FEATURE_ARITHMETIC_BIT. Multiplication wraps modulo 2^32;
+// leave floating-point, bfloat and non-32-bit overloads on the portable path.
+#define M2V_INTEGER_PRODUCT(NAME, SYMBOL)                                                                             \
+  extern "C" uint SYMBOL(uint) __attribute__((convergent));                                                            \
+  METAL_FUNC uint NAME(uint x) { return SYMBOL(x); }                                                                   \
+  METAL_FUNC int NAME(int x) { return as_type<int>(SYMBOL(as_type<uint>(x))); }
+M2V_INTEGER_PRODUCT(simd_product, m2v_subgroup_product_u32)
+M2V_INTEGER_PRODUCT(simd_prefix_inclusive_product, m2v_subgroup_product_inclusive_u32)
+M2V_INTEGER_PRODUCT(simd_prefix_exclusive_product, m2v_subgroup_product_exclusive_u32)
+#undef M2V_INTEGER_PRODUCT
+#endif
 // Too long to be unrolled unasked, and clspv cannot index a private bfloat vector by a variable.
 M2V_SIMD_RED(simd_product, m2v_simd_product, _Pragma("clang loop unroll(full)"))
 M2V_SIMD_RED(simd_prefix_inclusive_product, m2v_simd_prefix_product<true>, _Pragma("clang loop unroll(full)"))
