@@ -162,6 +162,14 @@ for c in $CASES; do
       fi ;;
   esac
   case " ${M2V_DEFS:-} " in
+
+    *" -DM2V_COMPOSE_VECTOR_SHUFFLES "*)
+      if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_compose_shuffles.py" "$OUT/$c.spv"; then
+        rm -f "$OUT/$c.spv"
+        continue
+      fi ;;
+  esac
+  case " ${M2V_DEFS:-} " in
     *" -DM2V_FOLD_RADIX_ADDRESSES "*)
       if [ -s "$OUT/$c.spv" ] && ! python3 "$H/sweep/spv_radix.py" "$OUT/$c.spv"; then
         rm -f "$OUT/$c.spv"
